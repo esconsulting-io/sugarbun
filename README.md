@@ -116,6 +116,8 @@ These are settled. They are not in [Open questions](#open-questions).
 
 **WebCrypto is a host global.** The worker installs `crypto.subtle`, `crypto.getRandomValues`, and `crypto.randomUUID` on both backends. A bare JavaScriptCore context does not have them. WebKit's implementation lives in WebCore, which we do not link. The global name `crypto` is this API. It is not Node's module, and layer 2 does not treat it as a Node global. Which Rust crates implement it is question 50.
 
+**No performance numbers in this README.** There is no budget and no baseline copied in from anywhere else. When sugarbun exists, the measurements come from running it. [Benchmarks](#benchmarks) is the list. Question 8 is closed.
+
 ## Order of work
 
 1. **macOS CLI.** System JavaScriptCore, C API. This is the first binary.
@@ -411,9 +413,23 @@ The guest is untrusted. The host process that launches sugarbun is trusted. suga
 
 If the worker is inside the Python process, none of those OS controls are safe to apply. [Security](docs/security.md) is the long version, including what is left unprotected on purpose.
 
+## Benchmarks
+
+This section is the plan for measurements. It is not the measurements. sugarbun is not built yet, and this README does not set a performance budget.
+
+The numbers, when they exist, come from running sugarbun itself. They are not copied from another writeup. Each one is the same case under `deno run`, so the comparison Luke asked for is Deno.
+
+- **Cold start.** Process start through a trivial `run` that returns.
+- **`.ts` versus `.sugar`.** The same tool, once as a source file and once as an already bundled artifact, so the on-the-fly bundle shows up.
+- **Per-run process and cgroup overhead.** The parent, the worker, and the Linux cgroup setup, beside a run that does almost no JavaScript.
+- **`fetch`.** One granted request, including the host allowlist check.
+- **Memory.** The worker's footprint for a small script, under the cap.
+
+Results land next to this plan after the CLI can run them. Until then, no figures.
+
 ## Open questions
 
-Grouped so they can be answered in a pass. The default under each one is the recommendation, not a decision. Questions 1, 2, 4, 5, 11, 12, 18, 22, 35, 38, 39, 45, 46, 47, and 48 are decisions now and have been taken off this list. Their numbers are not reused, so the rest still line up. Question 35 was the license. sugarbun is MIT. Question 39 was a registry allowlist. sugarbun does not keep one. `npm ci` runs when a source file is bundled, and a `.sugar` run does not install. Question 45 is the `.sugar` file. Question 46 is a SHA-256 returned as metadata and not checked. Question 47 is that a `.sugar` run does not re-bundle. Question 48 is signing, storage, and submitter auth, which belong to the host. The migration notes at `kindofluke/Js-deno-benchmark` (`results/MIGRATION.md`) were not readable from here (the repo returns 404), so nothing in this list was taken from that benchmark.
+Grouped so they can be answered in a pass. The default under each one is the recommendation, not a decision. Questions 1, 2, 4, 5, 8, 11, 12, 18, 22, 35, 38, 39, 45, 46, 47, and 48 are decisions now and have been taken off this list. Their numbers are not reused, so the rest still line up. Question 8 is benchmarks: no numbers in this README, and the set above is what we will measure from sugarbun once it runs. Question 35 was the license. sugarbun is MIT. Question 39 was a registry allowlist. sugarbun does not keep one. `npm ci` runs when a source file is bundled, and a `.sugar` run does not install. Question 45 is the `.sugar` file. Question 46 is a SHA-256 returned as metadata and not checked. Question 47 is that a `.sugar` run does not re-bundle. Question 48 is signing, storage, and submitter auth, which belong to the host. The migration notes at `kindofluke/Js-deno-benchmark` (`results/MIGRATION.md`) were not readable from here (the repo returns 404), so nothing in this list was taken from that benchmark.
 
 ### JavaScriptCore and FFI
 
@@ -432,12 +448,6 @@ Debian 13 ships both. The current public GLib API is 6.0: headers in `jsc/jsc.h`
 **7. Which non-standard syntax, and do we keep source maps?**
 
 **Default:** strip TypeScript types. No JSX and no experimental decorators in the first cut. Keep the bundler's source maps so a guest stack points at the original file. Agent-authored tools are painful without that.
-
-**8. What counts as fast enough?**
-
-Luke wants it fast. The benchmark repo that would have a Deno baseline was not accessible.
-
-**Default:** no numeric performance budget in the first cut. A one-shot tool should feel like a CLI. Adopt a number from the migration doc when we can read it, and write it down here before optimizing.
 
 **37. Which Rust bundler do we embed?**
 
@@ -614,5 +624,6 @@ The order is settled. macOS CLI, then the glibc Linux CLI, then a microVM. The g
 ## Docs
 
 - [LICENSE](LICENSE) — MIT for this repository. Copyright 2026 esconsulting-io. The system JavaScriptCore and GLib libraries stay under their own LGPL and BSD terms, dynamically linked.
+- [Benchmarks](#benchmarks) — the cases to measure from sugarbun once it runs. No figures in this file.
 - [docs/architecture.md](docs/architecture.md) — Rust core, FFI, crate boundaries, bindings, startup sequence.
 - [docs/security.md](docs/security.md) — threat model, grants, cgroups, and why an in-process embed is trusted only.

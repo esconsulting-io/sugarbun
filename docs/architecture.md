@@ -20,6 +20,7 @@ Planning notes for the sugarbun Rust core. Decisions and proposals match the [RE
 - npm install happens when sugarbun bundles a source entry. A normal `package.json` and lockfile, `npm ci`, then resolve from `node_modules`. No URL imports, no `jsr:`, no `npm:` specifiers, no curated set. A `.sugar` run does not install. sugarbun has no registry allowlist.
 - sugarbun itself is MIT, copyright 2026 esconsulting-io. `libjavascriptcoregtk` (LGPL-2.1 and BSD) and GLib (LGPL-2.1) stay dynamic shared libraries. This repo does not vendor them. macOS uses the system framework, which this repo does not distribute.
 - The guest gets WebCrypto: `crypto.subtle`, `crypto.getRandomValues`, `crypto.randomUUID`. Node's `crypto` module is still rejected. A bare JavaScriptCore context does not provide the API. WebCore is where WebKit implements it, and we do not link WebCore.
+- This plan has no performance numbers. Benchmarks come from sugarbun itself, once it runs: cold start, a `.ts` run against a `.sugar` run, per-run process and cgroup overhead, `fetch`, and memory, each compared with Deno.
 
 ## Run
 
