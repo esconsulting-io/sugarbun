@@ -18,8 +18,8 @@ What the sandbox is for:
 What the sandbox is not for:
 
 - A hostile host. If the caller is malicious, the game is already over.
-- Supply-chain compromise of sugarbun, SWC, or the system JavaScriptCore.
-- CPU speculation bugs, and other hardware attacks that need a different boundary. Firecracker or gVisor is the outer wall Luke already named for that kind of isolation. sugarbun does not implement it.
+- Supply-chain compromise of sugarbun, SWC, or the JavaScriptCore we link. On Linux that is the pinned build. On macOS that is the system framework.
+- CPU speculation bugs, and other hardware attacks that need a kernel boundary. A microVM is the later milestone for that, after the macOS CLI and the musl binary exist. sugarbun does not implement Firecracker or gVisor.
 - Hiding one trusted in-process eval from another inside the same process. They share an address space.
 
 ## Grants
@@ -52,7 +52,7 @@ For each request, including each redirect:
 
 No cookies are stored. The script may set request headers.
 
-This is an application allowlist. It holds only because the guest has no second way onto the network. A kernel-level block (network namespace, seccomp, a firewall) is out of the first cut. gVisor or a microVM remains the place to get that guarantee.
+This is an application allowlist. It holds only because the guest has no second way onto the network. A kernel-level block (network namespace, seccomp, a firewall) is out of the first cut. The later microVM milestone is the place to get that guarantee, and it runs the musl binary. The macOS CLI and the musl CLI do not wait on it.
 
 ## Proposal: environment
 
@@ -83,7 +83,7 @@ The JavaScriptCore watchdog timer is private SPI. The plan does not call it. Tim
 
 ### macOS worker
 
-No cgroups. The parent sets `setrlimit` for address space and CPU time, and uses the same process-group `SIGKILL` for wall clock. Address-space rlimits are a blunt instrument (they count more than the JS heap, and they fail allocations in our own code too). That is acceptable for local runs. Untrusted production runs belong on Linux, or inside Firecracker or gVisor.
+No cgroups. The parent sets `setrlimit` for address space and CPU time, and uses the same process-group `SIGKILL` for wall clock. Address-space rlimits are a blunt instrument (they count more than the JS heap, and they fail allocations in our own code too). The macOS CLI ships with that coarser cap anyway. It is a real target. The hard cgroup cap is the musl Linux binary.
 
 ### Why this is a second process
 
@@ -120,10 +120,12 @@ The worker's grants still apply in-process: `fetch`, env, and file reads honor t
 
 - A bug in the `fetch` allowlist or the path canonicalizer is a breakout, up to the worker's OS rights. The OS sandbox follow-up (Landlock, `sandbox-exec`) is how we shrink that.
 - The worker may still read files that the OS user can read if there is a bug in our code, because the first cut does not add a kernel file policy.
-- Dynamic linking means a malicious or vulnerable system `libjavascriptcoregtk` is in the worker. We accept the distro package as the engine, on purpose.
+- On Linux the worker contains the pinned JavaScriptCore we built, statically linked. A bug in that pin is ours to bump. On macOS the worker uses the system framework, and the OS update is the bump.
 - The parent parses guest stdout. In `--json` mode the child is the one that emits the document, and a killed child may produce a partial write. The parent treats a partial or missing document as a failure.
 - Denial of service against the supervisor itself (a huge `--json` request) is a host-side limit. Cap the stdin document before parsing. A megabyte is plenty for a tool call.
 
-## Outer wall
+## Outer wall, later
 
-Running the binary inside Firecracker or gVisor is supported as a way to deploy it, not as a feature we build. The image needs glibc and `libjavascriptcoregtk`. sugarbun's own caps still apply inside that guest, so a tool dies at 30 seconds even when the microVM would have let it run all day.
+The macOS CLI and the musl CLI come first. After both exist, the static musl binary is a reasonable microVM guest: it does not need glibc, and it does not need `libjavascriptcoregtk` installed in the image. A small root with that binary as init is the shape to aim at for Firecracker. gVisor would run the same binary. sugarbun's own caps still apply inside that guest, so a tool dies at 30 seconds even when the microVM would have let it run all day.
+
+Nothing in the first cut builds a VMM, a guest image, or a kernel. The permission model does not change when the binary moves into a microVM. The microVM adds the kernel boundary the process sandbox does not have.

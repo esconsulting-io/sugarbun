@@ -2,15 +2,15 @@
 
 sugarbun is a secure JavaScript executor. JavaScriptCore runs the code. You hand it one TypeScript or JavaScript module, on macOS or Linux, and it runs that module and returns the output.
 
-It exists to run external code, written by a person or by an agent, fast and locked down. Use the binary on its own. When you want a harder wall, put that binary in a microVM such as Firecracker or gVisor. sugarbun does not implement the microVM. It is the thing you put inside one.
+It exists to run external code, written by a person or by an agent, fast and locked down. Use the binary on its own. The first binary is a macOS CLI. The Linux binary defaults to musl. A microVM such as Firecracker or gVisor can come after those two exist, with the musl binary as the guest. sugarbun does not implement the microVM.
 
 The first host this is being planned for is AgentFlow. People and agents write tools in TypeScript or JavaScript, and those tools have to run in a sandbox. sugarbun is that sandbox executor, and it is also something you can call yourself.
 
 The CLI is shaped as a drop-in replacement for `deno run`. Bun is the inspiration for a small, fast executor. Deno is the inspiration for the security model, and we are moving off Deno, so this is the part worth keeping: no network unless you allow it, no environment variables unless you allow them, no filesystem unless you allow it, and hard caps on memory, CPU, and runtime.
 
-On macOS the binary uses the system JavaScriptCore. On Linux it uses JavaScriptCoreGTK from the distro.
+On macOS the CLI uses the system JavaScriptCore framework. On Linux the default binary is musl and carries its own JavaScriptCore, spoken to through the GLib API. The legacy JavaScriptCore C headers are not the Linux plan. WebKitGTK stopped installing them in 2023, and the public surface that remains is GLib (`jsc/jsc.h`).
 
-The core is Rust. This is not a C codebase. Rust talks to the JavaScriptCore C API through FFI, and the rest of the engine lives in Rust: bundling, permissions, the host `fetch`, and the limits. Reaching that API from Python, and then from other languages, is a goal on equal footing with the CLI.
+The core is Rust. This is not a C program. Rust talks to JavaScriptCore through FFI: the GLib API on Linux, and the system framework's C API on macOS, because that is still the public API on a Mac. The rest of the engine lives in Rust: bundling, permissions, the host `fetch`, and the limits. Reaching that API from Python, and then from other languages, is a goal on equal footing with the CLI.
 
 This repository is the plan. Nothing here is implemented yet.
 
@@ -31,17 +31,19 @@ It is not a package manager, a test runner, a language server, or a long-running
 - Default to no network, no environment variables, and no filesystem, and require an explicit grant for each.
 - Cap memory, CPU, and runtime.
 - Bundle the module with SWC, then evaluate one script in JavaScriptCore.
-- Ship a Rust core that wraps the JavaScriptCore C API through FFI.
+- Ship a Rust core. On Linux it binds the JavaScriptCore GLib API. On macOS it binds the system framework.
+- Ship a macOS CLI first, then a musl Linux CLI as the default Linux build.
 - Expose that core to Python, and make a path for other languages.
 - Feel like `deno run` on the command line: `sugarbun run script.ts` plus permission flags.
-- Stay usable as a plain binary, or as a guest in Firecracker or gVisor.
+- After the macOS CLI and the musl binary exist, be able to drop that musl binary into a microVM. Firecracker and gVisor are later, and they are not part of the first cut.
 
 ## Non-goals
 
 - A general JavaScript toolchain. No npm, no test runner, no bundler-as-a-product.
 - Node compatibility. No `node_modules`, no bare imports, no Node standard library.
-- Implementing Firecracker, gVisor, or any other microVM. Operators who want that wall supply it.
-- Windows, for now. Luke scoped this to macOS and Linux.
+- Writing a VMM. A microVM guest is a later milestone that runs the musl binary. sugarbun does not implement Firecracker or gVisor.
+- Windows. Luke scoped this to macOS and Linux.
+- A glibc build that dynamically links the distro `libjavascriptcoregtk`. musl is the Linux default, and that `.so` is a glibc library.
 - A daemon that keeps a JavaScript runtime warm across untrusted callers. See the process-model questions.
 - Calling JavaScriptCore's watchdog timer. That timer is private SPI, so timeouts live outside the engine.
 
@@ -68,19 +70,31 @@ sugarbun run script.ts --allow-net=api.example.com
 
 Python and any other host call that supervisor for untrusted code. Loading JavaScriptCore into the host process is a separate, trusted path. cgroups and process-group kill cannot be applied to a library that lives inside a Python process without also applying them to Python. That split is a **proposal**, and it is the main sandbox question in this plan. [Architecture](docs/architecture.md) has the crate layout. [Security](docs/security.md) has the threat model and the embed rules.
 
-**Proposal.** Link the system JavaScriptCore, dynamically. On Linux that is the distro `libjavascriptcoregtk` package, on the order of 33 MB installed, rather than a vendored or forked engine.
+## Order of work
+
+1. **macOS CLI.** System JavaScriptCore. This is the first binary.
+2. **musl Linux CLI.** The default Linux artifact. It links a JavaScriptCore we build, through the GLib API, and it does not need a distro WebKit package.
+3. **MicroVM, after those.** The musl binary is what you put in Firecracker or gVisor. Not before the CLI exists, and not a VMM we write.
+
+## Targets
+
+| Target | Engine | When |
+| --- | --- | --- |
+| macOS CLI | System `JavaScriptCore.framework`, C API | First |
+| `x86_64-unknown-linux-musl` | JSC built with the GLib API, static | Default Linux build |
+| MicroVM guest | The same musl binary | After the two CLIs |
 
 ## Components
 
 | Piece | Role |
 | --- | --- |
-| `sugarbun-sys` | FFI to the system JavaScriptCore. Unsafe stays here. |
+| `sugarbun-sys` | FFI. GLib API on Linux, system framework C API on macOS. Unsafe stays here. |
 | `sugarbun` | The engine library. Permissions, SWC bundling, host `fetch`, evaluation, structured result. |
 | `sugarbun-cli` | The `sugarbun` binary. Supervisor and worker. This is the `deno run` stand-in and the sandbox boundary. |
 | `sugarbun-ffi` | A small C ABI, generated with cbindgen, for in-process use from languages other than Rust. |
 | `bindings/python` | PyO3 and maturin. The default Python call spawns the CLI. |
 
-**Proposal.** Those crate names and the split above. The Rust core, the C-API FFI, and a Python-reachable API are decisions. The crate boundaries are a layout proposal.
+**Proposal.** Those crate names and the split above. The Rust core, the GLib-on-Linux / framework-on-macOS FFI split, and a Python-reachable API are decisions. The crate boundaries are a layout proposal.
 
 ## Repo layout
 
@@ -100,7 +114,7 @@ docs/
   security.md
 ```
 
-No Node binding directory in the first cut. No vendored JavaScriptCore tree.
+No Node binding directory in the first cut. The WebKit tree is not committed. The musl build fetches a pinned tarball.
 
 ## Language bindings
 
@@ -116,11 +130,11 @@ Details and sketches: [docs/architecture.md](docs/architecture.md).
 
 ## Prerequisites
 
-On macOS, run the binary. The system JavaScriptCore framework is already there. Building from source uses the framework headers from the SDK.
+On macOS, run the CLI. The system JavaScriptCore framework is already there. Building it uses the framework headers from the SDK.
 
-On Linux, install the JavaScriptCoreGTK package from apt, yum, or whichever package manager you use. Building needs the development headers (`libjavascriptcoregtk-4.1-dev` on Debian and Ubuntu). Running needs the shared library.
+On Linux, the default binary is a static musl build. Running it does not mean installing `libjavascriptcoregtk` from apt or yum. That package is glibc, and the legacy C headers it used to ship are not the API we bind.
 
-**Proposal.** The pkg-config name we build against is `javascriptcoregtk-4.1`. Confirm the soname before locking it. The microVM image, if you use one, is responsible for installing that shared library. We do not vendor it.
+**Proposal.** The musl build compiles upstream WebKit as JSCOnly with `ENABLE_JSC_GLIB_API` (that switch landed in August 2025) and statically links JavaScriptCore, GLib, and ICU into the CLI. The WebKit version is pinned. The tree is downloaded at build time, not committed.
 
 ## Getting started
 
@@ -230,7 +244,7 @@ Before evaluation, SWC compiles the entry module and the modules it imports, and
 
 **Proposal.** The bundled script is a classic script, not a native JavaScriptCore module graph. We would have to write the module loader ourselves, and the bundle exists so we don't. Top-level `await` is handled by wrapping the bundle in an async function and pumping the job queue on the worker thread until it is idle. `fetch` needs that, or promises never settle.
 
-The language surface is the system engine's ECMAScript surface. sugarbun does not vendor a newer parser than JSC can run, and it does not add Node globals.
+The language surface is whatever JavaScriptCore that binary linked. On macOS that follows the OS. On Linux it follows the pinned build. They can differ by a version, and we test both. sugarbun does not add Node globals.
 
 **Proposal** for the host globals in the first cut:
 
@@ -260,9 +274,10 @@ The guest is untrusted. The host process that launches sugarbun is trusted. suga
 
 **Proposal** for how the caps are enforced:
 
-- Linux: cgroup v2 `memory.max` and `cpu.max` on the worker, then `SIGKILL` to the worker's process group when time runs out.
-- macOS: `setrlimit` plus the same process-group kill. macOS has no cgroups, so the cap is coarser. Production untrusted runs belong on Linux, or inside the microVM you already run.
+- Linux (the musl binary): cgroup v2 `memory.max` and `cpu.max` on the worker, then `SIGKILL` to the worker's process group when time runs out. cgroups are a kernel feature, so musl versus glibc does not change them.
+- macOS CLI: `setrlimit` plus the same process-group kill. macOS has no cgroups, so the cap is coarser. The macOS CLI is still a real target, not a toy.
 - Both: the JavaScriptCore watchdog stays unused. Private SPI.
+- MicroVM: later. It wraps the musl binary. It is not required for the caps above.
 
 If the worker is inside the Python process, none of those OS controls are safe to apply. [Security](docs/security.md) is the long version, including what is left unprotected on purpose.
 
@@ -274,23 +289,27 @@ Grouped so they can be answered in a pass. The default under each one is the rec
 
 **1. Do we own the FFI, or take a bindings crate?**
 
-`rusty_jsc` 0.1.0 (April 2023, Wasmer) wraps `<JavaScriptCore/JavaScript.h>` and was written to avoid GTK. `javascriptcore-rs` 2.0.0 (2026) wraps the GObject API and depends on glib. That is a Linux library, and it is the wrong surface for the system framework on macOS.
+Linux binds the GLib API (`jsc_context_evaluate` and the rest of `jsc/jsc.h`). macOS binds the system framework's C API. `javascriptcore-rs` 2.0.0 wraps the GLib API, and it also pulls glib-rs and expects a distro pkg-config library. That fights a static musl build, and it would drag GLib onto the Mac. `rusty_jsc` 0.1.0 wraps `<JavaScriptCore/JavaScript.h>`, which is the header WebKitGTK stopped installing.
 
-**Default:** own `sugarbun-sys`. Generate an allowlist with bindgen, trim it by hand, check the bindings in. Use `rusty_jsc` as a map of the C API. Keep `javascriptcore-rs` off the dependency list.
+**Default:** own `sugarbun-sys`, with two backends behind one Rust trait. Linux: a bindgen allowlist of `jsc/jsc.h` from the pinned JSC we build. macOS: a bindgen allowlist of the SDK's `JavaScriptCore/JavaScript.h`. Neither third-party crate is a dependency. They stay useful as maps of the two APIs.
 
-**2. Does the Linux system library export the C API we just chose?**
+**2. Is the legacy C API gone on both platforms?**
 
-The public JavaScriptCoreGTK headers are the GObject API (`jsc_context_new`, `jsc_context_evaluate` in `jsc/jsc.h`). The GObject layer calls the C API internally (`JSGlobalContextCreate`, `JSEvaluateScript`), but distro packages often do not ship those headers and often do not export the symbols.
+On Linux, yes for planning purposes. WebKitGTK stopped installing the legacy JavaScriptCore headers in February 2023 (WebKit pull 10056). The comment on that change calls the C API not public. The GLib headers are what a supported build installs. Since August 2025, a JSCOnly build can enable that same GLib API with `ENABLE_JSC_GLIB_API`, without building GTK. The symbols for the old C API can still sit inside the library. We do not bind them.
 
-**Default:** check `nm` on `libjavascriptcoregtk` before writing FFI. If `JSEvaluateScript` is exported, one C-API binding serves both operating systems, linked to `JavaScriptCore.framework` on macOS and to `libjavascriptcoregtk` on Linux. If it is not exported, keep a single Rust engine API and two small FFI backends: the C API on macOS, the GObject C functions on Linux. Still the system package. Still no forked JavaScriptCore.
+Apple's framework is a different story. Its public API is still the C API. A Mac does not ship the GLib JavaScriptCore API. Forcing GLib onto the macOS CLI would mean shipping our own JSC and GLib and ignoring the framework that is already there.
 
-**3. Which soname, and how old a system is in range?**
+**Default:** the musl binary uses only the GLib API. The macOS CLI uses only the system framework C API. One engine API in Rust, two FFI backends. We do not look for `JSEvaluateScript` on Linux, and we do not ship GLib on macOS.
 
-**Default:** pkg-config `javascriptcoregtk-4.1`, macOS 13 and newer. The ECMAScript floor is whatever that library implements. Revisit 6.0 when the distros we care about treat it as the default. Dynamic link only. Build needs headers. Run needs the shared library. The ~33 MB installed size is the reason for the system package.
+**3. Where does the musl binary get JavaScriptCore?**
+
+musl cannot dynamically link the distro `libjavascriptcoregtk`. That shared library is glibc. The earlier lean toward the system package, about 33 MB installed, does not survive "musl is the default."
+
+**Default:** build upstream WebKit as JSCOnly with `ENABLE_JSC_GLIB_API=ON`. Pin the version. Statically link JavaScriptCore, GLib, and ICU into the musl CLI, so the runtime dependency list is empty. Fetch a tarball at build time. Do not commit the WebKit tree, and do not fork it unless a musl build forces a patch. If a patch is required, keep it as a short in-tree series against that pin. No glibc build and no distro `.so` in the first cut. macOS keeps floating with the OS framework, so the two binaries can be on different engine versions. Test both.
 
 **4. Where do the generated bindings live?**
 
-**Default:** checked into `sugarbun-sys`, so a Python wheel build does not need libclang. Regenerating them is a maintainer step when the allowlist changes.
+**Default:** checked into `sugarbun-sys`, one file per backend. A macOS CLI build then does not need the WebKit tarball, and a normal Rust compile does not need libclang. Regenerating them is a maintainer step when the pin or the allowlist changes.
 
 ### Bundling and the language surface
 
@@ -350,15 +369,15 @@ The dictation says the run returns the output. A script and a tool export are di
 
 **Default:** yes. `sugarbun run` forks a worker (same binary, internal `--worker`). The parent sets the cgroup, `setpgid`, and rlimits, then waits. On deadline it sends `SIGKILL` to the process group. The parent does not run guest JavaScript. One binary, two processes. The JSC watchdog stays unused.
 
-**16. What does macOS enforce, given there are no cgroups?**
+**16. What does the macOS CLI enforce, given there are no cgroups?**
 
-**Default:** `setrlimit` for address space and CPU time, plus the process-group kill for wall clock. Document the gap. Untrusted production traffic runs on Linux or inside Firecracker or gVisor. sugarbun still runs on macOS for development, because the framework is already there.
+**Default:** `setrlimit` for address space and CPU time, plus the process-group kill for wall clock. Document the gap. The macOS CLI is a first-class target anyway. The hard cgroup cap lives on the musl Linux binary. A microVM is not required to make either CLI real, and it is not part of this milestone.
 
 **17. Is host `fetch` the whole network story?**
 
 A domain allowlist inside `fetch` does nothing for a guest that can open a socket some other way.
 
-**Default:** the guest has no socket API. `fetch` is the only network path, and the allowlist is checked there. No seccomp, no network namespace, and no firewall rule in the first cut. An operator who wants a kernel guarantee puts the binary in gVisor or a microVM, which is already the intended outer wall.
+**Default:** the guest has no socket API. `fetch` is the only network path, and the allowlist is checked there. No seccomp, no network namespace, and no firewall rule in the first cut. A kernel-level network wall is a microVM question, and the microVM comes after the macOS CLI and the musl binary (question 36).
 
 **18. What environment does the worker inherit?**
 
@@ -394,7 +413,7 @@ cgroups and `kill(-pgid)` target a process. Applied to an in-process engine, the
 
 **24. Python via PyO3 and maturin, and what does the wheel contain?**
 
-**Default:** yes, PyO3 and maturin, under `bindings/python`. The wheel includes the `sugarbun` CLI and calls that binary for `run()`. It does not link JavaScriptCore into the CPython process for the default API. In-process `Context` is a build feature that does link it. Linux wheels are tied to the distro's `libjavascriptcoregtk` (dynamic link, not a manylinux vendored lib). macOS wheels use the system framework. Also publish an sdist.
+**Default:** yes, PyO3 and maturin, under `bindings/python`. The wheel includes a prebuilt `sugarbun` CLI and calls that binary for `run()`. Linux wheels carry the static musl CLI, which runs on musl and on glibc hosts and does not need `libjavascriptcoregtk`. macOS wheels carry a CLI linked to the system framework. The wheel does not link JavaScriptCore into CPython for the default API. In-process `Context` is a build feature that does. The sdist does not compile WebKit. Building JSC is the sugarbun release build. If the CLI is missing, `run()` fails with an error that says so.
 
 **25. A stable C ABI via cbindgen?**
 
@@ -428,11 +447,11 @@ cgroups and `kill(-pgid)` target a process. Applied to an in-process engine, the
 
 ### Platforms and packaging
 
-**32. Where does the binary have to run, besides a developer laptop?**
+**32. Which binaries do we actually ship, and in what order?**
 
-Luke wants it usable as-is or inside Firecracker or gVisor. A dynamic link to `libjavascriptcoregtk` means the guest image has that shared library installed. Musl images usually do not.
+The macOS CLI and a musl Linux CLI are the targets. musl is the default Linux build. A microVM is possible after both exist, because a static musl binary does not need a glibc rootfs full of WebKit.
 
-**Default:** glibc and the distro package. No musl build and no Windows build in the first cut. The microVM image installs `libjavascriptcoregtk`. macOS stays a system-framework build for local runs.
+**Default:** ship in this order. First, a macOS CLI on Apple Silicon (`aarch64-apple-darwin`), linked to the system framework. Intel macOS joins if the same framework link is cheap. Second, `x86_64-unknown-linux-musl`, fully static, as the default Linux artifact. Add `aarch64-unknown-linux-musl` before any microVM image, not before the macOS CLI. No Windows build. No glibc build in the first cut. A fully static musl binary is also what a glibc server runs, so we do not need a second Linux libc to be useful there.
 
 **33. Rust edition and minimum toolchain?**
 
@@ -444,9 +463,15 @@ Luke wants it usable as-is or inside Firecracker or gVisor. A dynamic link to `l
 
 **35. License?**
 
-The dictation does not name one.
+The dictation does not name one. A static link of JavaScriptCore and GLib also means their licenses (BSD and LGPL, among others) apply to the musl binary. That is a reason to pick early, and a reason not to guess here.
 
-**Default:** leave it unset. No `LICENSE` file until Luke picks one.
+**Default:** leave sugarbun's license unset. No `LICENSE` file until Luke picks one. When the pin happens, record the WebKit and GLib license obligations next to the version pin.
+
+**36. What is the microVM milestone, once the CLIs exist?**
+
+The original note still stands: the executor should be able to live in Firecracker or gVisor. This round puts that after the macOS CLI and the musl default. sugarbun does not grow a VMM.
+
+**Default:** milestone 3 is a documented guest that runs the static musl binary. A small root with that binary as init is enough for Firecracker. gVisor, if we want it, is the same binary inside a different outer wall. No VMM code in this repo. The CLI work does not wait on this. Caps, `fetch`, and the permission flags already exist on the bare binary. The microVM adds a kernel boundary, not a new JavaScript API.
 
 ## Docs
 

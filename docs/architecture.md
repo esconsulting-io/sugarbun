@@ -5,8 +5,9 @@ Planning notes for the sugarbun Rust core. Decisions and proposals match the [RE
 ## What is decided
 
 - The implementation language is Rust. The engine is not written as a C program.
-- Rust calls JavaScriptCore through its C API, using FFI.
-- macOS uses the system JavaScriptCore framework. Linux uses the system JavaScriptCoreGTK library.
+- Rust calls JavaScriptCore through FFI. Linux uses the GLib API (`jsc/jsc.h`). macOS uses the system framework's C API. The legacy C headers are not the Linux API. WebKitGTK stopped installing them in 2023.
+- The first binary is a macOS CLI. The default Linux binary is musl and statically links a JavaScriptCore we build.
+- A microVM guest comes after those two CLIs. sugarbun does not implement the VMM.
 - SWC bundles the guest module before JavaScriptCore sees it.
 - The guest default is no network, no environment, no filesystem, with explicit grants, plus memory, CPU, and runtime caps.
 - Python has to be able to call the API. Other languages follow from a C ABI and from the CLI.
@@ -66,18 +67,18 @@ bindings/python  -->  sugarbun-cli (ships the binary)
 
 ### `sugarbun-sys`
 
-The allowlist is the small set the engine actually calls: create a context, evaluate, convert values, set a property, install a host function, throw and catch an exception, pump jobs. Bindgen generates it, we trim it, and the result is checked in.
+The allowlist is the small set the engine actually calls: create a context, evaluate, convert values, set a property, install a host function, throw and catch an exception, pump jobs. Bindgen generates it, we trim it, and the result is checked in. Two backends, one Rust trait in front. The engine crate never mentions which FFI it is on.
 
-Linking:
+| Target | FFI | Link |
+| --- | --- | --- |
+| macOS CLI | System C API, `JavaScriptCore/JavaScript.h` | `JavaScriptCore.framework` from the SDK |
+| musl Linux | GLib API, `jsc/jsc.h` (`jsc_context_evaluate` and friends) | Static link of a JSCOnly build with `ENABLE_JSC_GLIB_API=ON`, plus GLib and ICU |
 
-| Target | Link |
-| --- | --- |
-| macOS | `JavaScriptCore.framework` from the SDK |
-| Linux | `pkg-config --libs javascriptcoregtk-4.1`, dynamic |
+The Linux backend does not call `JSEvaluateScript`. That C API is what WebKitGTK treats as non-public, and this plan treats it as going away. The macOS backend does not link GLib. Apple's framework does not ship that API, and the macOS CLI is supposed to run against the framework that is already on the machine.
 
-If the Linux shared library does not export the C API symbols, this crate grows a second backend that calls the GObject C functions (`jsc_context_evaluate` and the matching value and class calls). The engine crate above it stays on one Rust API. Question 2 in the README is the check that decides which of those two is real.
+`javascriptcore-rs` is a useful map of the GLib calls and a poor dependency: it expects a distro pkg-config library and glib-rs, which is the opposite of a static musl binary, and it would drag GLib onto macOS. `rusty_jsc` maps the legacy C headers. Neither crate is on the dependency list.
 
-`rusty_jsc` is a useful reference for the C API shape. It is not the plan to depend on it: the release is 0.1.0 from April 2023, and its Linux story is the C header rather than the distro GObject library. `javascriptcore-rs` tracks JavaScriptCoreGTK and glib, which would pull a GObject stack onto a macOS build that already has a C framework. The sys crate stays ours either way.
+**Proposal.** The musl release build fetches a pinned WebKit tarball and configures JSCOnly with the GLib API enabled. The tree is not a git submodule and not a fork. A musl-only patch, if the build forces one, lives as a short series next to the pin. The checked-in bindings mean a macOS compile does not download WebKit.
 
 ### `sugarbun`
 
@@ -190,7 +191,7 @@ cbindgen generates the header from the Rust types so the two cannot drift quietl
 
 `run` builds the JSON request, starts the CLI, and decodes the JSON result. It releases the GIL while the child runs. The wheel carries the CLI binary so a caller does not depend on `PATH`.
 
-On Linux the CLI is dynamically linked to `libjavascriptcoregtk`. The wheel documents that requirement. We do not vendor the library to satisfy manylinux. An sdist covers environments that build their own.
+On Linux the wheel ships the prebuilt static musl CLI. That binary runs on musl and on glibc and does not need a distro WebKit package. On macOS the wheel ships a CLI linked to the system framework. The sdist does not compile WebKit. Building JavaScriptCore is the sugarbun release pipeline. `pip install` is not a WebKit build.
 
 `Context` links `sugarbun` and therefore JavaScriptCore into the Python process. It is off unless the feature is selected, so the default wheel stays a driver around the CLI.
 
@@ -210,5 +211,6 @@ One context, one thread, the worker's main thread. Host `fetch` blocks that thre
 
 - A Node-API crate. The CLI is the interop if a Node host appears.
 - A plugin system for host functions. The host surface is the small set in the README.
-- A bundled copy of JavaScriptCore.
+- A committed copy of the WebKit tree, and a glibc build that links the distro `libjavascriptcoregtk`.
+- A microVM or a VMM. The musl binary is what a later guest image runs.
 - Tokio, or any async runtime, in the first cut.
