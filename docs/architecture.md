@@ -6,9 +6,10 @@ Planning notes for the sugarbun Rust core. Decisions and proposals match the [RE
 
 - The implementation language is Rust. The engine is not written as a C program.
 - Rust calls JavaScriptCore through FFI. Linux uses the GLib API (`jsc/jsc.h`). macOS uses the system framework's C API. The legacy C headers are not the Linux API. WebKitGTK stopped installing them in 2023.
-- The first binary is a macOS CLI. The default Linux binary is musl and statically links a JavaScriptCore we build.
-- A microVM guest comes after those two CLIs. sugarbun does not implement the VMM.
-- SWC bundles the guest module before JavaScriptCore sees it.
+- The first binary is a macOS CLI. The Linux binary is glibc and dynamically links the distro `libjavascriptcoregtk`. No musl build, no WebKit source build, no static GLib or ICU.
+- A microVM guest comes after those two CLIs. The image installs `libjavascriptcoregtk`. sugarbun does not implement the VMM.
+- `sugarbun-sys` is ours. Hand-trimmed, checked-in bindings for both backends. JavaScriptCore moves slowly enough that those files are not regenerated on every build.
+- npm packages are supported. The supervisor bundles them from a lockfile, outside the sandbox. The guest never installs or resolves. JavaScriptCore has no Node built-ins, so a package that needs one fails unless we polyfill it.
 - The guest default is no network, no environment, no filesystem, with explicit grants, plus memory, CPU, and runtime caps.
 - Python has to be able to call the API. Other languages follow from a C ABI and from the CLI.
 - The CLI is the `deno run` shape: run one module or a one-off command.
@@ -72,13 +73,11 @@ The allowlist is the small set the engine actually calls: create a context, eval
 | Target | FFI | Link |
 | --- | --- | --- |
 | macOS CLI | System C API, `JavaScriptCore/JavaScript.h` | `JavaScriptCore.framework` from the SDK |
-| musl Linux | GLib API, `jsc/jsc.h` (`jsc_context_evaluate` and friends) | Static link of a JSCOnly build with `ENABLE_JSC_GLIB_API=ON`, plus GLib and ICU |
+| glibc Linux | GLib API, `jsc/jsc.h` (`jsc_context_evaluate` and friends) | Dynamic link of the distro `libjavascriptcoregtk`, pinned by a base image such as Debian 13 |
 
-The Linux backend does not call `JSEvaluateScript`. That C API is what WebKitGTK treats as non-public, and this plan treats it as going away. The macOS backend does not link GLib. Apple's framework does not ship that API, and the macOS CLI is supposed to run against the framework that is already on the machine.
+The Linux backend does not call `JSEvaluateScript`. That C API is what WebKitGTK treats as non-public. The macOS backend does not link GLib. Apple's framework does not ship that API.
 
-`javascriptcore-rs` is a useful map of the GLib calls and a poor dependency: it expects a distro pkg-config library and glib-rs, which is the opposite of a static musl binary, and it would drag GLib onto macOS. `rusty_jsc` maps the legacy C headers. Neither crate is on the dependency list.
-
-**Proposal.** The musl release build fetches a pinned WebKit tarball and configures JSCOnly with the GLib API enabled. The tree is not a git submodule and not a fork. A musl-only patch, if the build forces one, lives as a short series next to the pin. The checked-in bindings mean a macOS compile does not download WebKit.
+The bindings are hand-trimmed and checked in. `javascriptcore-rs` and `rusty_jsc` are not dependencies. A normal build does not need libclang. The Linux link still needs the shared library from the image. We do not compile WebKit.
 
 ### `sugarbun`
 
@@ -119,13 +118,12 @@ pub fn run(request: &RunRequest) -> Result<RunOutput, RunError>;
 
 Responsibilities of the engine:
 
-1. Resolve the entry file and its relative imports.
-2. Bundle with `swc_core` to one script, with a source map.
-3. Create one JavaScriptCore context on the calling thread. The context type is not `Send`.
-4. Install `console`, `fetch`, and the `sugarbun` global, closed over the grants.
-5. Evaluate. If the bundle needs top-level `await`, evaluate an async wrapper and pump jobs until idle.
-6. If `call` is set, invoke that export with the JSON args and serialize the return value back to JSON.
-7. Turn a guest exception into `Err`. Do not abort the process for a JavaScript exception. The supervisor abort is only for the timeout and for a hard limit.
+1. On the supervisor, before the worker exists: read the lockfile, bundle the entry and its npm packages to one script and a source map. This step can read `node_modules`. The worker never does.
+2. Create one JavaScriptCore context on the worker thread. The context type is not `Send`.
+3. Install `console`, `fetch`, and the `sugarbun` global, closed over the grants.
+4. Evaluate. If the bundle needs top-level `await`, evaluate an async wrapper and pump jobs until idle.
+5. If `call` is set, invoke that export with the JSON args and serialize the return value back to JSON.
+6. Turn a guest exception into `Err`. Do not abort the process for a JavaScript exception. The supervisor abort is only for the timeout and for a hard limit.
 
 `fetch` is a host function. The engine performs the HTTP request. JavaScriptCore does not get a TCP API. The client to start with is `ureq`, so the engine does not take a Tokio dependency.
 
@@ -191,17 +189,55 @@ cbindgen generates the header from the Rust types so the two cannot drift quietl
 
 `run` builds the JSON request, starts the CLI, and decodes the JSON result. It releases the GIL while the child runs. The wheel carries the CLI binary so a caller does not depend on `PATH`.
 
-On Linux the wheel ships the prebuilt static musl CLI. That binary runs on musl and on glibc and does not need a distro WebKit package. On macOS the wheel ships a CLI linked to the system framework. The sdist does not compile WebKit. Building JavaScriptCore is the sugarbun release pipeline. `pip install` is not a WebKit build.
+On Linux the wheel is manylinux. It ships the CLI and does not vendor `libjavascriptcoregtk`. The runtime dependency on that distro library is documented. On macOS the wheel ships a CLI linked to the system framework. The sdist does not compile WebKit. `pip install` is not a WebKit build.
 
 `Context` links `sugarbun` and therefore JavaScriptCore into the Python process. It is off unless the feature is selected, so the default wheel stays a driver around the CLI.
 
-## Proposal: bundling
+## Bundling
 
-SWC runs inside the worker, in-process. The entry file's relative `import` graph is the whole world. TypeScript types are stripped. The emit is one classic script plus a source map.
+npm packages are in. The supervisor bundles. The worker only evaluates.
 
-JavaScriptCore's own module loader is a host hook. We would be writing a second resolver next to SWC. The bundle replaces that hook.
+1. The caller has a lockfile and an installed tree. sugarbun does not run the install.
+2. The supervisor resolves bare specifiers from that lockfile. A resolve hook rejects Node core modules.
+3. The bundler emits one classic script plus a source map.
+4. An SWC visitor walks that script for unbound Node globals.
+5. Errors stop here. The worker does not start.
+6. The worker receives the script. It has no `node_modules` and no resolver.
 
-Top-level `await` and `fetch` need a job queue. The worker thread evaluates, then drains microtasks and host promises until the queue is empty or the supervisor's deadline arrives. There is no `setTimeout` in the first cut, so the queue going idle is a real condition, not "idle until the next timer."
+### Node built-in check
+
+Two layers, both outside the sandbox. The bundler provides the first. SWC provides the second, including when the bundler is rolldown. The visitor does not depend on which bundler won question 37.
+
+**Resolve hook.** Any `import` or `require` of a Node core module fails. The diagnostic names the builtin, the package, and the file. The list is the whole Node builtin set, not a handful of examples: `fs`, `fs/promises`, `node:fs`, `path`, `net`, `http`, `crypto`, `child_process`, `os`, `stream`, `util`, `buffer`, and the rest, with and without the `node:` prefix. A module on the polyfill list resolves to that polyfill instead.
+
+**SWC visitor.** Over the final bundle, flag unbound references to:
+
+| Name | Typical shape |
+| --- | --- |
+| `process` | `process.env` |
+| `Buffer` | `Buffer.from` |
+| `require` | a `require` that survived bundling |
+| `__dirname`, `__filename` | path globals from CommonJS |
+| `global` | Node's `global` |
+| `setImmediate` | Node's timer |
+
+**Proposal.** `typeof process !== "undefined"` and optional chaining (`process?.version`) are warnings. They are how isomorphic packages ask "am I on Node?" A bare reference is an error. Question 42 holds that policy.
+
+**Static limits.** These are not caught, and we do not pretend they are:
+
+- `require(expr)` when `expr` is not a string literal
+- `globalThis['process']` and other computed lookups
+- `eval` and `new Function`
+
+The runtime still has none of those globals. A bare name that slipped through throws. **Proposal:** getting `process`, `Buffer`, `require`, `__dirname`, `__filename`, `global`, or `setImmediate` off the global object fails loudly, so the computed form is not a silent `undefined`.
+
+`sugarbun check` is the same two layers without a worker (question 44).
+
+The library is still open (question 37). `rolldown` 1.2.15 exposes `Bundler::new` and async `generate` in Rust. `rspack_binding_api` says it is not a public Rust API, so rspack is a Node CLI from our side. `swc_bundler` 57.0.0 is a Rust crate and the fallback. The leading candidate is rolldown, with any async runtime confined to this step on the supervisor.
+
+JavaScriptCore's own module loader is a host hook we do not implement. The bundle replaces it.
+
+Top-level `await` and `fetch` need a job queue. The worker thread evaluates, then drains microtasks and host promises until the queue is empty or the supervisor's deadline arrives. There is no `setTimeout` in the first cut, so the queue going idle is a real condition.
 
 ## Proposal: threads
 
@@ -211,6 +247,7 @@ One context, one thread, the worker's main thread. Host `fetch` blocks that thre
 
 - A Node-API crate. The CLI is the interop if a Node host appears.
 - A plugin system for host functions. The host surface is the small set in the README.
-- A committed copy of the WebKit tree, and a glibc build that links the distro `libjavascriptcoregtk`.
-- A microVM or a VMM. The musl binary is what a later guest image runs.
+- A WebKit source build, a musl target, and a static link of GLib or ICU. Linux uses the distro shared library.
+- Install or module resolution inside the guest. That work is over before the worker starts.
+- A microVM or a VMM. The later guest image installs `libjavascriptcoregtk` and runs the glibc binary.
 - Tokio, or any async runtime, in the first cut.
