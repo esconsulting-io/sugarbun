@@ -10,7 +10,7 @@ The host is trusted. The shell user, the Python process, and whatever launches `
 
 What the sandbox is for:
 
-- The guest does not open network connections except `fetch` to a hostname the host listed.
+- The guest does not open network connections. `fetch` is a message to the parent, and the parent connects only to a hostname the host listed. The worker itself has no HTTP client.
 - The guest does not read environment variables except names the host listed.
 - The guest does not read files except under prefixes the host listed, and does not write files.
 - A guest that loops, allocates, or hangs dies inside a memory cap, a CPU cap, and a wall-clock cap, and the host survives.
@@ -41,25 +41,27 @@ Recommended starting cap for an agent tool: 128 MiB, one CPU, 30 seconds. Those 
 
 ## Proposal: network
 
-`fetch` is implemented in Rust on the worker. The JavaScript global calls back into the host. There is no socket, HTTP client, or DNS API anywhere else on the guest global object.
+`fetch` in the guest serializes a request and writes it to a pipe or socketpair inherited from the parent. The worker does not resolve DNS, does not connect, and does not link an HTTP client. There is no socket, HTTP client, or DNS API anywhere else on the guest global object.
 
-For each request, including each redirect:
+The parent is the process that connects. For each request, including each redirect:
 
 1. Parse the URL. Require `https`.
 2. Compare the hostname to the allowlist. Exact match. No wildcards in the first cut.
 3. Resolve and connect only if the address is not loopback, link-local, a private range, or a cloud metadata address. An opt-in flag can relax that for a lab.
-4. Cap redirects (five), and cap the request body and the response body (1 MiB each).
-5. Stop when the run's deadline hits, even if the peer is slow.
+4. Cap redirects (five), and cap the request body and the response body (1 MiB each). Refuse an oversize frame before reading it.
+5. Stop when the run's deadline hits, even if the peer is slow. Closing the channel aborts the request. The killed worker is not around to read a late response.
 
-No cookies are stored. The script may set request headers.
+No cookies are stored. The script may set request headers. The message layout, the in-flight cap, and what happens on kill are the proposal in the architecture note (questions 51 and 52).
 
-This is an application allowlist. It holds only because the guest has no second way onto the network. A kernel-level block (network namespace, seccomp, a firewall) is out of the first cut. The later microVM milestone is the place to get that guarantee. The guest image there installs `libjavascriptcoregtk` and runs the glibc binary. The CLIs do not wait on it.
+The parent treats that channel as hostile. A worker can ask for anything. The checks above are what say no. A bug in them is a bug in the parent, which is the process that has the network.
 
-npm runs in the parent, and only when sugarbun is bundling a source file. `sugarbun bundle` and `sugarbun run` of a `.ts` or `.js` file run `npm ci` there. A `.sugar` run does not install and does not resolve. sugarbun does not keep a registry allowlist. The guest still cannot `fetch` a registry unless that host was granted. The SWC pass on a `.sugar` file does not use the network.
+This is an application allowlist. It holds on the parent. The worker no longer needs a network of its own, which is what makes two later walls possible: a seccomp filter that denies `socket` and `connect`, and an empty network namespace. Neither is decided. Landlock for files is in the same state (question 19). The later microVM milestone is still the kernel boundary beyond those. The guest image there installs `libjavascriptcoregtk` and runs the glibc binary. The CLIs do not wait on it.
+
+npm runs in the parent, and only when sugarbun is bundling a source file, which is before the worker exists. `sugarbun bundle` and `sugarbun run` of a `.ts` or `.js` file run `npm ci` there. A `.sugar` run does not install and does not resolve. sugarbun does not keep a registry allowlist. The guest still cannot `fetch` a registry unless that host was granted. The SWC pass on a `.sugar` file does not use the network.
 
 ## WebCrypto
 
-`crypto.subtle`, `crypto.getRandomValues`, and `crypto.randomUUID` are host functions on the worker, the same kind of surface as `fetch`. They are not a grant. A tool can hash, encrypt, and draw random bytes with no `--allow-*` flag. It still cannot open a socket, read a file, or see the environment through this API.
+`crypto.subtle`, `crypto.getRandomValues`, and `crypto.randomUUID` are host functions on the worker. Unlike `fetch`, they do not leave the process. They are not a grant. A tool can hash, encrypt, and draw random bytes with no `--allow-*` flag. It still cannot open a socket, read a file, or see the environment through this API.
 
 `getRandomValues` uses the operating system's CSPRNG. It is not `Math.random`, and it is not a seed the guest can set. `randomUUID` is formatted from those bytes. `subtle` work dies when the worker does. It does not outlive the deadline and it does not run in the parent.
 
@@ -77,7 +79,7 @@ The trusted in-process engine applies the same filter in the `sugarbun.env` bind
 
 There is no write, delete, or directory listing function in the first cut.
 
-The worker process itself still has whatever filesystem rights the OS user has. The guarantee is "guest JavaScript has no API for it," plus careful path checks on the API we do expose. A bug in those checks is a sandbox bug. Landlock (Linux) and `sandbox-exec` (macOS) on the worker are the follow-up, and they are worth doing once the worker process exists, because they wrap the worker without wrapping the Python host.
+The worker process itself still has whatever filesystem rights the OS user has. The guarantee is "guest JavaScript has no API for it," plus careful path checks on the API we do expose. A bug in those checks is a sandbox bug. Landlock (Linux) and `sandbox-exec` (macOS) on the worker are the follow-up, and they are worth doing once the worker process exists, because they wrap the worker without wrapping the Python host. They are not decided. `fetch` moving to the parent means that follow-up does not also have to let the worker connect.
 
 ## Proposal: memory, CPU, and time
 
@@ -124,13 +126,13 @@ Practical consequences for an in-process caller:
 - Do not put the Python pid in the sugarbun cgroup.
 - Do not point the process-group kill at the interpreter.
 - Expect a runaway script to pin a core and to allocate until the host is in trouble.
-- There is no cancellation that saves the host. Cancellation of `run` is `SIGKILL` on the worker. Cancellation of `Context.eval` is not a feature in the first cut.
+- There is no cancellation that saves the host. Cancellation of `run` is `SIGKILL` on the worker, and the parent aborts the HTTP it was doing for that worker. Cancellation of `Context.eval` is not a feature in the first cut.
 
-The worker's grants still apply in-process: `fetch`, env, and file reads honor the same allowlists. What you lose in-process is the hard stop, not the permission checks. Both matter. The hard stop is the one that cannot be faked inside the host address space.
+The worker's grants still apply in-process: env and file reads honor the same allowlists. A trusted in-process `fetch` runs in the caller, because there is no worker channel to send it on. The caller is already allowed to have a network. What you lose in-process is the hard stop, not the permission checks. Both matter. The hard stop is the one that cannot be faked inside the host address space.
 
 ## Residual risk, stated plainly
 
-- A bug in the `fetch` allowlist or the path canonicalizer is a breakout, up to the worker's OS rights. The OS sandbox follow-up (Landlock, `sandbox-exec`) is how we shrink that.
+- A bug in the parent's `fetch` checks is a connection the host did not grant. The channel from the worker is untrusted input. The OS sandbox follow-up (seccomp, an empty network namespace, Landlock, `sandbox-exec`) is how we shrink what a worker bug can still do. None of those are decided. A bug in the path canonicalizer is a breakout, up to the worker's OS rights.
 - The worker may still read files that the OS user can read if there is a bug in our code, because the first cut does not add a kernel file policy.
 - On Linux the worker loads the distro `libjavascriptcoregtk`. A bug there is a base-image bump. On macOS the worker uses the system framework, and the OS update is the bump.
 - The parent treats stdout as the JSON return value. `console.log` is on stderr and is not parsed as the result. A killed child may leave a partial write. The parent treats a partial or missing JSON value as a failure.

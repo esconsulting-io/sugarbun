@@ -10,6 +10,7 @@ Planning notes for the sugarbun Rust core. Decisions and proposals match the [RE
 - A microVM guest comes after those two CLIs. The image installs `libjavascriptcoregtk`. sugarbun does not implement the VMM.
 - `sugarbun-sys` is ours. Hand-trimmed, checked-in bindings for both backends. JavaScriptCore moves slowly enough that those files are not regenerated on every build.
 - `sugarbun run <file>` runs a source entry or a `.sugar` artifact. The extension decides. A source run bundles on the fly (`npm ci`, both Node checks) and then evaluates. A `.sugar` run does not install or re-bundle. Grants and limits apply to the worker either way.
+- Guest `fetch` is a message to the parent over an inherited pipe or socketpair. The worker does not do HTTP and does not link an HTTP client. The parent enforces the allowlist, redirects, private and metadata addresses, body caps, and the deadline, then performs the request. The worker has no need for network access. A later seccomp filter or an empty network namespace is enabled by that, and neither is decided.
 - The `.sugar` file is JSON format 1: `format`, `sugarbun`, `engine_target`, `code`, `source_map`. `bundle` may return a SHA-256 of those bytes. `run` does not check it. An unknown `format` is refused.
 - Hash locking, storage, submitter auth, signing, and trust between two machines belong to the host. sugarbun does not do them.
 - JavaScriptCore has no Node built-ins. A package that needs one fails while bundling, unless we polyfill it. A `.sugar` run still applies the SWC pass to the `code` field before the worker starts.
@@ -31,13 +32,15 @@ sugarbun run <file>
   resolve hook + SWC pass    refuse an unknown format
   one script                 SWC pass on code
         \                    /
-         worker evaluates
+         fork the worker
+         worker: evaluate, no HTTP client
+         parent: fetch frames, allowlist, HTTP
          same grants, same caps
 ```
 
-Untrusted evaluation uses two processes for either file. The parent applies the cgroup or the rlimits and kills the process group on the deadline. The parent does not create a JavaScriptCore context. When the path is source, the parent runs `npm ci` and the bundler first, then forks. When the path is a `.sugar` file, the parent parses it and skips the install. The worker only evaluates. A bug in the guest takes the worker down. The parent reports the exit.
+Untrusted evaluation uses two processes for either file. The parent applies the cgroup or the rlimits and kills the process group on the deadline. The parent does not create a JavaScriptCore context. When the path is source, the parent runs `npm ci` and the bundler first, then forks. When the path is a `.sugar` file, the parent parses it and skips the install. The worker only evaluates. Guest `fetch` writes a request on a channel inherited from the parent. The parent does the HTTP. A bug in the guest takes the worker down. The parent reports the exit.
 
-Bundling is not inside the guest. It needs the network for `npm ci` and it needs the source tree. That is the opposite of the worker. `sugarbun bundle` is that prepare step with no worker afterwards.
+Bundling is not inside the guest. It needs the network for `npm ci` and it needs the source tree. That is the opposite of the worker. `sugarbun bundle` is that prepare step with no worker afterwards. After the fork, the network stays with the parent. The worker does not keep a way to open a connection.
 
 In-process evaluation skips the supervisor. The engine library runs inside the caller. That path is for trusted code. [Security](security.md) explains why the OS limits cannot move in-process with a Python host.
 
@@ -141,14 +144,14 @@ Running a `.sugar` file:
 Worker, either way:
 
 1. Create one JavaScriptCore context on the worker thread. The context type is not `Send`.
-2. Install `console` (wired to stderr), `fetch`, `crypto`, and the `sugarbun` global, closed over the grants. `sugarbun.env.get` sees only `--allow-env` names. `crypto` is the Web Crypto global, not Node's module.
+2. Install `console` (wired to stderr), `fetch`, `crypto`, and the `sugarbun` global. `sugarbun.env.get` sees only `--allow-env` names. `crypto` is the Web Crypto global, not Node's module. `fetch` on this global only writes a request to the parent and waits for a response frame. It does not connect.
 3. Evaluate. If the script needs top-level `await`, evaluate an async wrapper and pump jobs until idle.
 4. Call the default export with the JSON argument, if one was passed. Serialize the return value as JSON. That string is stdout. A value that is not JSON is an error.
 5. Turn a guest exception into `Err`. Stdout stays empty on that failure. The parent abort is only for the timeout and for a hard limit.
 
-`fetch` is a host function. The engine performs the HTTP request. JavaScriptCore does not get a TCP API. The HTTP library to start with is `ureq`, so the execute path does not take a Tokio dependency.
+`fetch` in the worker is a host function that serializes the request. The parent performs the HTTP. JavaScriptCore does not get a TCP API, and the worker does not link an HTTP client. The parent's client is question 52. The worker stays off Tokio either way.
 
-`crypto` is a host object on the same global. `getRandomValues` and `randomUUID` are synchronous. `subtle` returns promises and shares the job pump with `fetch`. The bytes come from the OS CSPRNG. The leading proposal is RustCrypto plus `getrandom` (question 50), the same code on both backends. `require("crypto")` and `node:crypto` never resolve to this object.
+`crypto` is a host object on the same global, and unlike `fetch` it stays in the worker. `getRandomValues` and `randomUUID` are synchronous. `subtle` returns promises and shares the job pump. The bytes come from the OS CSPRNG. The leading proposal is RustCrypto plus `getrandom` (question 50), the same code on both backends. `require("crypto")` and `node:crypto` never resolve to this object.
 
 ### `sugarbun-cli`
 
@@ -169,10 +172,12 @@ Startup sequence for `run`:
 1. Parse flags. Reject bare `--allow-net` and bare `--allow-env`. Dispatch on the extension.
 2. Source: `npm ci`, bundle, both Node checks. Stop on failure. Do not fork.
 3. `.sugar`: parse, refuse an unknown format, run the SWC pass on `code`. Do not install. Do not compare a hash.
-4. Fork. The child and the parent both call `setpgid`, so the worker is in its own process group before either side proceeds. The child applies rlimits, then execs the same binary as `--worker` with a cleared environment and the script.
-5. The parent, on Linux, puts that pid into a new cgroup under `SUGARBUN_CGROUP` and sets `memory.max` and `cpu.max`. If that cgroup cannot be created, the parent kills the child and exits with an error.
-6. The parent waits with the timeout. On expiry it sends `SIGKILL` to the process group, then waits.
-7. The parent returns the child's stdout, which is the JSON return value, and the exit status. stderr is passed through as logs. A partial stdout from a killed child is a failure, not a result.
+4. Create the supervisor channel. **Proposal:** a socketpair. One end will belong to the parent. The other is inherited across the fork and is not stdout or stderr.
+5. Fork. The child and the parent both call `setpgid`, so the worker is in its own process group before either side proceeds. The child applies rlimits, then execs the same binary as `--worker` with a cleared environment, the inherited channel, and the script.
+6. The parent, on Linux, puts that pid into a new cgroup under `SUGARBUN_CGROUP` and sets `memory.max` and `cpu.max`. If that cgroup cannot be created, the parent kills the child and exits with an error.
+7. The parent waits with the timeout and, at the same time, reads `fetch` frames. For each one it enforces the allowlist, redirects, address checks, and body caps, then performs the HTTP and writes the response. The framing is question 51. The HTTP client is question 52.
+8. On expiry the parent sends `SIGKILL` to the process group, closes the channel, and aborts every request still in flight. It then waits.
+9. The parent returns the child's stdout, which is the JSON return value, and the exit status. stderr is passed through as logs. A partial stdout from a killed child is a failure, not a result.
 
 One worker, one script. Parallel tools are parallel processes.
 
@@ -275,11 +280,35 @@ The `.sugar` file is one JSON object. Fields: `format`, `sugarbun`, `engine_targ
 
 JavaScriptCore's own module loader is a host hook we do not implement. The bundle replaces it.
 
-Top-level `await` and `fetch` need a job queue. The worker thread evaluates, then drains microtasks and host promises until the queue is empty or the supervisor's deadline arrives. There is no `setTimeout` in the first cut, so the queue going idle is a real condition.
+Top-level `await` and `fetch` need a job queue. The worker thread evaluates, then drains microtasks and host promises until the queue is empty or the supervisor's deadline arrives. A `fetch` promise is one of those jobs. It completes when the parent writes a response, or fails when the channel closes. There is no `setTimeout` in the first cut, so the queue going idle is a real condition.
+
+## Proposal: fetch between parent and worker
+
+The worker has no HTTP stack. `fetch` in the guest builds a request and writes it to the supervisor channel. The parent is the process that connects.
+
+```
+worker                          parent
+fetch()                         read a frame
+  write {id, method, url,         check host, redirect, address, size
+         headers, body}           perform HTTP
+  promise waits                   write {id, status, headers, body}
+  job pump resolves it
+```
+
+**Proposal** for the channel and the messages. Questions 51 and 52 hold the two choices that are still open. The rest of this shape is the recommendation those questions assume.
+
+- **Channel.** A socketpair created before the fork. The worker inherits one end. stdout is still the JSON return value. stderr is still logs. The worker's environment stays empty, so the channel is a fixed inherited descriptor rather than a path passed in an environment variable. Two pipes are the alternative if a socketpair is awkward on one of the targets.
+- **Framing.** A 4-byte big-endian length, then that many bytes. The parent rejects an oversize length before it reads the body. The cap is the 1 MiB body limit plus a small header budget. Newline-delimited JSON is the alternative, and it makes raw bodies awkward.
+- **Request.** An id, the method, the URL, the headers, and the body. The id exists so more than one `fetch` can be waiting.
+- **Response.** The same id, the status, the headers, and the body, or an error string. The parent follows redirects and rechecks each one, so the worker does not see the hops. One frame for the whole response fits under the body cap. Chunked streaming is the alternative, using the same id, if the cap later grows past what the parent should buffer.
+- **In flight.** At most 8 requests at once. Another `fetch` fails until one of them finishes. The cap is there so a guest cannot pile unbounded work on the parent.
+- **Cancellation.** Killing the worker closes the parent's end of the channel and aborts every request with that worker's ids. The parent does not wait out a slow server after the deadline. A late response is discarded. The parent is not in the worker's process group.
+
+Trusted in-process `Context.eval` has no worker and no channel. A `fetch` there runs in the caller, which is already trusted and already allowed to have a network. The isolated `run` path is the one that splits the HTTP out.
 
 ## Proposal: threads
 
-One context, one thread, the worker's main thread. Host `fetch` blocks that thread. The supervisor's timer is on the parent, so a stuck request still dies at the deadline. The engine type that owns the context is not shared across threads.
+One context, one thread, the worker's main thread. That thread evaluates and pumps jobs. It writes a `fetch` frame and waits for the matching response. It does not open a socket. The parent's timer still kills the worker at the deadline, and the in-flight HTTP dies with that kill. The engine type that owns the context is not shared across threads.
 
 ## What this layout leaves out on purpose
 
@@ -289,4 +318,4 @@ One context, one thread, the worker's main thread. Host `fetch` blocks that thre
 - Hash locking, artifact storage, submitter auth, signing, and a trust policy between two machines. A host such as AgentFlow does that around the `.sugar` file.
 - Linking WebCore to borrow its `SubtleCrypto`. The host implements WebCrypto. Node's `crypto` module is not part of that.
 - A microVM or a VMM. The later guest image installs `libjavascriptcoregtk` and runs the glibc binary.
-- Tokio on the worker. If the bundler needs a small runtime to `block_on` one future, that runtime stays inside the bundle step and is not used when `run` is given a `.sugar` file.
+- Tokio on the worker. If the bundler needs a small runtime to `block_on` one future, that runtime stays inside the bundle step and is not used when `run` is given a `.sugar` file. The parent's HTTP client is a separate question, and the default there is a blocking client.

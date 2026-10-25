@@ -10,7 +10,7 @@ The CLI is shaped like `deno run`: `sugarbun run` and the `--allow-*` flags. Tha
 
 On macOS the CLI uses the system JavaScriptCore framework. On Linux the binary is glibc and links the distro `libjavascriptcoregtk`, spoken to through the GLib API (`jsc/jsc.h`). The legacy JavaScriptCore C headers are not the Linux plan. WebKitGTK stopped installing them in 2023. We do not build WebKit, and we do not statically link GLib or ICU.
 
-The core is Rust. This is not a C program. Rust talks to JavaScriptCore through FFI: the GLib API on Linux, and the system framework's C API on macOS, because that is still the public API on a Mac. The rest of the engine lives in Rust: bundling, permissions, the host `fetch`, and the limits. Reaching that API from Python, and then from other languages, is a goal on equal footing with the CLI.
+The core is Rust. This is not a C program. Rust talks to JavaScriptCore through FFI: the GLib API on Linux, and the system framework's C API on macOS, because that is still the public API on a Mac. The rest of the engine lives in Rust: bundling, permissions, the host `fetch`, and the limits. `fetch` is the parent's HTTP call. The worker only forwards it. Reaching that API from Python, and then from other languages, is a goal on equal footing with the CLI.
 
 This repository is the plan. Nothing here is implemented yet.
 
@@ -58,15 +58,18 @@ sugarbun run <file> [--allow-*] [--args JSON]
         |
         +-- .ts .js .mjs .cjs
         |     parent: npm ci, bundle, both Node checks
-        |     then the worker, under the grants and the caps
         |
         +-- .sugar
-              parent: parse the file, refuse an unknown format,
-                      SWC pass on the code field
-              then the same worker, under the same grants and caps
+        |     parent: parse the file, refuse an unknown format,
+        |             SWC pass on the code field
+        |
+        +-- then the same worker, under the same grants and caps
+              worker has no HTTP client and no network
+              fetch() writes a request on an inherited pipe or socketpair
+              parent checks the allowlist and performs the HTTP
 ```
 
-A source run bundles on the fly from the local `package.json` and lockfile. A `.sugar` run does not install, does not resolve, and does not re-bundle. The worker is the same either way: one process group, cgroups or rlimits, process-group kill on the deadline, JSON on stdout. The install for a source file stays in the parent, before the fork, because `npm ci` needs the network and the source tree. The guest never sees that.
+A source run bundles on the fly from the local `package.json` and lockfile. A `.sugar` run does not install, does not resolve, and does not re-bundle. The worker is the same either way: one process group, cgroups or rlimits, process-group kill on the deadline, JSON on stdout. The install for a source file stays in the parent, before the fork, because `npm ci` needs the network and the source tree. The guest never sees that. The worker never sees the network either. Guest `fetch` is a message to the parent.
 
 `sugarbun bundle <entry> -o tool.sugar` is the same prepare step without the worker. It writes the artifact.
 
@@ -103,6 +106,8 @@ These are settled. They are not in [Open questions](#open-questions).
 **Deno compatibility is the CLI shape only.** `sugarbun run` takes the same kind of grant flags as `deno run`: `--allow-net`, `--allow-env`, `--allow-read`. There is no `Deno` object. Environment variables still have to reach the script. They arrive through the host API, `sugarbun.env.get(name)`, and only the names granted with `--allow-env`. A bare `--allow-env` grants nothing. The worker process does not inherit the caller's environment.
 
 **The return value is the result.** A tool's default export is a function. sugarbun calls it and writes `JSON.stringify` of the return value to stdout, and nothing else. `console.log` and `console.error` go to stderr, so a log line cannot corrupt the result. There is no second mode where stdout is the script's console output, no `--call` flag, and no `--json` envelope wrapping the value. `--args '<json>'` is the single argument to that function when the host has one. A throw leaves stdout empty, prints the error on stderr, and exits non-zero. The return value has to be JSON. A function, a bigint, or `undefined` is a failed run, not a second encoding.
+
+**`fetch` runs in the parent.** The worker does not do HTTP and does not link an HTTP client. Guest `fetch` serializes the request and writes it on a pipe or socketpair inherited from the parent. That channel is not stdout. The parent enforces `--allow-net`, rechecks every redirect, rejects private and metadata addresses, enforces the body caps and the deadline, performs the request, and sends the response back. The worker needs no network access. That split is what makes a later seccomp filter denying `socket` and `connect`, and an empty network namespace, possible on the worker. Neither is decided. The message layout is a proposal (questions 51 and 52).
 
 **`run` accepts a source file or a `.sugar` file.** The extension is the whole dispatch. `.ts`, `.js`, `.mjs`, and `.cjs` are source. `.sugar` is the artifact. sugarbun does not sniff a magic header, so a renamed file is whatever its extension says, and any other extension is an error. A source `run` bundles on the fly: `npm ci` from the local `package.json` and lockfile, both Node checks, then the worker. A `.sugar` `run` parses the file and does not install or re-bundle. Grants, memory, CPU, and the timeout apply to that worker in both cases. There is no `--bundle` flag.
 
@@ -308,7 +313,7 @@ export default async function () {
 }
 ```
 
-`fetch("https://other.example.com")` fails even in that run. **Proposal:** the allowlist is hostnames, `https` only, and a redirect is checked again against the same list.
+`fetch("https://other.example.com")` fails even in that run. The worker only forwards the call. The parent is what rejects the host. **Proposal:** the allowlist is hostnames, `https` only, and a redirect is checked again against the same list. Question 10 is the full rule.
 
 ### What a host gets back
 
@@ -372,7 +377,7 @@ node_modules/some-pkg/index.js:4  error  unbound Node global "process"
 
 Either layer failing during a bundle means no `.sugar` file is written, and a source `run` does not start the worker. The SWC pass failing on a `.sugar` file means that `run` does not start the worker either.
 
-**Proposal.** The bundled script is a classic script, not a native JavaScriptCore module graph. We would have to write the module loader ourselves, and the bundle exists so we don't. Top-level `await` is handled by wrapping the bundle in an async function and pumping the job queue on the worker thread until it is idle. `fetch` needs that, or promises never settle.
+**Proposal.** The bundled script is a classic script, not a native JavaScriptCore module graph. We would have to write the module loader ourselves, and the bundle exists so we don't. Top-level `await` is handled by wrapping the bundle in an async function and pumping the job queue on the worker thread until it is idle. A `fetch` promise settles when the parent writes a response, not when the worker finishes an HTTP call.
 
 The language surface is whatever JavaScriptCore that binary linked. On macOS that follows the OS. On Linux it follows `libjavascriptcoregtk` in the pinned base image. They can differ by a version, and we test both. sugarbun does not add Node globals.
 
@@ -382,7 +387,7 @@ The language surface is whatever JavaScriptCore that binary linked. On macOS tha
 | --- | --- |
 | ECMAScript built-ins | Yes, whatever that JavaScriptCore build has |
 | `console.log`, `console.error` | Yes, and both write to stderr so stdout stays the JSON return value |
-| `fetch` | Yes, and it throws unless the domain was allowed |
+| `fetch` | Yes. The worker serializes it. The parent allows the host and does the HTTP |
 | `sugarbun.env.get(name)` | Yes, and it only sees allowed names |
 | `sugarbun.readText(path)`, `sugarbun.readBytes(path)` | Yes, and only under an allowed prefix |
 | `crypto.subtle`, `crypto.getRandomValues`, `crypto.randomUUID` | Yes. Host global, not a Node module. Implementation is question 50 |
@@ -422,7 +427,7 @@ The numbers, when they exist, come from running sugarbun itself. They are not co
 - **Cold start.** Process start through a trivial `run` that returns.
 - **`.ts` versus `.sugar`.** The same tool, once as a source file and once as an already bundled artifact, so the on-the-fly bundle shows up.
 - **Per-run process and cgroup overhead.** The parent, the worker, and the Linux cgroup setup, beside a run that does almost no JavaScript.
-- **`fetch`.** One granted request, including the host allowlist check.
+- **`fetch`.** One granted request. The parent does the allowlist check and the HTTP. The worker only waits for the response frame.
 - **Memory.** The worker's footprint for a small script, under the cap.
 
 Results land next to this plan after the CLI can run them. Until then, no figures.
@@ -443,7 +448,7 @@ Debian 13 ships both. The current public GLib API is 6.0: headers in `jsc/jsc.h`
 
 **6. How do promises and top-level `await` finish?**
 
-**Default:** wrap the bundle so top-level `await` works, and pump the JavaScriptCore job queue on the worker thread until it is idle or the deadline hits. `fetch` completes on that same thread. No native JSC module loader.
+**Default:** wrap the bundle so top-level `await` works, and pump the JavaScriptCore job queue on the worker thread until it is idle or the deadline hits. A `fetch` promise settles when a response arrives from the parent on the inherited channel. The worker thread does not perform HTTP. No native JSC module loader.
 
 **7. Which non-standard syntax, and do we keep source maps?**
 
@@ -513,7 +518,9 @@ The dictation says to document `allow` and `allow-env`, and to show a file read 
 
 **10. How strict is the domain allowlist?**
 
-**Default:** hostnames only, `https` only, no wildcards. Parse the URL, compare the host, and run the same check on every redirect (cap five). Reject loopback, link-local, private ranges, and cloud metadata addresses unless a separate opt-in flag is set. Cap request and response bodies at 1 MiB each. Methods: GET, POST, PUT, PATCH, DELETE. No cookies. The script can set headers itself, including `Authorization`.
+The parent enforces this. The worker forwards the method, the URL, the headers, and the body, and does not resolve or connect.
+
+**Default:** hostnames only, `https` only, no wildcards. Parse the URL, compare the host, and run the same check on every redirect (cap five). Reject loopback, link-local, private ranges, and cloud metadata addresses unless a separate opt-in flag is set. Cap request and response bodies at 1 MiB each. Methods: GET, POST, PUT, PATCH, DELETE. No cookies. The script can set headers itself, including `Authorization`. A frame bigger than the cap is rejected before the parent reads the rest of it (question 51).
 
 **13. What can file access do?**
 
@@ -527,7 +534,7 @@ The dictation says to document `allow` and `allow-env`, and to show a file read 
 
 **15. Is the timeout a second process?**
 
-**Default:** yes. `sugarbun run` forks a worker (same binary, internal `--worker`). The parent sets the cgroup, `setpgid`, and rlimits, then waits. On deadline it sends `SIGKILL` to the process group. The parent does not run guest JavaScript. One binary, two processes. The JSC watchdog stays unused.
+**Default:** yes. `sugarbun run` forks a worker (same binary, internal `--worker`). The parent sets the cgroup, `setpgid`, and rlimits, then waits. On deadline it sends `SIGKILL` to the process group and drops any `fetch` the parent was performing for that worker. The parent does not run guest JavaScript. The parent does perform HTTP. One binary, two processes. The JSC watchdog stays unused.
 
 **16. What does the macOS CLI enforce, given there are no cgroups?**
 
@@ -535,15 +542,15 @@ The dictation says to document `allow` and `allow-env`, and to show a file read 
 
 **17. Is host `fetch` the whole network story?**
 
-A domain allowlist inside `fetch` does nothing for a guest that can open a socket some other way.
+The HTTP call itself is no longer in the worker. A guest that can open a socket some other way still walks around the allowlist.
 
-**Default:** the guest has no socket API. `fetch` is the only network path, and the allowlist is checked there. No seccomp, no network namespace, and no firewall rule in the first cut. A kernel-level network wall is a microVM question, and the microVM comes after both CLIs (question 36).
+**Default:** the guest has no socket API, and the worker does not link an HTTP client. `fetch` is a message to the parent, and the parent is the only place a run connects. That is what this cut ships. A seccomp filter that denies `socket` and `connect`, and an empty network namespace for the worker, are possible because the worker no longer needs the network. They are not decided. Landlock is the same kind of follow-up for files (question 19). A microVM remains the later kernel boundary (question 36). This question stays open until someone chooses whether the first cut grows that filter.
 
 **19. Do we add an OS file sandbox in the first cut?**
 
 Path checks in the host function still leave a bug in our own code as a way out, and the worker process otherwise has the OS user's permissions.
 
-**Default:** path checks only, in the first cut. Landlock on Linux and `sandbox-exec` on macOS are the follow-up once the worker process exists. They fit the worker cleanly, because they do not have to wrap the Python host.
+**Default:** path checks only, in the first cut. Landlock on Linux and `sandbox-exec` on macOS are the follow-up once the worker process exists. They fit the worker cleanly, because they do not have to wrap the Python host. Moving `fetch` into the parent means a file policy on the worker does not also have to allow the worker to connect. That policy is still not decided. Neither is seccomp (question 17).
 
 ### Process model
 
@@ -593,11 +600,25 @@ Linux wheel shape is decided: manylinux, CLI included, `libjavascriptcoregtk` no
 
 **30. Does the engine use Tokio?**
 
-**Default:** no Tokio on the worker. The public `run` call is synchronous and returns a result. Host HTTP uses a blocking client on the worker thread, with the run timeout as its deadline. A small job pump settles `fetch` promises. Tokio inside a library that may be loaded into a Python process fights asyncio. `ureq` is the HTTP client to start from, so we do not pull a runtime in through `reqwest`. The bundle step (`bundle`, or `run` of a source file) may `block_on` one bundler future (question 37). `run` of a `.sugar` file does not start that runtime.
+The worker does not perform HTTP. Whether the parent's client is blocking or async is question 52.
+
+**Default:** no Tokio on the worker, and none on the public `run` signature. The worker job pump settles a `fetch` promise when a response frame arrives. The bundle step (`bundle`, or `run` of a source file) may `block_on` one bundler future (question 37). `run` of a `.sugar` file does not start that runtime. Tokio inside a library that may be loaded into a Python process fights asyncio.
+
+**51. How are `fetch` messages framed?**
+
+The channel is decided. It is a pipe or socketpair the worker inherits, not a connection the worker opens. stdout stays the JSON return value, and stderr stays the logs, so `fetch` does not ride either of those. The byte layout is not decided.
+
+**Default:** one inherited socketpair. Each message is a 4-byte big-endian length and then a body. The parent refuses a length above the body cap plus a small budget for the headers, and it refuses before reading the rest. A request carries an id, a method, a URL, headers, and a body. A response carries the same id, a status, headers, and a body, or an error. The parent follows redirects, so the worker sees the final response. Up to 8 requests may be in flight. A further `fetch` fails until one finishes. Two pipes, or newline-delimited JSON, are the alternatives. One response frame is enough while the body cap is 1 MiB. Chunked streaming is the alternative if that cap grows.
+
+When the parent kills the worker, it closes its end of the channel and aborts every request it was making for that id. A response that shows up after the kill is discarded. The parent is not in the worker's process group, so the `SIGKILL` does not hit the parent.
+
+**52. Is the parent's HTTP client blocking or async?**
+
+**Default:** blocking, on a parent thread that is not the thread waiting for the child to exit. One slow request then cannot stop the parent from reading the next frame or from reaching the deadline. The worker does not link that client. An async client on the parent is the alternative if one thread should multiplex the in-flight cap. That alternative is what would pull Tokio into the supervisor. It is not the default.
 
 **31. How does a caller cancel a run?**
 
-**Default:** kill the worker process group. From Python, closing the `run` handle or calling cancel does that. No cooperative cancellation signal into JavaScript in the first cut. In-process trusted eval has no kill switch that spares the host. Document that, and keep untrusted work on the worker. Stopping `bundle`, or the prepare step of a source `run`, is stopping that process. It is not a guest kill.
+**Default:** kill the worker process group. From Python, closing the `run` handle or calling cancel does that. The parent also closes the `fetch` channel and aborts the requests it was making (question 51). No cooperative cancellation signal into JavaScript in the first cut. In-process trusted eval has no kill switch that spares the host. Document that, and keep untrusted work on the worker. Stopping `bundle`, or the prepare step of a source `run`, is stopping that process. It is not a guest kill.
 
 ### Platforms and packaging
 
