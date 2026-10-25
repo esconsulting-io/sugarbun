@@ -624,6 +624,5 @@ The order is settled. macOS CLI, then the glibc Linux CLI, then a microVM. The g
 ## Docs
 
 - [LICENSE](LICENSE) — MIT for this repository. Copyright 2026 esconsulting-io. The system JavaScriptCore and GLib libraries stay under their own LGPL and BSD terms, dynamically linked.
-- [Benchmarks](#benchmarks) — the cases to measure from sugarbun once it runs. No figures in this file.
 - [docs/architecture.md](docs/architecture.md) — Rust core, FFI, crate boundaries, bindings, startup sequence.
 - [docs/security.md](docs/security.md) — threat model, grants, cgroups, and why an in-process embed is trusted only.
