@@ -1,6 +1,6 @@
 # Architecture
 
-Planning notes for the sugarbun Rust core. Decisions and proposals match the [README](../README.md). Open questions stay there so this file does not grow a second list.
+Planning notes for the sugarbun Rust core. The product introduction is the [README](../README.md). Settled calls and the open questions live in [decisions](decisions.md). The threat model is in [security](security.md). This file does not keep a second copy of the question list.
 
 ## What is decided
 
@@ -46,7 +46,7 @@ In-process evaluation skips the supervisor. The engine library runs inside the c
 
 There is no daemon in this layout. A warm process that evaluated each tool in-process would share the fate of every tool. A daemon that spawned a worker per tool would be the CLI with extra steps.
 
-A host such as AgentFlow may store the `.sugar` file, hash it, and decide who may submit it. sugarbun returns a content hash from `bundle` and then runs the path it was given. It does not lock or compare that hash. The README has the integration note.
+A host such as AgentFlow may store the `.sugar` file, hash it, and decide who may submit it. sugarbun returns a content hash from `bundle` and then runs the path it was given. It does not lock or compare that hash. The integration note is in [decisions](decisions.md).
 
 ## Proposal: crates
 
