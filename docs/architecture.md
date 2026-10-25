@@ -17,6 +17,8 @@ Planning notes for the sugarbun Rust core. Decisions and proposals match the [RE
 - Deno compatibility is the CLI shape only: `sugarbun run` and `--allow-*`. There is no `Deno` namespace. Granted environment names are read with `sugarbun.env.get`.
 - A tool's default export is a function. Its return value is JSON on stdout. `console.log` and `console.error` go to stderr.
 - npm install is client-side only. A normal `package.json` and lockfile, `npm ci`, then resolve from `node_modules`. No URL imports, no `jsr:`, no `npm:` specifiers, no curated set. The server has no registry.
+- sugarbun itself is MIT, copyright 2026 esconsulting-io. `libjavascriptcoregtk` (LGPL-2.1 and BSD) and GLib (LGPL-2.1) stay dynamic shared libraries. This repo does not vendor them. macOS uses the system framework, which this repo does not distribute.
+- The guest gets WebCrypto: `crypto.subtle`, `crypto.getRandomValues`, `crypto.randomUUID`. Node's `crypto` module is still rejected. A bare JavaScriptCore context does not provide the API. WebCore is where WebKit implements it, and we do not link WebCore.
 
 ## Two phases
 
@@ -130,12 +132,14 @@ Server responsibilities:
 1. Recompute the content hash. Reject a mismatch with the locked hash.
 2. Run the SWC visitor again. Reject on error. Do not re-bundle.
 3. Create one JavaScriptCore context on the worker thread. The context type is not `Send`.
-4. Install `console` (wired to stderr), `fetch`, and the `sugarbun` global, closed over the grants. `sugarbun.env.get` sees only `--allow-env` names.
+4. Install `console` (wired to stderr), `fetch`, `crypto`, and the `sugarbun` global, closed over the grants. `sugarbun.env.get` sees only `--allow-env` names. `crypto` is the Web Crypto global, not Node's module.
 5. Evaluate. If the bundle needs top-level `await`, evaluate an async wrapper and pump jobs until idle.
 6. Call the default export with the JSON argument, if one was passed. Serialize the return value as JSON. That string is stdout. A value that is not JSON is an error.
 7. Turn a guest exception into `Err`. Stdout stays empty on that failure. The parent abort is only for the timeout and for a hard limit.
 
 `fetch` is a host function. The engine performs the HTTP request. JavaScriptCore does not get a TCP API. The HTTP library to start with is `ureq`, so the execute path does not take a Tokio dependency.
+
+`crypto` is a host object on the same global. `getRandomValues` and `randomUUID` are synchronous. `subtle` returns promises and shares the job pump with `fetch`. The bytes come from the OS CSPRNG. The leading proposal is RustCrypto plus `getrandom` (question 50), the same code on both backends. `require("crypto")` and `node:crypto` never resolve to this object.
 
 ### `sugarbun-cli`
 
@@ -230,7 +234,7 @@ npm packages are in, on the client. The server only evaluates an artifact.
 
 Two layers on the client. The bundler provides the first. SWC provides the second, including when the bundler is rolldown. The visitor does not depend on which bundler won question 37. The server repeats only the SWC layer.
 
-**Resolve hook.** Any `import` or `require` of a Node core module fails. The diagnostic names the builtin, the package, and the file. The list is the whole Node builtin set, not a handful of examples: `fs`, `fs/promises`, `node:fs`, `path`, `net`, `http`, `crypto`, `child_process`, `os`, `stream`, `util`, `buffer`, and the rest, with and without the `node:` prefix. A module on the polyfill list resolves to that polyfill instead.
+**Resolve hook.** Any `import` or `require` of a Node core module fails. The diagnostic names the builtin, the package, and the file. The list is the whole Node builtin set, not a handful of examples: `fs`, `fs/promises`, `node:fs`, `path`, `net`, `http`, `crypto`, `node:crypto`, `child_process`, `os`, `stream`, `util`, `buffer`, and the rest, with and without the `node:` prefix. A module on the polyfill list resolves to that polyfill instead. Node's `crypto` module is not on that list. The Web Crypto global is installed later, by the worker, and is a different object.
 
 **SWC visitor.** Over the final bundle, flag unbound references to:
 
@@ -273,5 +277,6 @@ One context, one thread, the worker's main thread. Host `fetch` blocks that thre
 - A plugin system for host functions. The host surface is the small set in the README.
 - A WebKit source build, a musl target, and a static link of GLib or ICU. Linux uses the distro shared library.
 - Install, module resolution, or a registry client on the server. That work finished on the client, before the artifact existed.
+- Linking WebCore to borrow its `SubtleCrypto`. The host implements WebCrypto. Node's `crypto` module is not part of that.
 - A microVM or a VMM. The later guest image installs `libjavascriptcoregtk` and runs the glibc binary.
 - Tokio on the execute path. If the client bundler needs a small runtime to `block_on` one future, that runtime stays inside `bundle` and is not linked into the server.

@@ -18,7 +18,7 @@ What the sandbox is for:
 What the sandbox is not for:
 
 - A hostile host. If the caller is malicious, the game is already over.
-- Supply-chain compromise of sugarbun, SWC, or the JavaScriptCore we link. On Linux that is the pinned build. On macOS that is the system framework.
+- Supply-chain compromise of sugarbun, SWC, the crypto crates, or the JavaScriptCore we link. On Linux that is the pinned build. On macOS that is the system framework.
 - CPU speculation bugs, and other hardware attacks that need a kernel boundary. A microVM is the later milestone for that, after the macOS CLI and the glibc Linux CLI exist. sugarbun does not implement Firecracker or gVisor.
 - A malicious package the developer installed on the client. The sandbox still contains the bundle. The server does not review the registry, because it never talks to one.
 - Hiding one trusted in-process eval from another inside the same process. They share an address space.
@@ -56,6 +56,14 @@ No cookies are stored. The script may set request headers.
 This is an application allowlist. It holds only because the guest has no second way onto the network. A kernel-level block (network namespace, seccomp, a firewall) is out of the first cut. The later microVM milestone is the place to get that guarantee. The guest image there installs `libjavascriptcoregtk` and runs the glibc binary. The CLIs do not wait on it.
 
 npm and the registry are a client concern. `sugarbun bundle` runs `npm ci` on the developer machine. The server's allowlist never includes a registry, because the execute phase has no installer and no resolver. The guest still cannot `fetch` a registry unless that host was granted. The server's own recheck does not use the network.
+
+## WebCrypto
+
+`crypto.subtle`, `crypto.getRandomValues`, and `crypto.randomUUID` are host functions on the worker, the same kind of surface as `fetch`. They are not a grant. A tool can hash, encrypt, and draw random bytes with no `--allow-*` flag. It still cannot open a socket, read a file, or see the environment through this API.
+
+`getRandomValues` uses the operating system's CSPRNG. It is not `Math.random`, and it is not a seed the guest can set. `randomUUID` is formatted from those bytes. `subtle` work dies when the worker does. It does not outlive the deadline and it does not run in the parent.
+
+Node's `crypto` module is still missing. `require("crypto")` and `node:crypto` fail at bundle time. A bug in the host implementation is a bug in the worker, bounded by the same caps as the rest of the guest. It is not a second sandbox.
 
 ## Proposal: environment
 

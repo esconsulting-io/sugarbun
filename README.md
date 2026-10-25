@@ -20,7 +20,7 @@ Decisions already made are written as decisions. Anything this plan fills in is 
 
 Unlike Bun, sugarbun is not a JavaScript or TypeScript development environment. It is a cross-platform executor for a single module or a one-off command.
 
-It is not Node.js. Standard ECMAScript is available, to the extent the system JavaScriptCore on that machine implements it. Only a small set of host functions is added on top. `fetch` is the one Luke called out.
+It is not Node.js. Standard ECMAScript is available, to the extent the system JavaScriptCore on that machine implements it. Only a small set of host functions is added on top. `fetch` is one. WebCrypto is the other: `crypto.subtle`, `crypto.getRandomValues`, and `crypto.randomUUID`. Node's `crypto` module is not.
 
 It is not a package manager, a test runner, a language server, or a long-running application server.
 
@@ -30,6 +30,7 @@ It is not a package manager, a test runner, a language server, or a long-running
 - Run code that a person wrote or that an agent wrote, including AgentFlow tools.
 - Default to no network, no environment variables, and no filesystem, and require an explicit grant for each.
 - Cap memory, CPU, and runtime.
+- Provide WebCrypto (`crypto.subtle`, `crypto.getRandomValues`, `crypto.randomUUID`). Do not provide Node's `crypto` module.
 - On the client, bundle the module and its npm dependencies with a Rust bundler into one artifact. On the server, evaluate that artifact in JavaScriptCore. The server does not install packages.
 - Ship a Rust core. On Linux it binds the JavaScriptCore GLib API. On macOS it binds the system framework.
 - Ship a macOS CLI first, then a glibc Linux CLI that dynamically links the distro `libjavascriptcoregtk`.
@@ -40,7 +41,7 @@ It is not a package manager, a test runner, a language server, or a long-running
 ## Non-goals
 
 - A general JavaScript toolchain. No package manager, no test runner, no bundler you publish packages with. The client bundles a tool so the server can run the artifact. Publishing packages is not sugarbun's job, and the server does not install them.
-- Node compatibility. JavaScriptCore has no Node built-ins (`fs`, `Buffer`, `process`, `net`, and the rest). A package that needs one fails unless sugarbun polyfills that name. The guest never installs packages and never resolves modules.
+- Node compatibility. JavaScriptCore has no Node built-ins (`fs`, `Buffer`, `process`, `net`, `crypto`, and the rest). A package that needs one fails unless sugarbun polyfills that name. Node's `crypto` module is not polyfilled. WebCrypto is a host global, not that module. The guest never installs packages and never resolves modules.
 - Writing a VMM. A microVM guest is a later milestone. The image installs `libjavascriptcoregtk`. sugarbun does not implement Firecracker or gVisor.
 - Windows. Luke scoped this to macOS and Linux.
 - musl. Linux is glibc.
@@ -85,7 +86,9 @@ These are settled. They are not in [Open questions](#open-questions).
 
 **Wheels.** Linux wheels are manylinux. They do not vendor `libjavascriptcoregtk`. The wheel documents a runtime dependency on the distro library from the pinned image. macOS wheels link the system framework.
 
-**Dynamic LGPL.** `libjavascriptcoregtk` and GLib are LGPL (and BSD) and stay shared libraries on the system. sugarbun does not statically incorporate them, so the binary does not take on a static-link obligation. sugarbun's own license is still unset (question 35).
+**sugarbun is MIT.** Copyright 2026 esconsulting-io. The grant is the standard MIT terms in [`LICENSE`](LICENSE). That file covers this repository. It does not relicense anything we link.
+
+**Dynamic LGPL, alongside MIT.** `libjavascriptcoregtk` is LGPL-2.1 and BSD. GLib is LGPL-2.1. Both stay shared libraries on the system. sugarbun does not vendor them, does not statically link them, and does not ship their object files, so there is no relink kit to publish and no step that turns sugarbun into LGPL. The Linux wheel documents the distro package as a runtime dependency. Replacing that `.so` is how a user exercises the LGPL right to swap the library. The library's copyright notices and source ship with the distro package, not in this repo. macOS links the system `JavaScriptCore.framework`, which this repo does not distribute. MIT does not change Apple's terms for that framework, and it does not change the LGPL and BSD terms of the Linux libraries.
 
 **Deno compatibility is the CLI shape only.** `sugarbun run` takes the same kind of grant flags as `deno run`: `--allow-net`, `--allow-env`, `--allow-read`. There is no `Deno` object. Environment variables still have to reach the script. They arrive through the host API, `sugarbun.env.get(name)`, and only the names granted with `--allow-env`. A bare `--allow-env` grants nothing. The worker process does not inherit the caller's environment.
 
@@ -95,7 +98,9 @@ These are settled. They are not in [Open questions](#open-questions).
 
 **npm packages are ordinary, and only the client installs them.** A tool ships a normal `package.json` and a lockfile. `sugarbun bundle` runs a normal `npm ci` on the developer machine and resolves from that `node_modules`. Nothing curated, nothing vendored, no private installer. URL imports, `jsr:` specifiers, and `npm:` specifiers are rejected. The server has no registry question. It never contacts npm. The bundler is Rust, linked into the client-side `bundle` call. Which library is question 37. The hard limit stays: JavaScriptCore is not Node, so a package that needs a Node built-in fails unless that built-in is one we polyfill.
 
-**Node built-ins are caught before the script runs.** On the client, two layers. A resolve hook rejects `import` / `require` of a Node core module (`fs`, `node:*`, and the rest of the builtin list) and names the importing package and file, unless sugarbun polyfills that module. An SWC visitor then walks the finished bundle and flags unbound `process`, `Buffer`, `require`, `__dirname`, `__filename`, `global`, and `setImmediate`. The server cannot run the resolve hook, because it has no `node_modules`. It runs the SWC visitor again. `typeof process !== "undefined"` and other guarded checks are a warning under the proposal in question 42, not a failed bundle. What static analysis cannot see (`require(expr)`, `globalThis['process']`, `eval`) is still absent at runtime, and that use fails loudly.
+**Node built-ins are caught before the script runs.** On the client, two layers. A resolve hook rejects `import` / `require` of a Node core module (`fs`, `node:crypto`, `node:*`, and the rest of the builtin list) and names the importing package and file, unless sugarbun polyfills that module. Node's `crypto` module is not one we polyfill. An SWC visitor then walks the finished bundle and flags unbound `process`, `Buffer`, `require`, `__dirname`, `__filename`, `global`, and `setImmediate`. The server cannot run the resolve hook, because it has no `node_modules`. It runs the SWC visitor again. `typeof process !== "undefined"` and other guarded checks are a warning under the proposal in question 42, not a failed bundle. What static analysis cannot see (`require(expr)`, `globalThis['process']`, `eval`) is still absent at runtime, and that use fails loudly.
+
+**WebCrypto is a host global.** The worker installs `crypto.subtle`, `crypto.getRandomValues`, and `crypto.randomUUID` on both backends. A bare JavaScriptCore context does not have them. WebKit's implementation lives in WebCore, which we do not link. The global name `crypto` is this API. It is not Node's module, and layer 2 does not treat it as a Node global. Which Rust crates implement it is question 50.
 
 ## Order of work
 
@@ -363,8 +368,9 @@ The language surface is whatever JavaScriptCore that binary linked. On macOS tha
 | `fetch` | Yes, and it throws unless the domain was allowed |
 | `sugarbun.env.get(name)` | Yes, and it only sees allowed names |
 | `sugarbun.readText(path)`, `sugarbun.readBytes(path)` | Yes, and only under an allowed prefix |
+| `crypto.subtle`, `crypto.getRandomValues`, `crypto.randomUUID` | Yes. Host global, not a Node module. Implementation is question 50 |
 | `setTimeout`, `setInterval` | No |
-| `Deno.*`, `process`, `require`, `fs`, `net` | No, unless a later polyfill adds one (question 40) |
+| `Deno.*`, `process`, `require`, `fs`, `net`, Node's `crypto` | No. `require("crypto")` and `node:crypto` fail the bundle |
 | `Buffer` | No in the engine. The likely first polyfill, still an open question |
 
 ## Security model
@@ -392,7 +398,7 @@ If the worker is inside the Python process, none of those OS controls are safe t
 
 ## Open questions
 
-Grouped so they can be answered in a pass. The default under each one is the recommendation, not a decision. Questions 1, 2, 4, 5, 11, 12, 18, 22, 38, and 39 are decisions now and have been taken off this list. Their numbers are not reused, so the rest still line up. Question 39 was the server registry. It is gone: the server never installs. The client runs an ordinary `npm ci`. The migration notes at `kindofluke/Js-deno-benchmark` (`results/MIGRATION.md`) were not readable from here (the repo returns 404), so nothing in this list was taken from that benchmark.
+Grouped so they can be answered in a pass. The default under each one is the recommendation, not a decision. Questions 1, 2, 4, 5, 11, 12, 18, 22, 35, 38, and 39 are decisions now and have been taken off this list. Their numbers are not reused, so the rest still line up. Question 35 was the license. sugarbun is MIT. Question 39 was the server registry. It is gone: the server never installs. The client runs an ordinary `npm ci`. The migration notes at `kindofluke/Js-deno-benchmark` (`results/MIGRATION.md`) were not readable from here (the repo returns 404), so nothing in this list was taken from that benchmark.
 
 ### JavaScriptCore and FFI
 
@@ -434,7 +440,13 @@ The bundler is a library inside `bundle` on the client, not a program the guest 
 
 The resolve hook and the SWC visitor treat a polyfill as the allow. Everything else on the builtin list is an error. JavaScriptCore will not grow `fs`, `net`, `process`, `child_process`, or `require`.
 
-**Default:** polyfill `Buffer`, because packages touch it without doing I/O. Use JavaScriptCore's own `URL`, `URLSearchParams`, `TextEncoder`, and `TextDecoder` when the engine has them, and polyfill only the ones it lacks. Do not polyfill `fs`, `net`, `process`, `child_process`, or `crypto` in the first cut. Web APIs the engine already has are not polyfills. A polyfilled module is resolved by layer 1. A polyfilled global is bound before layer 2 runs, so it is not an unbound reference.
+**Default:** polyfill `Buffer`, because packages touch it without doing I/O. Use JavaScriptCore's own `URL`, `URLSearchParams`, `TextEncoder`, and `TextDecoder` when the engine has them, and polyfill only the ones it lacks. Do not polyfill `fs`, `net`, `process`, `child_process`, or Node's `crypto` module. WebCrypto is not this list. It is a host global (question 50), and `require("crypto")` still fails. Web APIs the engine already has are not polyfills. A polyfilled module is resolved by layer 1. A polyfilled global is bound before layer 2 runs, so it is not an unbound reference.
+
+**50. Who implements WebCrypto?**
+
+The API is decided: `crypto.subtle`, `crypto.getRandomValues`, and `crypto.randomUUID`. Node's `crypto` module stays absent. A bare context from `JavaScriptCore.framework` or from `jsc_context_evaluate` does not install `crypto`. WebKit's `SubtleCrypto` is WebCore (`Source/WebCore/crypto/`), and the GLib JSC API has no Crypto type. Linking WebCore would mean linking the web engine, which this plan does not do. `ring` is the other Rust option, and it omits algorithms SubtleCrypto specifies, including AES-CBC, AES-KW, and RSA-OAEP.
+
+**Default:** the worker installs the global and implements it in Rust, with RustCrypto for the operations and `getrandom` for bytes. Same code on macOS and Linux. `getRandomValues` reads the OS CSPRNG and keeps the spec's 65536-byte cap. `randomUUID` is a version-4 UUID from those bytes. `subtle` returns promises and uses the same job pump as `fetch`, and it dies with the worker's deadline. It grants no network, no files, and no environment. First-cut algorithms: SHA-256, SHA-384, SHA-512, HMAC, AES-GCM, and ECDSA P-256. Anything else throws a clear unsupported error. A wider set waits until a tool needs it. This does not bump the bundle format. The server either implements the operation or rejects it at runtime.
 
 **41. Does the client cache bundle artifacts?**
 
@@ -488,7 +500,7 @@ A hash lock tells the server the bytes did not change after it stored them. It d
 
 The artifact records a format version, a sugarbun version, and an engine target. The bundle is JavaScript source, not JavaScriptCore bytecode, so a Mac can produce an artifact a Linux server runs.
 
-**Default:** the server executes a bundle only when `format` is a version it knows. A newer format is a hard error, not a best effort. The sugarbun version and `engine_target` are recorded and logged. They do not by themselves reject the bundle. `engine_target` stays `javascriptcore` until a second engine exists. Polyfill and checker changes bump `format` when they would make the server's SWC pass disagree with the client's.
+**Default:** the server executes a bundle only when `format` is a version it knows. A newer format is a hard error, not a best effort. The sugarbun version and `engine_target` are recorded and logged. They do not by themselves reject the bundle. `engine_target` stays `javascriptcore` until a second engine exists. Polyfill and checker changes bump `format` when they would make the server's SWC pass disagree with the client's. WebCrypto is installed at execute time, so a difference in supported algorithms does not bump `format`.
 
 ### Host API and permissions
 
@@ -601,12 +613,6 @@ The ship order is decided: Apple Silicon macOS CLI, then `x86_64-unknown-linux-g
 **34. Names.**
 
 **Default:** the binary is `sugarbun`, the Rust library crate is `sugarbun`, the Python module is `sugarbun`, the FFI crate is `sugarbun-ffi`, and the sys crate is `sugarbun-sys`.
-
-**35. What license does sugarbun itself use?**
-
-Dynamic linking is the settled part. `libjavascriptcoregtk` and GLib stay on the system as LGPL (and BSD) shared libraries. sugarbun does not statically incorporate them, so there is no static-link relicensing step and no need to ship object files for those libraries.
-
-**Default:** leave sugarbun's own license unset. No `LICENSE` file until Luke picks one. Note the distro library's license next to the base-image pin, as a runtime dependency, not as code we vendor.
 
 **36. What is the microVM guest image, once the CLIs exist?**
 
