@@ -20,7 +20,7 @@ What the sandbox is not for:
 - A hostile host. If the caller is malicious, the game is already over.
 - Supply-chain compromise of sugarbun, SWC, the crypto crates, or the JavaScriptCore we link. On Linux that is the pinned build. On macOS that is the system framework.
 - CPU speculation bugs, and other hardware attacks that need a kernel boundary. A microVM is the later milestone for that, after the macOS CLI and the glibc Linux CLI exist. sugarbun does not implement Firecracker or gVisor.
-- A malicious package the developer installed on the client. The sandbox still contains the bundle. The server does not review the registry, because it never talks to one.
+- A malicious package installed while bundling a source file. The sandbox still contains the script that runs. sugarbun does not review the registry. A host that only runs `.sugar` files never contacts one.
 - Hiding one trusted in-process eval from another inside the same process. They share an address space.
 
 ## Grants
@@ -55,7 +55,7 @@ No cookies are stored. The script may set request headers.
 
 This is an application allowlist. It holds only because the guest has no second way onto the network. A kernel-level block (network namespace, seccomp, a firewall) is out of the first cut. The later microVM milestone is the place to get that guarantee. The guest image there installs `libjavascriptcoregtk` and runs the glibc binary. The CLIs do not wait on it.
 
-npm and the registry are a client concern. `sugarbun bundle` runs `npm ci` on the developer machine. The server's allowlist never includes a registry, because the execute phase has no installer and no resolver. The guest still cannot `fetch` a registry unless that host was granted. The server's own recheck does not use the network.
+npm runs in the parent, and only when sugarbun is bundling a source file. `sugarbun bundle` and `sugarbun run` of a `.ts` or `.js` file run `npm ci` there. A `.sugar` run does not install and does not resolve. sugarbun does not keep a registry allowlist. The guest still cannot `fetch` a registry unless that host was granted. The SWC pass on a `.sugar` file does not use the network.
 
 ## WebCrypto
 
@@ -112,19 +112,19 @@ This is the sharp edge of the bindings plan.
 
 | Call | Where JS runs | Memory and CPU cap | Timeout | Host dies if the guest goes feral |
 | --- | --- | --- | --- | --- |
-| `sugarbun.run_bundle(...)` | Worker process | cgroup or rlimit on the worker | Process-group kill | No |
-| C ABI `sugarbun_run_bundle` | Worker process | cgroup or rlimit on the worker | Process-group kill | No |
+| `sugarbun.run(path)` on a source file or a `.sugar` file | Worker process | cgroup or rlimit on the worker | Process-group kill | No |
+| C ABI `sugarbun_run` | Worker process | cgroup or rlimit on the worker | Process-group kill | No |
 | `sugarbun.Context.eval(...)` | The Python process | None that spare Python | None that spare Python | Yes |
 | C ABI `sugarbun_eval` | The caller process | Same as `Context` | Same as `Context` | Yes |
 
-`run_bundle` is the server path. It accepts an artifact and forks. `Context` and `sugarbun_eval` exist so a trusted tool, a test, or a same-trust extension can evaluate JavaScript without a process hop. They are the wrong API for AgentFlow tools and for any other guest we do not trust. The Python default on the server is `run_bundle`, which spawns the CLI shipped in the wheel. `bundle` is the client call and is not in this table: it does not evaluate the guest.
+`run` is the sandboxed path for both kinds of file. It forks. Preparing a source file (`npm ci`, bundle, checks) happens in the parent before that fork and is not the guest. `Context` and `sugarbun_eval` exist so a trusted tool, a test, or a same-trust extension can evaluate JavaScript without a process hop. They are the wrong API for AgentFlow tools and for any other guest we do not trust. The Python default is `run`, which spawns the CLI shipped in the wheel. `bundle` is not in this table: it does not evaluate the guest.
 
 Practical consequences for an in-process caller:
 
 - Do not put the Python pid in the sugarbun cgroup.
 - Do not point the process-group kill at the interpreter.
 - Expect a runaway script to pin a core and to allocate until the host is in trouble.
-- There is no cancellation that saves the host. Cancellation of `run_bundle` is `SIGKILL` on the worker. Cancellation of `Context.eval` is not a feature in the first cut.
+- There is no cancellation that saves the host. Cancellation of `run` is `SIGKILL` on the worker. Cancellation of `Context.eval` is not a feature in the first cut.
 
 The worker's grants still apply in-process: `fetch`, env, and file reads honor the same allowlists. What you lose in-process is the hard stop, not the permission checks. Both matter. The hard stop is the one that cannot be faked inside the host address space.
 
@@ -134,19 +134,19 @@ The worker's grants still apply in-process: `fetch`, env, and file reads honor t
 - The worker may still read files that the OS user can read if there is a bug in our code, because the first cut does not add a kernel file policy.
 - On Linux the worker loads the distro `libjavascriptcoregtk`. A bug there is a base-image bump. On macOS the worker uses the system framework, and the OS update is the bump.
 - The parent treats stdout as the JSON return value. `console.log` is on stderr and is not parsed as the result. A killed child may leave a partial write. The parent treats a partial or missing JSON value as a failure.
-- Denial of service against the execute parent (a huge `--args` value, or a huge artifact) is a host-side limit. Cap the argument and the artifact. A runaway `npm ci` is the client's problem. The server does not install.
+- Denial of service against the parent (a huge `--args` value, a huge `.sugar` file, or a runaway `npm ci` while preparing a source file) is a host-side limit. Cap the argument and the artifact. The worker is the same either way. sugarbun does not install when the path is a `.sugar` file.
 
 ## Packages and the sandbox
 
-The client runs the package install and reads `node_modules` while it builds the artifact. That tree never travels. The server stores the artifact, recomputes the hash, and runs the SWC pass again. A client can lie about the hash. The server's own hash is the one that locks. A client can also try to hide a Node global that the SWC pass misses (`require(expr)`, `globalThis['process']`, `eval`). Those names are still absent at runtime.
+`bundle`, and `run` of a source file, install packages and read `node_modules` in the parent. That tree does not enter the worker. The worker receives one script. A `.sugar` run never sees the tree. sugarbun does not store the file, recompute a hash to compare with a claim, or decide whether the submitter was allowed to send it. A host that wants a lock keeps the bytes itself.
 
-The cache of client build products, if we keep one (question 41), stays on the developer machine. The server's store is the locked artifact, keyed by the hash it computed. The guest cannot write either one.
+The cache of build products, if we keep one (question 41), stays on the machine that bundled. The guest cannot write it. A content hash on the artifact is a convenience for that host. sugarbun does not treat it as a lock.
 
-A package that runs code at import time runs later, inside the worker, under the same grants as the tool. Bundling does not give it network, environment, or files.
+A package that runs code at import time runs later, inside the worker, under the same grants as the tool. Bundling does not give it network, environment, or files. Those grants are the ones on `run`, and they are the same for a source file and a `.sugar` file.
 
-Node built-ins are rejected before that. The resolve hook and the SWC visitor fail the bundle on `fs`, `node:fs`, a bare `process`, and the other names in the architecture note. A package that needed them to load does not enter the worker.
+Node built-ins are rejected before that. The resolve hook and the SWC visitor fail a bundle on `fs`, `node:fs`, a bare `process`, and the other names in the architecture note. A `.sugar` run repeats the SWC visitor on `code`. A package that needed a forbidden builtin to load does not enter the worker.
 
-The check is static. `require(expr)`, `globalThis['process']`, and `eval` can hide a use. Those names are still missing at runtime, and the use fails loudly instead of behaving like Node. The sandbox does not grow an `fs` to make the miss softer. The resolve hook already ran on the client. The server's SWC pass is the part it can repeat without the package tree.
+The check is static. `require(expr)`, `globalThis['process']`, and `eval` can hide a use. Those names are still missing at runtime, and the use fails loudly instead of behaving like Node. The sandbox does not grow an `fs` to make the miss softer. The resolve hook runs only while bundling. The SWC pass is the part a `.sugar` file can still run, because it does not need the package tree.
 
 ## Outer wall, later
 
