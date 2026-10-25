@@ -59,7 +59,7 @@ npm install and the registry are not this allowlist. They happen in the supervis
 
 ## Proposal: environment
 
-The worker process is started with an empty environment. The supervisor inserts only the names from `--allow-env`, copied from the supervisor's environment at start. The guest reads them through `sugarbun.env.get`. A name that was not granted reads as missing, even if the operator had it set.
+The worker process is started with an empty environment. Granted names are not copied into the process environment. The guest reads them through `sugarbun.env.get`, and that function only returns names passed to `--allow-env`. There is no `Deno.env` and no `process.env`. A name that was not granted reads as missing.
 
 The trusted in-process engine applies the same filter in the `sugarbun.env` binding. It does not install the host's `environ` as a JavaScript object.
 
@@ -124,12 +124,12 @@ The worker's grants still apply in-process: `fetch`, env, and file reads honor t
 - A bug in the `fetch` allowlist or the path canonicalizer is a breakout, up to the worker's OS rights. The OS sandbox follow-up (Landlock, `sandbox-exec`) is how we shrink that.
 - The worker may still read files that the OS user can read if there is a bug in our code, because the first cut does not add a kernel file policy.
 - On Linux the worker loads the distro `libjavascriptcoregtk`. A bug there is a base-image bump. On macOS the worker uses the system framework, and the OS update is the bump.
-- The parent parses guest stdout. In `--json` mode the child is the one that emits the document, and a killed child may produce a partial write. The parent treats a partial or missing document as a failure.
-- Denial of service against the supervisor itself (a huge `--json` request) is a host-side limit. Cap the stdin document before parsing. A megabyte is plenty for a tool call.
+- The parent treats stdout as the JSON return value. `console.log` is on stderr and is not parsed as the result. A killed child may leave a partial write. The parent treats a partial or missing JSON value as a failure.
+- Denial of service against the supervisor itself (a huge `--args` value, or a huge package install) is a host-side limit. Cap the argument at a megabyte. The install runs outside the worker, and a runaway install is the supervisor's problem to bound.
 
 ## Packages and the sandbox
 
-The supervisor reads the lockfile and `node_modules` as the host. That read is not a guest file grant. Once the script is emitted, the worker does not need those paths.
+The supervisor runs the package install and reads `node_modules` as the host. That is not a guest file grant, and it is not a curated or vendored tree. Once the script is emitted, the worker does not need those paths. The install can talk to the registry. The guest cannot, unless the tool's own `fetch` was granted that host.
 
 A package that runs code at import time runs later, inside the worker, under the same grants as the tool. Bundling does not give it network, environment, or files.
 

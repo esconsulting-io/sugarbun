@@ -12,7 +12,9 @@ Planning notes for the sugarbun Rust core. Decisions and proposals match the [RE
 - npm packages are supported. The supervisor bundles them from a lockfile, outside the sandbox. The guest never installs or resolves. JavaScriptCore has no Node built-ins, so a package that needs one fails unless we polyfill it.
 - The guest default is no network, no environment, no filesystem, with explicit grants, plus memory, CPU, and runtime caps.
 - Python has to be able to call the API. Other languages follow from a C ABI and from the CLI.
-- The CLI is the `deno run` shape: run one module or a one-off command.
+- Deno compatibility is the CLI shape only: `sugarbun run` and `--allow-*`. There is no `Deno` namespace. Granted environment names are read with `sugarbun.env.get`.
+- A tool's default export is a function. Its return value is JSON on stdout. `console.log` and `console.error` go to stderr.
+- npm is a normal install. `package.json` plus a lockfile, the standard package manager, outside the sandbox, then resolve from `node_modules`. No URL imports, no `jsr:`, no `npm:` specifiers, no curated set.
 
 ## Proposal: two roles, one binary
 
@@ -21,22 +23,23 @@ Untrusted evaluation runs in a child process. The parent is the supervisor. The 
 ```
 caller (shell, Python, another language)
         |
-        |  argv, or --json on stdin
+        |  argv, including --allow-* and optional --args
         v
 supervisor
-  - reads grants and limits
+  - npm install from package.json and the lockfile, outside the sandbox
+  - bundle from node_modules
   - forks the worker into a new process group
   - on Linux, places the worker in a child cgroup
   - waits, and on deadline sends SIGKILL to the process group
         |
         v
 worker
-  - cleared environment, plus the allowed names
-  - SWC bundle of the entry module
+  - empty process environment
   - JavaScriptCore context on one thread
-  - host functions: fetch, env, read
+  - calls the default export
+  - host functions: fetch, sugarbun.env.get, read
   - pumps the job queue until idle or the deadline
-  - writes stdout, or one JSON result
+  - JSON return value on stdout, console on stderr
 ```
 
 The supervisor does not create a JavaScriptCore context. A bug in the guest takes the worker down. The parent reports the exit.
@@ -50,7 +53,7 @@ There is no daemon in this layout. A warm process that evaluated each tool in-pr
 ```
 crates/sugarbun-sys     FFI only. Unsafe lives here.
 crates/sugarbun         Safe Rust engine. No CLI parsing.
-crates/sugarbun-cli     Binary. Supervisor, worker, human flags, --json.
+crates/sugarbun-cli     Binary. Supervisor, worker, flags. stdout is the JSON return value.
 crates/sugarbun-ffi     C ABI over the engine. cbindgen header.
 bindings/python         PyO3 + maturin over the CLI, plus an optional in-process Context.
 ```
@@ -100,15 +103,12 @@ pub struct RunRequest {
     pub entry: PathBuf,
     pub grants: Grants,
     pub limits: Limits,
-    pub call: Option<String>,
     pub args_json: Option<String>,
 }
 
 pub struct RunOutput {
-    pub value_json: Option<String>,
-    pub stdout: Vec<u8>,
+    pub value_json: String,
     pub stderr: Vec<u8>,
-    pub logs: Vec<u8>,
 }
 
 pub fn run(request: &RunRequest) -> Result<RunOutput, RunError>;
@@ -118,12 +118,12 @@ pub fn run(request: &RunRequest) -> Result<RunOutput, RunError>;
 
 Responsibilities of the engine:
 
-1. On the supervisor, before the worker exists: read the lockfile, bundle the entry and its npm packages to one script and a source map. This step can read `node_modules`. The worker never does.
+1. On the supervisor, before the worker exists: run a normal npm install from `package.json` and the lockfile, then bundle from `node_modules` to one script and a source map. This step is outside the sandbox. The worker never installs or resolves.
 2. Create one JavaScriptCore context on the worker thread. The context type is not `Send`.
-3. Install `console`, `fetch`, and the `sugarbun` global, closed over the grants.
+3. Install `console` (wired to stderr), `fetch`, and the `sugarbun` global, closed over the grants. `sugarbun.env.get` sees only `--allow-env` names.
 4. Evaluate. If the bundle needs top-level `await`, evaluate an async wrapper and pump jobs until idle.
-5. If `call` is set, invoke that export with the JSON args and serialize the return value back to JSON.
-6. Turn a guest exception into `Err`. Do not abort the process for a JavaScript exception. The supervisor abort is only for the timeout and for a hard limit.
+5. Call the default export with the JSON argument, if one was passed. Serialize the return value as JSON. That string is stdout. A value that is not JSON is an error.
+6. Turn a guest exception into `Err`. Do not abort the process for a JavaScript exception. The supervisor abort is only for the timeout and for a hard limit. Stdout stays empty on that failure.
 
 `fetch` is a host function. The engine performs the HTTP request. JavaScriptCore does not get a TCP API. The client to start with is `ureq`, so the engine does not take a Tokio dependency.
 
@@ -136,17 +136,18 @@ sugarbun run <script> [--allow-net=HOST]... [--allow-env=NAME]... [--allow-read=
 sugarbun eval <code>  [the same grants]
 ```
 
-Machine path: `sugarbun run --json`, one JSON object in, one JSON object out.
+Hosts use the same path. stdout is the JSON return value. stderr is logs and errors. There is no second machine protocol.
 
 Internal path: the supervisor re-execs the same binary as the worker. `--worker` is not a public flag and is not a stable interface. Hosts talk to the supervisor only.
 
 Startup sequence for an isolated run:
 
-1. Parse flags or the JSON request. Reject bare `--allow-net` and bare `--allow-env`.
-2. Fork. The child and the parent both call `setpgid`, so the worker is in its own process group before either side proceeds. The child applies rlimits, then execs the same binary as `--worker`.
-3. The parent, on Linux, puts that pid into a new cgroup under `SUGARBUN_CGROUP` and sets `memory.max` and `cpu.max`. If that cgroup cannot be created, the parent kills the child and exits with an error.
-4. The parent waits with the timeout. On expiry it sends `SIGKILL` to the process group, then waits.
-5. The parent returns the child's stdout and exit status. In `--json` mode the child wrote the result document and the parent passes it through.
+1. Parse flags. Reject bare `--allow-net` and bare `--allow-env`.
+2. Outside the sandbox, run the normal install, then bundle. A failed Node-builtin check stops here.
+3. Fork. The child and the parent both call `setpgid`, so the worker is in its own process group before either side proceeds. The child applies rlimits, then execs the same binary as `--worker` with a cleared environment and the bundled script.
+4. The parent, on Linux, puts that pid into a new cgroup under `SUGARBUN_CGROUP` and sets `memory.max` and `cpu.max`. If that cgroup cannot be created, the parent kills the child and exits with an error.
+5. The parent waits with the timeout. On expiry it sends `SIGKILL` to the process group, then waits.
+6. The parent returns the child's stdout, which is the JSON return value, and the exit status. stderr is passed through as logs. A partial stdout from a killed child is a failure, not a result.
 
 One worker, one script. Parallel tools are parallel processes.
 
@@ -197,8 +198,8 @@ On Linux the wheel is manylinux. It ships the CLI and does not vendor `libjavasc
 
 npm packages are in. The supervisor bundles. The worker only evaluates.
 
-1. The caller has a lockfile and an installed tree. sugarbun does not run the install.
-2. The supervisor resolves bare specifiers from that lockfile. A resolve hook rejects Node core modules.
+1. The tool is a normal package: `package.json` and a lockfile. The supervisor runs a normal install with the standard package manager. No URL imports, no `jsr:`, no `npm:` specifiers.
+2. The supervisor resolves bare specifiers from that `node_modules`. A resolve hook rejects Node core modules.
 3. The bundler emits one classic script plus a source map.
 4. An SWC visitor walks that script for unbound Node globals.
 5. Errors stop here. The worker does not start.

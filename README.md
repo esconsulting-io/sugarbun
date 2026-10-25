@@ -6,7 +6,7 @@ It exists to run external code, written by a person or by an agent, fast and loc
 
 The first host this is being planned for is AgentFlow. People and agents write tools in TypeScript or JavaScript, and those tools have to run in a sandbox. sugarbun is that sandbox executor, and it is also something you can call yourself.
 
-The CLI is shaped as a drop-in replacement for `deno run`. Bun is the inspiration for a small, fast executor. Deno is the inspiration for the security model, and we are moving off Deno, so this is the part worth keeping: no network unless you allow it, no environment variables unless you allow them, no filesystem unless you allow it, and hard caps on memory, CPU, and runtime.
+The CLI is shaped like `deno run`: `sugarbun run` and the `--allow-*` flags. That is the whole Deno compatibility. There is no `Deno` namespace. Bun is the inspiration for a small, fast executor. Deno is the inspiration for the security model, and we are moving off Deno, so this is the part worth keeping: no network unless you allow it, no environment variables unless you allow them, no filesystem unless you allow it, and hard caps on memory, CPU, and runtime.
 
 On macOS the CLI uses the system JavaScriptCore framework. On Linux the binary is glibc and links the distro `libjavascriptcoregtk`, spoken to through the GLib API (`jsc/jsc.h`). The legacy JavaScriptCore C headers are not the Linux plan. WebKitGTK stopped installing them in 2023. We do not build WebKit, and we do not statically link GLib or ICU.
 
@@ -34,7 +34,7 @@ It is not a package manager, a test runner, a language server, or a long-running
 - Ship a Rust core. On Linux it binds the JavaScriptCore GLib API. On macOS it binds the system framework.
 - Ship a macOS CLI first, then a glibc Linux CLI that dynamically links the distro `libjavascriptcoregtk`.
 - Expose that core to Python, and make a path for other languages.
-- Feel like `deno run` on the command line: `sugarbun run script.ts` plus permission flags.
+- Match `deno run` on the command line only: `sugarbun run` plus `--allow-*`. No `Deno` namespace.
 - After both CLIs exist, be able to run the glibc binary in a microVM whose image has `libjavascriptcoregtk` installed. Firecracker and gVisor are later, and they are not part of the first cut.
 
 ## Non-goals
@@ -50,24 +50,25 @@ It is not a package manager, a test runner, a language server, or a long-running
 
 ## Architecture overview
 
-Two processes do the untrusted run. A supervisor bundles the module first, outside the sandbox, then starts a worker, applies the limits, and kills the worker's process group if time runs out. The worker evaluates the finished bundle in JavaScriptCore. It does not install, resolve, or read `node_modules`. The same binary plays both roles.
+Two processes do the untrusted run. A supervisor installs and bundles outside the sandbox, then starts a worker, applies the limits, and kills the worker's process group if time runs out. The worker evaluates the finished bundle in JavaScriptCore. It does not install, resolve, or read `node_modules`. The same binary plays both roles.
 
 ```
 sugarbun run script.ts --allow-net=api.example.com
         |
         v
   supervisor (parent)
-    bundle from the lockfile, outside the sandbox
+    npm install from package.json + lockfile, outside the sandbox
+    bundle from node_modules
     cgroup / rlimit, timer, process-group kill
         |
         v
   worker (child, own process group)
-    JavaScriptCore eval of the one script
+    call the tool function in JavaScriptCore
     host fetch, host env, host file reads
     no node_modules, no install, no resolve
         |
         v
-  stdout / exit code back to the caller
+  JSON return value on stdout, logs on stderr
 ```
 
 Python and any other host call that supervisor for untrusted code. Loading JavaScriptCore into the host process is a separate, trusted path. cgroups and process-group kill cannot be applied to a library that lives inside a Python process without also applying them to Python. That split is a **proposal**, and it is the main sandbox question in this plan. [Architecture](docs/architecture.md) has the crate layout. [Security](docs/security.md) has the threat model and the embed rules.
@@ -86,7 +87,11 @@ These are settled. They are not in [Open questions](#open-questions).
 
 **Dynamic LGPL.** `libjavascriptcoregtk` and GLib are LGPL (and BSD) and stay shared libraries on the system. sugarbun does not statically incorporate them, so the binary does not take on a static-link obligation. sugarbun's own license is still unset (question 35).
 
-**npm packages are in.** The original "relative imports only" limit is dropped. A tool may depend on packages. Resolution and install happen at bundle time, outside the sandbox, from a lockfile. They never happen inside the guest. The bundler is Rust, linked into the supervisor. Which library is question 37. The hard limit stays: JavaScriptCore is not Node, so a package that needs a Node built-in fails unless that built-in is one we polyfill.
+**Deno compatibility is the CLI shape only.** `sugarbun run` takes the same kind of grant flags as `deno run`: `--allow-net`, `--allow-env`, `--allow-read`. There is no `Deno` object. Environment variables still have to reach the script. They arrive through the host API, `sugarbun.env.get(name)`, and only the names granted with `--allow-env`. A bare `--allow-env` grants nothing. The worker process does not inherit the caller's environment.
+
+**The return value is the result.** A tool's default export is a function. sugarbun calls it and writes `JSON.stringify` of the return value to stdout, and nothing else. `console.log` and `console.error` go to stderr, so a log line cannot corrupt the result. There is no second mode where stdout is the script's console output, no `--call` flag, and no `--json` envelope wrapping the value. `--args '<json>'` is the single argument to that function when the host has one. A throw leaves stdout empty, prints the error on stderr, and exits non-zero. The return value has to be JSON. A function, a bigint, or `undefined` is a failed run, not a second encoding.
+
+**npm packages are ordinary.** A tool ships a normal `package.json` and a lockfile. At bundle time, outside the sandbox, sugarbun runs a normal install with the standard package manager and then resolves from `node_modules`. Nothing curated, nothing vendored, no private installer. URL imports, `jsr:` specifiers, and `npm:` specifiers are rejected. The bundler itself is Rust, linked into the supervisor. Which library is question 37. The hard limit stays: JavaScriptCore is not Node, so a package that needs a Node built-in fails unless that built-in is one we polyfill. Registry policy for that install is question 39.
 
 **Node built-ins are caught before the script runs.** Two layers, both in the supervisor. A resolve hook rejects `import` / `require` of a Node core module (`fs`, `node:*`, and the rest of the builtin list) and names the importing package and file, unless sugarbun polyfills that module. An SWC visitor then walks the finished bundle and flags unbound `process`, `Buffer`, `require`, `__dirname`, `__filename`, `global`, and `setImmediate`. `typeof process !== "undefined"` and other guarded checks are a warning under the proposal in question 42, not a failed bundle. What static analysis cannot see (`require(expr)`, `globalThis['process']`, `eval`) is still absent at runtime, and that use fails loudly.
 
@@ -168,18 +173,22 @@ sugarbun run hello.ts
 ```
 
 ```ts
-console.log("hello from sugarbun");
+export default function () {
+  return "hello from sugarbun";
+}
 ```
 
-With no allow flags, that script has no network, no environment variables, and no filesystem. `console.log` is host-provided and is not a security grant.
+stdout is the JSON string `"hello from sugarbun"`. With no allow flags, that function has no network, no environment variables, and no filesystem.
 
 ### One-off command
 
 Luke included one-off commands, not only files:
 
 ```bash
-sugarbun eval 'console.log(1 + 1)'
+sugarbun eval '1 + 1'
 ```
+
+stdout is `2`. `console.log` inside an eval still goes to stderr. The value of the expression is the result, same as a function's return value.
 
 ### Environment variables
 
@@ -190,11 +199,13 @@ sugarbun run show-env.ts --allow-env=API_TOKEN
 ```
 
 ```ts
-const token = sugarbun.env.get("API_TOKEN");
-console.log(token ?? "missing");
+export default function () {
+  console.log("reading the token");
+  return sugarbun.env.get("API_TOKEN");
+}
 ```
 
-`API_TOKEN` is visible. Every other variable is not. `--allow-env` with no names grants nothing.
+stdout is the JSON string of the token, or `null` if it was not granted. stderr gets `reading the token`. There is no `Deno.env`. `API_TOKEN` is the only name `sugarbun.env.get` can see. `--allow-env` with no names grants nothing.
 
 ### Read a file
 
@@ -205,8 +216,9 @@ sugarbun run read-note.ts --allow-read=./notes
 ```
 
 ```ts
-const note = sugarbun.readText("./notes/hello.txt");
-console.log(note);
+export default function () {
+  return sugarbun.readText("./notes/hello.txt");
+}
 ```
 
 A read outside `./notes` fails. **Proposal:** there is no write API in the first cut. Luke described reading a file, not writing one.
@@ -220,17 +232,17 @@ sugarbun run lookup.ts --allow-net=api.example.com
 ```
 
 ```ts
-const response = await fetch("https://api.example.com/v1/items");
-console.log(await response.text());
+export default async function () {
+  const response = await fetch("https://api.example.com/v1/items");
+  return await response.text();
+}
 ```
 
 `fetch("https://other.example.com")` fails even in that run. **Proposal:** the allowlist is hostnames, `https` only, and a redirect is checked again against the same list.
 
 ### What a host gets back
 
-The script's stdout is the output. A thrown exception is a non-zero exit and a message on stderr.
-
-**Proposal.** Hosts that want a structured result use `sugarbun run --json`, with the request on stdin and one JSON document on stdout. `console` output moves to the `logs` field in that mode so it does not corrupt the document. `--call <export>` invokes one exported function with JSON arguments and JSON-encodes the return value. That is the AgentFlow tool shape. Plain `sugarbun run` stays a script execution.
+stdout is the function's return value, JSON, and nothing else. stderr is `console.log`, `console.error`, and sugarbun's own errors. A thrown exception is a non-zero exit, a message on stderr, and an empty stdout. Hosts and humans use that same contract. There is no `--call` and no wrapper document.
 
 ### Python
 
@@ -247,7 +259,7 @@ result = sugarbun.run(
     timeout_s=30,
     memory_mb=128,
 )
-print(result.stdout)
+print(result.value)  # parsed JSON from stdout. logs came back on stderr.
 ```
 
 Trusted and in-process, same OS process as the caller, no cgroup and no process-group kill:
@@ -294,7 +306,7 @@ The language surface is whatever JavaScriptCore that binary linked. On macOS tha
 | Global | Present |
 | --- | --- |
 | ECMAScript built-ins | Yes, whatever that JavaScriptCore build has |
-| `console.log`, `console.error` | Yes |
+| `console.log`, `console.error` | Yes, and both write to stderr so stdout stays the JSON return value |
 | `fetch` | Yes, and it throws unless the domain was allowed |
 | `sugarbun.env.get(name)` | Yes, and it only sees allowed names |
 | `sugarbun.readText(path)`, `sugarbun.readBytes(path)` | Yes, and only under an allowed prefix |
@@ -327,7 +339,7 @@ If the worker is inside the Python process, none of those OS controls are safe t
 
 ## Open questions
 
-Grouped so they can be answered in a pass. The default under each one is the recommendation, not a decision. Questions 1, 2, 4, and 5 are decisions now and have been taken off this list. Their numbers are not reused, so the rest still line up. Question 5 is the one that changed this round: npm packages are supported, and bundling stays outside the sandbox. The migration notes at `kindofluke/Js-deno-benchmark` (`results/MIGRATION.md`) were not readable from here (the repo returns 404), so nothing in this list was taken from that benchmark.
+Grouped so they can be answered in a pass. The default under each one is the recommendation, not a decision. Questions 1, 2, 4, 5, 11, 12, 18, 22, and 38 are decisions now and have been taken off this list. Their numbers are not reused, so the rest still line up. This round settled the Deno CLI shape, the JSON return value on stdout, and a normal npm install. The migration notes at `kindofluke/Js-deno-benchmark` (`results/MIGRATION.md`) were not readable from here (the repo returns 404), so nothing in this list was taken from that benchmark.
 
 ### JavaScriptCore and FFI
 
@@ -365,17 +377,11 @@ The bundler has to be a library inside the supervisor, not a program the guest s
 
 **Default:** evaluate rolldown first and adopt it if a current-thread `block_on` around `generate` stays isolated to the supervisor. The chosen library has to accept a resolve hook, because that hook is how Node core imports die. Do not depend on `rspack` as a crate. Keep `swc_bundler` as the fallback if rolldown's async API or dependency weight is too much. One bundled classic script either way, plus a source map. The SWC visitor runs after either bundler. No Node CLI in the supervisor.
 
-**38. Who runs install, and where does `node_modules` come from?**
+**39. Which registry may that install contact?**
 
-Resolution reads a lockfile. Install is outside the sandbox. The open part is who produces the tree.
+The install is a normal npm install from `package.json` and the lockfile, outside the sandbox. URL imports, `jsr:`, and `npm:` specifiers are already rejected. There is no curated package set and no vendored tree.
 
-**Default:** the caller installs before `sugarbun run`. sugarbun reads the lockfile and bundles from that `node_modules`. It does not run npm, pnpm, or yarn, and it does not fetch. A missing package or a lockfile mismatch is a bundle error. A curated or vendored set is the same shape later: a directory plus a lockfile that AgentFlow lays down. It is not a second resolver.
-
-**39. What is the registry and supply-chain rule?**
-
-The guest has no registry access. The risk is what the host bundled.
-
-**Default:** while sugarbun does not install, the caller's install is the policy. The lockfile is required, and the bundler refuses to resolve a package that is not in it. No git dependencies, no URL dependencies, and no `file:` packages outside the project in the first cut. If sugarbun ever installs, the allowlist is the npm registry only, integrity comes from the lockfile, and a package that fails integrity does not enter the bundle.
+**Default:** `npm ci` against the public npm registry only. The lockfile's integrity hashes are required. A dependency that fails them is not bundled. Private registries, mirrors, and anything past that wait until a tool needs them.
 
 **40. Which Node built-ins do we polyfill?**
 
@@ -405,7 +411,7 @@ A false positive in a dependency the caller cannot edit will want an escape hatc
 
 The two layers are the same work whether or not we then evaluate.
 
-**Default:** yes. `sugarbun check <script>` runs install-free bundling and both layers, prints errors and warnings, and does not start a worker. Exit status is non-zero on error. `sugarbun run` runs the same check and then evaluates. One implementation. `--json` includes the diagnostics in the result document.
+**Default:** yes. `sugarbun check <script>` runs the same install and both layers, prints errors and warnings on stderr, and does not start a worker. Exit status is non-zero on error. `sugarbun run` runs the same check and then evaluates. Diagnostics stay on stderr. They are not mixed into the JSON on stdout.
 
 ### Host API and permissions
 
@@ -418,18 +424,6 @@ The dictation says to document `allow` and `allow-env`, and to show a file read 
 **10. How strict is the domain allowlist?**
 
 **Default:** hostnames only, `https` only, no wildcards. Parse the URL, compare the host, and run the same check on every redirect (cap five). Reject loopback, link-local, private ranges, and cloud metadata addresses unless a separate opt-in flag is set. Cap request and response bodies at 1 MiB each. Methods: GET, POST, PUT, PATCH, DELETE. No cookies. The script can set headers itself, including `Authorization`.
-
-**11. Is the CLI a Deno drop-in, or only Deno-shaped?**
-
-`Deno.env` and `Deno.readTextFile` are a different product from "a small subset of functions, like fetch."
-
-**Default:** the CLI shape is the drop-in (`sugarbun run`, the same grant flags). The `Deno` namespace is not implemented. Host functions live on a `sugarbun` global: `env.get`, `readText`, `readBytes`. `fetch` and `console` are the globals that scripts already expect.
-
-**12. How does a result get back to the host?**
-
-The dictation says the run returns the output. A script and a tool export are different calls.
-
-**Default:** `sugarbun run` executes the script and treats stdout as the output. `sugarbun run --call <export> --args '<json>'` calls one function and prints a JSON return value. `--json` is the machine mode (question 22). The last expression is not an implicit return. This is not a REPL.
 
 **13. What can file access do?**
 
@@ -455,10 +449,6 @@ A domain allowlist inside `fetch` does nothing for a guest that can open a socke
 
 **Default:** the guest has no socket API. `fetch` is the only network path, and the allowlist is checked there. No seccomp, no network namespace, and no firewall rule in the first cut. A kernel-level network wall is a microVM question, and the microVM comes after both CLIs (question 36).
 
-**18. What environment does the worker inherit?**
-
-**Default:** a cleared environment. The supervisor copies in only the `--allow-env` names. The in-process trusted engine uses the same filter and does not expose the rest of the host environ.
-
 **19. Do we add an OS file sandbox in the first cut?**
 
 Path checks in the host function still leave a bug in our own code as a way out, and the worker process otherwise has the OS user's permissions.
@@ -476,10 +466,6 @@ Path checks in the host function still leave a bug in our own code as a way out,
 cgroups and `kill(-pgid)` target a process. Applied to an in-process engine, they target the Python host too. A tight loop or a memory bomb in a tool would take down the host.
 
 **Default:** untrusted code always runs in the worker process, including when the caller is Python. `sugarbun.run(...)` spawns the CLI. `sugarbun.Context` is in-process, trusted, and documented as sharing the host's fate. The C ABI has the same rule: in-process means trusted.
-
-**22. What do hosts speak besides argv?**
-
-**Default:** `sugarbun run --json` reads a single JSON request on stdin (entry, permissions, limits, optional `call` and `args`) and writes a single JSON result (`ok`, `value`, `stdout`, `stderr`, `logs`, `error`, timings). Humans use flags. Python and other hosts use `--json`. The exit code is still non-zero on failure.
 
 **23. How many scripts share a process?**
 
@@ -507,7 +493,7 @@ Linux wheel shape is decided: manylinux, CLI included, `libjavascriptcoregtk` no
 
 **28. What values cross the language boundary?**
 
-**Default:** JSON values only: null, bool, number, string, array, object. Functions, bigints, and host objects stay inside the guest. The same rule for the Rust return type in `--call` mode, the C ABI, and Python. Inside the guest, full ECMAScript values exist.
+**Default:** JSON values only: null, bool, number, string, array, object. That is the set a tool function may return on stdout. Functions, bigints, `undefined`, and host objects stay inside the guest and fail the run if returned. The same set crosses the C ABI and Python. Inside the guest, full ECMAScript values exist.
 
 **29. Does in-process Python eval hold the GIL?**
 
