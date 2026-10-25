@@ -1,47 +1,49 @@
 # sugarbun
 
-sugarbun runs one sandboxed TypeScript or JavaScript tool and hands you back JSON.
+sugarbun runs one sandboxed TypeScript or JavaScript tool and gives you JSON back.
 
-Deno is being deprecated. If your tools already live behind `deno run` and `--allow-*`, you need a new place to run them, and you need it to stay a sandbox. sugarbun is that place. The CLI is shaped like `deno run`. The engine is JavaScriptCore: the system framework on macOS, the distro `libjavascriptcoregtk` on Linux. Permissions are default-deny. Packages are ordinary npm, from a `package.json` and a lockfile. The core is Rust. Python can call it. The license is MIT.
+Deno is being deprecated. If your tools already sit behind `deno run` and `--allow-*`, you still need a sandbox to run them in. We want to preserve that system, mostly. You name the hosts, the env vars, and the files. Everything else stays denied. sugarbun is that sandbox. The CLI is shaped like `deno run`. The engine is JavaScriptCore, the one already on the machine: Apple's framework on macOS, the distro `libjavascriptcoregtk` on Linux. Packages are a normal `package.json` and a lockfile. The core is Rust. Python can call it. The license is MIT.
 
-**Nothing here ships yet.** This repository is the plan. The commands below are the design, not a release. There is no binary and no wheel today.
+**Nothing here ships yet.** This repository is the plan. The commands below are the design. There is no binary and no wheel today.
 
 ## What sugarbun is not
 
-- **Not Node.** No `fs`, no `process`, no `Buffer` unless we later polyfill that one name, no `require("crypto")`. A package that needs a Node built-in fails the bundle. WebCrypto (`crypto.subtle`, `crypto.getRandomValues`, `crypto.randomUUID`) is a separate host API, and it is in.
-- **Not a Deno clone.** The flags look familiar. There is no `Deno` namespace. `Deno.env.get` becomes `sugarbun.env.get`. `Deno.readTextFile` becomes `sugarbun.readText`.
-- **Not a browser.** You get the ECMAScript that JavaScriptCore already implements, plus `fetch`, WebCrypto, and a small `sugarbun` host API. No DOM. No `setTimeout` in the first cut.
-- **Not a host, and not a trust platform.** sugarbun runs a file. It does not store it, sign it, or decide who was allowed to submit it. Hash locking and signing belong to the thing that calls sugarbun. AgentFlow is the first of those.
-- **Not Windows.** macOS and Linux.
-- **Not a daemon.** One run, one worker, then exit. A warm process that keeps untrusted tools in memory is out.
+A few boundaries, so nobody has to guess.
 
-It is also not a package manager, a test runner, or a language server. Bundling a tool's dependencies is part of running it. Publishing packages is not.
+- **Not Node.** No `fs`, no `process`, no `Buffer` unless we later polyfill that one name, no `require("crypto")`. A package that needs a Node built-in fails the bundle. That's the point. WebCrypto (`crypto.subtle`, `crypto.getRandomValues`, `crypto.randomUUID`) is a separate host API, and that one is in.
+- **Not a Deno clone.** The flags look familiar. There is no `Deno` namespace. `Deno.env.get` becomes `sugarbun.env.get`. `Deno.readTextFile` becomes `sugarbun.readText`.
+- **Not a browser.** You get the JavaScript that JavaScriptCore already implements, plus `fetch`, WebCrypto, and a small `sugarbun` host API. No DOM. No `setTimeout` in the first cut.
+- **Not a host, and not a trust platform.** sugarbun runs a file. It does not store it, sign it, or decide who was allowed to submit it. Hash locking and signing belong to whatever calls sugarbun. AgentFlow is the first of those.
+- **Not Windows.** macOS and Linux.
+- **Not a daemon.** One run, one worker, then it exits. A warm process that keeps untrusted tools in memory is a different product.
+
+Also not a package manager, a test runner, or a language server. Bundling a tool's own dependencies is part of running it. Publishing packages is somebody else's job.
 
 ## Getting started
 
-Every example on this page is the planned contract. The project is not implemented, so none of these commands run today.
+Every example on this page is the planned contract. None of these commands run today.
 
-A tool is a module with a default export, and that export is a function. sugarbun calls it. `JSON.stringify` of the return value is the only thing on stdout. `console.log` and `console.error` go to stderr, so a log line cannot corrupt the result. A throw leaves stdout empty, prints the error on stderr, and exits non-zero. The return value has to be JSON: null, bool, number, string, array, or object. A function, a bigint, or `undefined` fails the run.
+A tool is a module whose default export is a function. sugarbun calls it. `JSON.stringify` of the return value is the only thing that lands on stdout. `console.log` and `console.error` go to stderr, so a log line can't sneak into the result. A throw leaves stdout empty, prints the error on stderr, and exits non-zero. The return value has to be JSON: null, bool, number, string, array, or object. A function, a bigint, or `undefined` fails the run.
 
-With no allow flags, the function has no network, no environment variables, and no filesystem.
+No allow flags means no network, no environment variables, and no filesystem. You opt in.
 
 ### Install
 
-Planned, not published.
+Planned. Not published.
 
-The CLI is a single `sugarbun` binary. macOS comes first and uses the JavaScriptCore framework that is already on the machine. Linux is a glibc build that dynamically links the distro `libjavascriptcoregtk` package. Debian 13 is the image this plan pins. You install that package with apt or yum. sugarbun does not ship it and does not build WebKit.
+The CLI is one `sugarbun` binary. macOS comes first, and it uses the JavaScriptCore framework already on the machine. Linux is a glibc build that dynamically links the distro `libjavascriptcoregtk`. Debian 13 is the image this plan pins. You install that package yourself, with apt or yum. We don't ship it, and we don't build WebKit.
 
 ```bash
 sugarbun run hello.ts
 ```
 
-Python is the other way in. The planned install is a wheel that carries the CLI, so `run` does not depend on `PATH`.
+Python is the other way in. The planned install is a wheel that carries the CLI, so `run` doesn't depend on `PATH`.
 
 ```bash
 pip install sugarbun
 ```
 
-On Linux that wheel documents a runtime dependency on `libjavascriptcoregtk`. It does not vendor the library.
+On Linux that wheel tells you it needs `libjavascriptcoregtk` at runtime. It does not vendor the library.
 
 ### Hello world
 
@@ -69,11 +71,11 @@ export default function () {
 }
 ```
 
-stdout is `{"ok":true,"n":2}`. stderr gets `this is a log`.
+stdout is `{"ok":true,"n":2}`. stderr gets `this is a log`. The result and the log don't share a stream.
 
 ### Permissions
 
-Bare flags grant nothing. Names and hosts are exact. The same flags work on a `.ts` file and on a `.sugar` file.
+Bare flags grant nothing. You write the host, the name, or the path, and the match is exact. The same flags work on a `.ts` file and on a `.sugar` file.
 
 ```bash
 sugarbun run lookup.ts --allow-net=api.example.com
@@ -85,7 +87,7 @@ sugarbun run read-note.ts --allow-read=./notes
 
 ### Environment
 
-There is no `Deno.env` and no `process.env`. The worker process does not inherit the caller's environment. Granted names are read through the host API.
+No `Deno.env`, and no `process.env`. The worker does not inherit your environment. A name you didn't grant isn't there.
 
 ```ts
 // show-env.ts
@@ -99,7 +101,7 @@ export default function () {
 sugarbun run show-env.ts --allow-env=API_TOKEN
 ```
 
-stdout is the JSON string of the token, or `null` if that name was not granted. stderr gets `reading the token`. `sugarbun.env.get("OTHER")` is `null` in that same run.
+stdout is the JSON string of the token, or `null` if that name wasn't granted. stderr gets `reading the token`. `sugarbun.env.get("OTHER")` is `null` in that same run.
 
 ### Read a file
 
@@ -118,7 +120,7 @@ A path outside `./notes` fails, including through a symlink. Bytes are `sugarbun
 
 ### Fetch
 
-`fetch` is denied unless you name the host. The worker does not open the connection. It sends the request to the parent, and the parent is what enforces the allowlist.
+`fetch` is denied until you name the host. The worker doesn't open the connection. It sends the request to the parent, and the parent checks the allowlist and does the HTTP. That's the arrangement.
 
 ```ts
 // lookup.ts
@@ -132,11 +134,11 @@ export default async function () {
 sugarbun run lookup.ts --allow-net=api.example.com
 ```
 
-`fetch("https://other.example.com")` fails in that run. The planned rule is hostnames, `https` only, and a redirect checked again against the same list. The full rule is [question 10](docs/decisions.md#open-questions).
+`fetch("https://other.example.com")` fails in that run. The planned rule is hostnames, `https` only, and a redirect checked again against the same list. The full rule is still open: [question 10](docs/decisions.md#open-questions).
 
 ### WebCrypto
 
-WebCrypto is on the global object. It is not a permission, and it is not Node's `crypto` module. `require("crypto")` and `node:crypto` still fail the bundle.
+WebCrypto lives on the global object. It isn't a permission, and it isn't Node's `crypto` module. `require("crypto")` and `node:crypto` still fail the bundle.
 
 ```ts
 // digest.ts
@@ -152,11 +154,11 @@ export default async function () {
 sugarbun run digest.ts
 ```
 
-`crypto.subtle`, `crypto.getRandomValues`, and `crypto.randomUUID` are the three calls. Which algorithms land in the first cut is [question 50](docs/decisions.md#open-questions). SHA-256 is the one the plan starts with.
+`crypto.subtle`, `crypto.getRandomValues`, and `crypto.randomUUID` are the three calls. Which algorithms land in the first cut is [question 50](docs/decisions.md#open-questions). SHA-256 is where the plan starts.
 
 ### An npm package
 
-Tools ship a normal `package.json` and a lockfile. No `npm:` specifiers, no `jsr:`, no URL imports. `sugarbun run` on a source file runs `npm ci` next to that file and resolves from `node_modules`. The install happens before the sandbox. The guest never sees the package tree.
+Tools ship a normal `package.json` and a lockfile. No `npm:` specifiers, no `jsr:`, no URL imports. `sugarbun run` on a source file runs `npm ci` next to that file and resolves from `node_modules`. The install happens before the sandbox exists. The tool never sees the package tree.
 
 ```json
 {
@@ -181,11 +183,11 @@ export default function () {
 sugarbun run tool.ts
 ```
 
-If `my-tool-lib` imports `node:fs`, or touches an unbound `process`, the run stops before the worker starts and names the package and the file. A pure JavaScript package is the kind that works. Node built-ins are the kind that do not.
+If `my-tool-lib` imports `node:fs`, or touches an unbound `process`, the run stops before the worker starts and names the package and the file. A pure JavaScript package works. A package that wants Node doesn't.
 
 ### Check, then bundle
 
-`sugarbun check` is the same install and the same Node-builtin checks, and it writes nothing.
+`sugarbun check` does the same install and the same Node-builtin checks, and it writes nothing.
 
 ```bash
 sugarbun check tool.ts
@@ -198,11 +200,11 @@ sugarbun bundle tool.ts -o tool.sugar
 sugarbun run tool.sugar --allow-net=api.example.com
 ```
 
-`run` on `tool.sugar` does not install and does not re-bundle. The grants and the caps are the same as they would be for `tool.ts`. sugarbun may hand back a SHA-256 of the file from `bundle`. It does not lock that hash. If a host wants the bytes stored and signed, the host does that, then calls `sugarbun run` on the file it kept.
+`run` on `tool.sugar` doesn't install and doesn't re-bundle. The grants and the caps are the same as they would be for `tool.ts`. `bundle` can hand back a SHA-256 of the file. sugarbun does not lock that hash. If a host wants the bytes stored and signed, the host does that, then calls `sugarbun run` on the file it kept.
 
 ### Limits
 
-The planned caps for an agent tool are 128 MiB, one CPU, and 30 seconds. Raise them per run:
+The caps we're planning for an agent tool are 128 MiB, one CPU, and 30 seconds. Change them per run:
 
 ```bash
 sugarbun run tool.ts --memory-mb=128 --cpu=1 --timeout-s=30
@@ -228,7 +230,7 @@ result = sugarbun.run(
 print(result.value)  # parsed JSON from stdout
 ```
 
-`sugarbun.bundle("lookup.ts")` returns the artifact, including a content hash for you to store if you want to. sugarbun does not store it.
+`sugarbun.bundle("lookup.ts")` returns the artifact, including a content hash for you to store if you want one. sugarbun does not store it.
 
 An in-process `Context` exists for trusted code in the same process. It does not get the cgroup or the kill. Untrusted tools use `run`.
 
@@ -246,7 +248,7 @@ An in-process `Context` exists for trusted code in the same process. It does not
 | `console.log(result)` as the output | `return result`. stdout is the JSON return value. `console.log` is stderr. |
 | a bare `--allow-net` | Still write the host. A bare flag grants nothing. |
 
-Flags may sit before or after the file. There is no `Deno` object to import, and there is no second permission prompt. A missing flag is a deny.
+Flags can sit before or after the file. There is no `Deno` object to import, and there is no second permission prompt. Miss a flag and the answer is no.
 
 ### One-off expression
 
@@ -254,11 +256,11 @@ Flags may sit before or after the file. There is no `Deno` object to import, and
 sugarbun eval '1 + 1'
 ```
 
-stdout is `2`. `eval` is a local expression, not a file and not a `.sugar` artifact. `console.log` inside it still goes to stderr.
+stdout is `2`. `eval` is a local expression. Not a file, and not a `.sugar` artifact. `console.log` inside it still goes to stderr.
 
 ## Architecture
 
-`sugarbun run` is two processes. The parent is the supervisor. The worker is the only place guest JavaScript runs. You can hand the parent a `.ts`, `.js`, `.mjs`, or `.cjs` file, and it will `npm ci`, bundle, and check for Node built-ins before it forks. Or you can hand it a `.sugar` file, and it will skip the install. Either way the worker gets the same grants, the same memory and CPU cap, and the same deadline. The parent kills the worker's process group when time runs out.
+`sugarbun run` is two processes. The parent supervises. The worker is the only place guest JavaScript runs. Hand the parent a `.ts`, `.js`, `.mjs`, or `.cjs` file and it will `npm ci`, bundle, and check for Node built-ins before it forks. Hand it a `.sugar` file and it skips the install. Either way the worker gets the same grants, the same memory and CPU cap, and the same deadline. When time's up, the parent kills the worker's process group.
 
 ```
 sugarbun run <file>
@@ -272,7 +274,7 @@ sugarbun run <file>
                JSON on stdout
 ```
 
-The worker never opens a socket. `fetch` is a message on a pipe or socketpair it inherited, and the parent performs the request. That is also why a later seccomp filter, or an empty network namespace, can sit on the worker without punching a hole for HTTP. Those are not in yet.
+The worker never opens a socket. `fetch` is a message on a pipe or socketpair it inherited, and the parent does the HTTP. Later, a seccomp filter or an empty network namespace can sit on the worker without a hole punched for HTTP. Neither of those is decided.
 
 The long version of this picture is [docs/architecture.md](docs/architecture.md). Who the sandbox is for, and what it refuses to promise, is [docs/security.md](docs/security.md).
 
@@ -282,18 +284,18 @@ This is a plan. Implementation has not started.
 
 1. macOS CLI, on the system JavaScriptCore framework.
 2. glibc Linux CLI, dynamically linked to distro `libjavascriptcoregtk`.
-3. A microVM guest that has that same package installed and runs the same binary. sugarbun does not implement Firecracker or gVisor.
+3. A microVM guest that already has that package installed, running the same binary. sugarbun does not implement Firecracker or gVisor.
 
-Benchmarks come after a binary exists, measured from sugarbun and compared with Deno: cold start, a `.ts` run against a `.sugar` run, the per-run process and cgroup overhead, `fetch`, and memory. No figures until then.
+Benchmarks come after a binary exists. We'll measure sugarbun against Deno: cold start, a `.ts` run against a `.sugar` run, the per-run process and cgroup overhead, `fetch`, and memory. No numbers until then.
 
 Settled calls, and the questions still open, are in [docs/decisions.md](docs/decisions.md).
 
 ## Contributing
 
-The useful work right now is the plan. Read [docs/decisions.md](docs/decisions.md). A **proposal** there is a default, not a vote that already happened. If the default is wrong, the open question is the place to say so. There is no runtime to patch yet.
+The useful work right now is the plan. Read [docs/decisions.md](docs/decisions.md) and react to it. A **proposal** there is a default, not a decision anyone has signed. If the default is wrong, say so on the open question. There is no runtime to patch yet.
 
 ## License
 
 sugarbun is [MIT](LICENSE). Copyright 2026 esconsulting-io.
 
-On Linux the binary links `libjavascriptcoregtk` and GLib as shared libraries. Those stay under their own LGPL and BSD terms. sugarbun does not vendor them and does not statically link them. The details are in [docs/decisions.md](docs/decisions.md).
+On Linux the binary links `libjavascriptcoregtk` and GLib as shared libraries. Those stay under their own LGPL and BSD terms. We don't vendor them, and we don't statically link them. The details are in [docs/decisions.md](docs/decisions.md).
