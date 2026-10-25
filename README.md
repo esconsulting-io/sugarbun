@@ -30,7 +30,7 @@ It is not a package manager, a test runner, a language server, or a long-running
 - Run code that a person wrote or that an agent wrote, including AgentFlow tools.
 - Default to no network, no environment variables, and no filesystem, and require an explicit grant for each.
 - Cap memory, CPU, and runtime.
-- Bundle the module and its npm dependencies with a Rust bundler, outside the sandbox, then evaluate one script in JavaScriptCore.
+- On the client, bundle the module and its npm dependencies with a Rust bundler into one artifact. On the server, evaluate that artifact in JavaScriptCore. The server does not install packages.
 - Ship a Rust core. On Linux it binds the JavaScriptCore GLib API. On macOS it binds the system framework.
 - Ship a macOS CLI first, then a glibc Linux CLI that dynamically links the distro `libjavascriptcoregtk`.
 - Expose that core to Python, and make a path for other languages.
@@ -39,7 +39,7 @@ It is not a package manager, a test runner, a language server, or a long-running
 
 ## Non-goals
 
-- A general JavaScript toolchain. No package manager, no test runner, no bundler-as-a-product. Bundling a tool's dependencies is part of running it. Publishing and installing packages is not.
+- A general JavaScript toolchain. No package manager, no test runner, no bundler you publish packages with. The client bundles a tool so the server can run the artifact. Publishing packages is not sugarbun's job, and the server does not install them.
 - Node compatibility. JavaScriptCore has no Node built-ins (`fs`, `Buffer`, `process`, `net`, and the rest). A package that needs one fails unless sugarbun polyfills that name. The guest never installs packages and never resolves modules.
 - Writing a VMM. A microVM guest is a later milestone. The image installs `libjavascriptcoregtk`. sugarbun does not implement Firecracker or gVisor.
 - Windows. Luke scoped this to macOS and Linux.
@@ -50,28 +50,28 @@ It is not a package manager, a test runner, a language server, or a long-running
 
 ## Architecture overview
 
-Two processes do the untrusted run. A supervisor installs and bundles outside the sandbox, then starts a worker, applies the limits, and kills the worker's process group if time runs out. The worker evaluates the finished bundle in JavaScriptCore. It does not install, resolve, or read `node_modules`. The same binary plays both roles.
+Bundling and execution are different phases on different machines.
+
+The **client** is the developer's machine. AgentFlow's client SDKs call sugarbun there. That phase runs `npm ci`, bundles, and runs both Node built-in checks. It writes a self-contained bundle artifact. The artifact has no `node_modules` left in it.
+
+The developer submits that artifact to the **AgentFlow server**. The server hashes it and locks those bytes. The server never runs npm and never sees `node_modules`.
+
+The **execute** phase is the server. It runs an artifact it already has, by the file or by the hash it locked. It does not install, resolve, or talk to a registry. It does not trust the client: it recomputes the hash and runs the SWC Node-globals pass again. Those checks are cheap because the bundle is already one script. Then the same two-process sandbox as before runs the script: a parent applies cgroups or rlimits and will kill the worker's process group, and the worker only evaluates.
 
 ```
-sugarbun run script.ts --allow-net=api.example.com
-        |
-        v
-  supervisor (parent)
-    npm install from package.json + lockfile, outside the sandbox
-    bundle from node_modules
-    cgroup / rlimit, timer, process-group kill
-        |
-        v
-  worker (child, own process group)
-    call the tool function in JavaScriptCore
-    host fetch, host env, host file reads
-    no node_modules, no install, no resolve
-        |
-        v
-  JSON return value on stdout, logs on stderr
+developer machine                         AgentFlow server
+sugarbun bundle tool.ts -o tool.bundle    store bytes, lock by hash
+  npm ci                                  (no npm, no node_modules)
+  bundle + Node checks
+        |                                          |
+        +-------- submit artifact ---------------> |
+                                                   sugarbun run --bundle tool.bundle
+                                                     recheck hash + SWC pass
+                                                     worker evaluates
+                                                     JSON on stdout
 ```
 
-Python and any other host call that supervisor for untrusted code. Loading JavaScriptCore into the host process is a separate, trusted path. cgroups and process-group kill cannot be applied to a library that lives inside a Python process without also applying them to Python. That split is a **proposal**, and it is the main sandbox question in this plan. [Architecture](docs/architecture.md) has the crate layout. [Security](docs/security.md) has the threat model and the embed rules.
+Python and any other host call `run_bundle` for untrusted code, and that call is the supervisor. Loading JavaScriptCore into the host process is a separate, trusted path. cgroups and process-group kill cannot be applied to a library that lives inside a Python process without also applying them to Python. That embed split is a **proposal**, and it is the main sandbox question in this plan. [Architecture](docs/architecture.md) has the crate layout. [Security](docs/security.md) has the threat model and the embed rules.
 
 ## Decisions
 
@@ -91,9 +91,11 @@ These are settled. They are not in [Open questions](#open-questions).
 
 **The return value is the result.** A tool's default export is a function. sugarbun calls it and writes `JSON.stringify` of the return value to stdout, and nothing else. `console.log` and `console.error` go to stderr, so a log line cannot corrupt the result. There is no second mode where stdout is the script's console output, no `--call` flag, and no `--json` envelope wrapping the value. `--args '<json>'` is the single argument to that function when the host has one. A throw leaves stdout empty, prints the error on stderr, and exits non-zero. The return value has to be JSON. A function, a bigint, or `undefined` is a failed run, not a second encoding.
 
-**npm packages are ordinary.** A tool ships a normal `package.json` and a lockfile. At bundle time, outside the sandbox, sugarbun runs a normal install with the standard package manager and then resolves from `node_modules`. Nothing curated, nothing vendored, no private installer. URL imports, `jsr:` specifiers, and `npm:` specifiers are rejected. The bundler itself is Rust, linked into the supervisor. Which library is question 37. The hard limit stays: JavaScriptCore is not Node, so a package that needs a Node built-in fails unless that built-in is one we polyfill. Registry policy for that install is question 39.
+**Bundle on the client, execute on the server.** These phases do not share a machine. The client runs `npm ci`, the bundler, the resolve hook, and the SWC pass, and returns a bundle artifact. The AgentFlow server stores that artifact and locks it by hash. Execute accepts only a prebuilt artifact, looked up as bytes or as that hash. The server does not re-bundle. It recomputes the hash and runs the SWC Node-globals pass again, because the client is not trusted, then evaluates. The shape of the artifact file is question 45.
 
-**Node built-ins are caught before the script runs.** Two layers, both in the supervisor. A resolve hook rejects `import` / `require` of a Node core module (`fs`, `node:*`, and the rest of the builtin list) and names the importing package and file, unless sugarbun polyfills that module. An SWC visitor then walks the finished bundle and flags unbound `process`, `Buffer`, `require`, `__dirname`, `__filename`, `global`, and `setImmediate`. `typeof process !== "undefined"` and other guarded checks are a warning under the proposal in question 42, not a failed bundle. What static analysis cannot see (`require(expr)`, `globalThis['process']`, `eval`) is still absent at runtime, and that use fails loudly.
+**npm packages are ordinary, and only the client installs them.** A tool ships a normal `package.json` and a lockfile. `sugarbun bundle` runs a normal `npm ci` on the developer machine and resolves from that `node_modules`. Nothing curated, nothing vendored, no private installer. URL imports, `jsr:` specifiers, and `npm:` specifiers are rejected. The server has no registry question. It never contacts npm. The bundler is Rust, linked into the client-side `bundle` call. Which library is question 37. The hard limit stays: JavaScriptCore is not Node, so a package that needs a Node built-in fails unless that built-in is one we polyfill.
+
+**Node built-ins are caught before the script runs.** On the client, two layers. A resolve hook rejects `import` / `require` of a Node core module (`fs`, `node:*`, and the rest of the builtin list) and names the importing package and file, unless sugarbun polyfills that module. An SWC visitor then walks the finished bundle and flags unbound `process`, `Buffer`, `require`, `__dirname`, `__filename`, `global`, and `setImmediate`. The server cannot run the resolve hook, because it has no `node_modules`. It runs the SWC visitor again. `typeof process !== "undefined"` and other guarded checks are a warning under the proposal in question 42, not a failed bundle. What static analysis cannot see (`require(expr)`, `globalThis['process']`, `eval`) is still absent at runtime, and that use fails loudly.
 
 ## Order of work
 
@@ -115,10 +117,10 @@ These are settled. They are not in [Open questions](#open-questions).
 | Piece | Role |
 | --- | --- |
 | `sugarbun-sys` | FFI. GLib API on Linux, system framework C API on macOS. Unsafe stays here. |
-| `sugarbun` | The engine library. Permissions, the supervisor's bundler, host `fetch`, evaluation, structured result. |
+| `sugarbun` | The library. `bundle` on the client. `run_bundle` on the server. Permissions, host `fetch`, evaluation. |
 | `sugarbun-cli` | The `sugarbun` binary. Supervisor and worker. This is the `deno run` stand-in and the sandbox boundary. |
-| `sugarbun-ffi` | A small C ABI, generated with cbindgen, for in-process use from languages other than Rust. |
-| `bindings/python` | PyO3 and maturin. The default Python call spawns the CLI. |
+| `sugarbun-ffi` | A small C ABI, generated with cbindgen. `sugarbun_bundle` and `sugarbun_run_bundle` match the two hooks. `sugarbun_eval` is the trusted in-process path. |
+| `bindings/python` | PyO3 and maturin. `bundle` on the client. `run_bundle` on the server, which spawns the CLI. |
 
 **Proposal.** Those crate names and the split above. The Rust core, the GLib-on-Linux / framework-on-macOS FFI split, and a Python-reachable API are decisions. The crate boundaries are a layout proposal.
 
@@ -146,9 +148,9 @@ No Node binding directory in the first cut. No WebKit tree. Linux builds link th
 
 Three ways out of the Rust core. They do not all have the same security properties.
 
-1. **CLI.** Any language can spawn `sugarbun run`. This is the sandboxed API. Permissions, memory, CPU, and the timeout are the supervisor's job.
-2. **Python.** PyO3 and maturin. **Proposal:** `sugarbun.run(...)` spawns the CLI and is the default. An in-process `Context` exists for trusted code and is documented as sharing the caller's process.
-3. **C ABI.** cbindgen emits a versioned header so other languages can embed the engine without writing Rust. **Proposal:** that ABI is the trusted in-process API. It is not a second sandbox. A language that needs the sandbox spawns the CLI, the same way Python does.
+1. **CLI.** `sugarbun bundle` on the client. `sugarbun run --bundle` on the server. The run command is the sandboxed API. Permissions, memory, CPU, and the timeout belong to that process.
+2. **Python.** PyO3 and maturin. **Proposal:** `sugarbun.bundle(...)` is the client call. `sugarbun.run_bundle(...)` spawns the CLI and is the server default. An in-process `Context` exists for trusted code and is documented as sharing the caller's process.
+3. **C ABI.** cbindgen emits a versioned header so other languages can call the engine without writing Rust. **Proposal:** `sugarbun_bundle` and `sugarbun_run_bundle` are the two hooks. `sugarbun_run_bundle` forks a worker. `sugarbun_eval` is the trusted in-process escape hatch and is not a second sandbox.
 
 **Proposal.** No Node-API (`napi`) binding in the first cut. The guest is JavaScript. The hosts we are aiming at are Python and, after that, anything that can call a C ABI or a subprocess. A Node host that appears later can spawn the CLI.
 
@@ -162,14 +164,55 @@ On Linux, install `libjavascriptcoregtk` from apt, yum, or whichever package man
 
 The Linux CLI is glibc. It dynamically links that package and uses the GLib headers (`jsc/jsc.h`). It does not build WebKit, and it does not statically link GLib or ICU.
 
+## Bundle API
+
+Two hooks, in the CLI, the Rust library, and the Python bindings. The C ABI has the same pair for other languages. Execute does not take a source path.
+
+```bash
+sugarbun bundle <entry> -o <file>
+sugarbun run --bundle <file> [--allow-net=HOST] [--allow-env=NAME] [--allow-read=PATH] [--args JSON]
+```
+
+```rust
+let artifact = sugarbun::bundle(Path::new("lookup.ts"))?;
+// artifact.hash, artifact.sugarbun_version, artifact.engine_target, artifact.source_map
+let output = sugarbun::run_bundle(&artifact, &grants, &limits, args_json)?;
+```
+
+```python
+artifact = sugarbun.bundle("lookup.ts")
+result = sugarbun.run_bundle(artifact, allow_net=["api.example.com"])
+```
+
+`bundle` returns the artifact and its metadata: content hash, sugarbun version, engine target, and source map. `run_bundle` accepts that artifact and nothing else. The AgentFlow server stores the bytes under the hash. Running "by hash" means the server loads the locked artifact and calls `run_bundle`. sugarbun does not download it.
+
+**Proposal.** The artifact is one file, so the thing the server hashes is the thing it stores. A JSON envelope:
+
+```json
+{
+  "format": 1,
+  "sugarbun": "0.0.0",
+  "engine_target": "javascriptcore",
+  "code": "/* bundled script */",
+  "source_map": {}
+}
+```
+
+The content hash is not stored inside the bytes it covers. The server recomputes it. Format version, hash algorithm, signatures, and what happens when the client's sugarbun is newer than the server's are questions 45 through 49.
+
+`sugarbun eval` stays a local shortcut for a one-off expression. The server does not accept it. The server never sees source.
+
 ## Getting started
 
 The commands and module names in this section are the usage sketch. Flags match the grants Luke described: network (`allow`), environment (`allow-env`), and file read.
 
-### Run a module
+### Bundle, then run
+
+The client builds an artifact. The server runs that file. The same CLI can do both on a laptop. `run` will not accept a TypeScript entry.
 
 ```bash
-sugarbun run hello.ts
+sugarbun bundle hello.ts -o hello.bundle
+sugarbun run --bundle hello.bundle
 ```
 
 ```ts
@@ -195,7 +238,8 @@ stdout is `2`. `console.log` inside an eval still goes to stderr. The value of t
 Denied unless you pass `--allow-env`. Names are exact.
 
 ```bash
-sugarbun run show-env.ts --allow-env=API_TOKEN
+sugarbun bundle show-env.ts -o show-env.bundle
+sugarbun run --bundle show-env.bundle --allow-env=API_TOKEN
 ```
 
 ```ts
@@ -212,7 +256,8 @@ stdout is the JSON string of the token, or `null` if it was not granted. stderr 
 Denied unless you pass `--allow-read`.
 
 ```bash
-sugarbun run read-note.ts --allow-read=./notes
+sugarbun bundle read-note.ts -o read-note.bundle
+sugarbun run --bundle read-note.bundle --allow-read=./notes
 ```
 
 ```ts
@@ -228,7 +273,8 @@ A read outside `./notes` fails. **Proposal:** there is no write API in the first
 Denied unless you pass the network allow. Luke called this `allow`; the sketch uses Deno's `--allow-net` so the flag says what it grants.
 
 ```bash
-sugarbun run lookup.ts --allow-net=api.example.com
+sugarbun bundle lookup.ts -o lookup.bundle
+sugarbun run --bundle lookup.bundle --allow-net=api.example.com
 ```
 
 ```ts
@@ -251,8 +297,13 @@ stdout is the function's return value, JSON, and nothing else. stderr is `consol
 ```python
 import sugarbun
 
-result = sugarbun.run(
-    "lookup.ts",
+# Client SDK. npm ci, bundle, both Node checks. No sandbox.
+artifact = sugarbun.bundle("lookup.ts")
+# artifact.hash, artifact.sugarbun_version, artifact.engine_target, artifact.source_map
+
+# Server, after it has locked artifact.hash to these bytes.
+result = sugarbun.run_bundle(
+    artifact,
     allow_net=["api.example.com"],
     allow_env=["API_TOKEN"],
     allow_read=["./notes"],
@@ -261,6 +312,8 @@ result = sugarbun.run(
 )
 print(result.value)  # parsed JSON from stdout. logs came back on stderr.
 ```
+
+`run_bundle` refuses a source path. A hash lookup is the server's store: it loads the locked bytes for that hash and calls `run_bundle`. sugarbun does not fetch the artifact back from the client.
 
 Trusted and in-process, same OS process as the caller, no cgroup and no process-group kill:
 
@@ -271,20 +324,20 @@ print(ctx.eval("1 + 1"))
 
 ## JavaScript and TypeScript
 
-Before evaluation, a Rust bundler compiles the entry module, the modules it imports, and the npm packages named in its lockfile, and emits one script. That happens in the supervisor, outside the sandbox. JavaScriptCore then runs that single script and the host returns the output.
+On the client, a Rust bundler compiles the entry module, the modules it imports, and the npm packages named in its lockfile, and emits one script inside a bundle artifact. JavaScriptCore does not run on that machine unless a developer is trying the artifact locally.
 
-npm packages are supported. Relative imports are supported too. Bare specifiers resolve through the lockfile and the installed tree the caller already has. The guest does not see that tree.
+On the server, JavaScriptCore runs that script. Bare specifiers are already gone. The server does not see the lockfile or `node_modules`.
 
-This is still not Node.js. JavaScriptCore does not have `fs`, `Buffer`, `process`, `net`, or the rest of the Node built-ins. sugarbun looks for those uses at compile time, before the worker starts.
+This is still not Node.js. JavaScriptCore does not have `fs`, `Buffer`, `process`, `net`, or the rest of the Node built-ins. The client looks for those uses while it builds the artifact. The server looks again, cheaply, before the worker starts.
 
-**Layer 1, resolve hook.** While the bundler is resolving, an import or `require` of a Node core module fails the bundle. The error names the builtin, the package, and the file. `node:fs`, `fs`, and `fs/promises` are the same kind of failure. The hook covers the full builtin list, not a sample. A module sugarbun polyfills (question 40) is resolved to that polyfill instead of failing.
+**Layer 1, resolve hook. Client only.** While the bundler is resolving, an import or `require` of a Node core module fails the bundle. The error names the builtin, the package, and the file. `node:fs`, `fs`, and `fs/promises` are the same kind of failure. The hook covers the full builtin list, not a sample. A module sugarbun polyfills (question 40) is resolved to that polyfill instead of failing. The server cannot repeat this hook. It does not have the package tree.
 
 ```
 src/index.ts:1  error  package "my-tool" imports node:fs
   import fs from "node:fs"
 ```
 
-**Layer 2, SWC visitor.** After the bundle exists, an SWC pass walks it for unbound references to Node globals: `process`, `Buffer`, `require`, `__dirname`, `__filename`, `global`, `setImmediate`. This pass is SWC even if the bundler is rolldown. It sees the code that survived bundling, including a package that mentions `process` without importing it.
+**Layer 2, SWC visitor. Client and server.** After the bundle exists, an SWC pass walks it for unbound references to Node globals: `process`, `Buffer`, `require`, `__dirname`, `__filename`, `global`, `setImmediate`. This pass is SWC even if the bundler is rolldown. The client runs it before writing the artifact. The server runs it again on the locked bytes. It needs no `node_modules`.
 
 ```
 node_modules/some-pkg/index.js:4  error  unbound Node global "process"
@@ -295,7 +348,7 @@ node_modules/some-pkg/index.js:4  error  unbound Node global "process"
 
 **What the two layers miss.** `require(someVariable)`, `globalThis['process']`, and `eval` are not visible statically. The bundle is allowed to contain them. At runtime those names still do not exist. A bare slip-through throws. A computed lookup does not become a Node object. **Proposal:** a get of `process`, `Buffer`, `require`, `__dirname`, `__filename`, `global`, or `setImmediate` on the global object fails loudly, so the computed form is not a silent `undefined`.
 
-The worker does not start when layer 1 or layer 2 reports an error.
+On the client, either layer failing means no artifact. On the server, the SWC pass failing means the worker does not start.
 
 **Proposal.** The bundled script is a classic script, not a native JavaScriptCore module graph. We would have to write the module loader ourselves, and the bundle exists so we don't. Top-level `await` is handled by wrapping the bundle in an async function and pumping the job queue on the worker thread until it is idle. `fetch` needs that, or promises never settle.
 
@@ -339,7 +392,7 @@ If the worker is inside the Python process, none of those OS controls are safe t
 
 ## Open questions
 
-Grouped so they can be answered in a pass. The default under each one is the recommendation, not a decision. Questions 1, 2, 4, 5, 11, 12, 18, 22, and 38 are decisions now and have been taken off this list. Their numbers are not reused, so the rest still line up. This round settled the Deno CLI shape, the JSON return value on stdout, and a normal npm install. The migration notes at `kindofluke/Js-deno-benchmark` (`results/MIGRATION.md`) were not readable from here (the repo returns 404), so nothing in this list was taken from that benchmark.
+Grouped so they can be answered in a pass. The default under each one is the recommendation, not a decision. Questions 1, 2, 4, 5, 11, 12, 18, 22, 38, and 39 are decisions now and have been taken off this list. Their numbers are not reused, so the rest still line up. Question 39 was the server registry. It is gone: the server never installs. The client runs an ordinary `npm ci`. The migration notes at `kindofluke/Js-deno-benchmark` (`results/MIGRATION.md`) were not readable from here (the repo returns 404), so nothing in this list was taken from that benchmark.
 
 ### JavaScriptCore and FFI
 
@@ -367,21 +420,15 @@ Luke wants it fast. The benchmark repo that would have a Deno baseline was not a
 
 **37. Which Rust bundler do we embed?**
 
-The bundler has to be a library inside the supervisor, not a program the guest shells out to. Three candidates:
+The bundler is a library inside `bundle` on the client, not a program the guest or the server shells out to. Three candidates:
 
 | Library | As of October 2026 | Embeddable? |
 | --- | --- | --- |
 | `rolldown` | Crate 1.2.15, published 21 Oct 2026. `Bundler::new` plus async `generate` / `write`. | Yes. This is a real Rust API. The Node binding sits on top of the same crate. `generate` is async, so the bundle step needs a small runtime even if the rest of sugarbun stays synchronous (question 30). |
-| `rspack` | The Node package is the supported interface. `rspack_binding_api` says it is not a public Rust API and tells outside projects to use the Node package. | No, not as a crate. Using it means shelling out to the rspack CLI, which pulls Node into the supervisor. That fights a Rust-native bundler. |
+| `rspack` | The Node package is the supported interface. `rspack_binding_api` says it is not a public Rust API and tells outside projects to use the Node package. | No, not as a crate. Using it means shelling out to the rspack CLI, which pulls Node onto the client. That fights a Rust-native bundler. |
 | `swc_bundler` | Crate 57.0.0, published 6 Oct 2026. Rust API, CommonJS and ESM, tree shaking. | Yes. Closest to the original "use SWC" note. Narrower npm story than rolldown. |
 
-**Default:** evaluate rolldown first and adopt it if a current-thread `block_on` around `generate` stays isolated to the supervisor. The chosen library has to accept a resolve hook, because that hook is how Node core imports die. Do not depend on `rspack` as a crate. Keep `swc_bundler` as the fallback if rolldown's async API or dependency weight is too much. One bundled classic script either way, plus a source map. The SWC visitor runs after either bundler. No Node CLI in the supervisor.
-
-**39. Which registry may that install contact?**
-
-The install is a normal npm install from `package.json` and the lockfile, outside the sandbox. URL imports, `jsr:`, and `npm:` specifiers are already rejected. There is no curated package set and no vendored tree.
-
-**Default:** `npm ci` against the public npm registry only. The lockfile's integrity hashes are required. A dependency that fails them is not bundled. Private registries, mirrors, and anything past that wait until a tool needs them.
+**Default:** evaluate rolldown first and adopt it if a current-thread `block_on` around `generate` stays inside the client `bundle` call. The chosen library has to accept a resolve hook, because that hook is how Node core imports die on the client. Do not depend on `rspack` as a crate. Keep `swc_bundler` as the fallback if rolldown's async API or dependency weight is too much. One bundled classic script either way, plus a source map. The SWC visitor runs after either bundler, on the client and again on the server. No Node CLI on either machine. The server does not link the bundler.
 
 **40. Which Node built-ins do we polyfill?**
 
@@ -389,11 +436,11 @@ The resolve hook and the SWC visitor treat a polyfill as the allow. Everything e
 
 **Default:** polyfill `Buffer`, because packages touch it without doing I/O. Use JavaScriptCore's own `URL`, `URLSearchParams`, `TextEncoder`, and `TextDecoder` when the engine has them, and polyfill only the ones it lacks. Do not polyfill `fs`, `net`, `process`, `child_process`, or `crypto` in the first cut. Web APIs the engine already has are not polyfills. A polyfilled module is resolved by layer 1. A polyfilled global is bound before layer 2 runs, so it is not an unbound reference.
 
-**41. Do we cache bundles?**
+**41. Does the client cache bundle artifacts?**
 
-The supervisor is the only place that can cache. The worker should not rebuild, and it should not trust a cache the guest can write.
+The server does not rebuild, so it has nothing to cache except the locked artifact itself. A developer bundling the same lockfile twice is the case that can skip work.
 
-**Default:** cache the emitted script and source map outside the sandbox, keyed by a hash of the lockfile, the entry path, the bundler version, the polyfill set, and the checker policy. `SUGARBUN_CACHE` overrides the directory. A miss bundles. A hit hands the script to the worker. The guest cannot read or write the cache. A cache hit still has to have passed both Node-builtin layers. We do not cache a bundle that failed the check.
+**Default:** the client may reuse an artifact when the lockfile, entry path, bundler version, polyfill set, and checker policy are unchanged. `SUGARBUN_CACHE` overrides that directory. A hit still has to be an artifact that passed both Node-builtin layers. The server never reads this cache. It only trusts bytes it hashed itself.
 
 **42. Which Node-builtin hits are errors, and which are warnings?**
 
@@ -411,7 +458,37 @@ A false positive in a dependency the caller cannot edit will want an escape hatc
 
 The two layers are the same work whether or not we then evaluate.
 
-**Default:** yes. `sugarbun check <script>` runs the same install and both layers, prints errors and warnings on stderr, and does not start a worker. Exit status is non-zero on error. `sugarbun run` runs the same check and then evaluates. Diagnostics stay on stderr. They are not mixed into the JSON on stdout.
+**Default:** yes, on the client. `sugarbun check <script>` runs the same install and both layers, prints errors and warnings on stderr, and writes no artifact. Exit status is non-zero on error. `sugarbun bundle` runs that check and then writes the artifact. The server does not have `check` against source. Its re-check is the SWC pass inside `run --bundle`. Diagnostics stay on stderr. They are not mixed into the JSON on stdout.
+
+**45. What is the bundle artifact format?**
+
+The server has to store one locked thing and hash it. The client has to hand that thing to `run_bundle` without a second install.
+
+**Default:** one JSON file, format version 1, with `format`, `sugarbun`, `engine_target`, `code`, and `source_map`. Not a directory of loose files, so a partial copy cannot look like a bundle. The hash is over the canonical JSON and is kept beside the file, not inside the bytes it covers. Question 46 is the algorithm. A directory of `manifest.json`, `module.js`, and `module.js.map` is the alternative if the JSON envelope is too awkward to diff. It is not the default.
+
+**46. Which hash?**
+
+The server locks whatever it recomputes. The client's `artifact.hash` is a claim.
+
+**Default:** SHA-256 over the canonical artifact bytes (sorted keys, no insignificant whitespace). The server rejects the artifact when the claim disagrees. AgentFlow stores the bytes under that hex digest.
+
+**47. Does the server ever re-bundle?**
+
+Re-bundling would mean npm and `node_modules` on the server, which this split exists to avoid.
+
+**Default:** no. The server verifies the hash and re-runs the SWC Node-globals pass. It does not run the resolve hook, `npm ci`, or the bundler. A failed SWC pass rejects the locked artifact. It does not try to repair it.
+
+**48. Are bundles signed?**
+
+A hash lock tells the server the bytes did not change after it stored them. It does not tell the server who built them.
+
+**Default:** no signatures in the first cut. The AgentFlow server authenticates the developer who submits, then hashes and locks. sugarbun checks the hash and the SWC pass. A signature over the artifact can come later if a bundle is reused across trust boundaries the submit action does not cover.
+
+**49. What if the client's sugarbun and the server's sugarbun disagree?**
+
+The artifact records a format version, a sugarbun version, and an engine target. The bundle is JavaScript source, not JavaScriptCore bytecode, so a Mac can produce an artifact a Linux server runs.
+
+**Default:** the server executes a bundle only when `format` is a version it knows. A newer format is a hard error, not a best effort. The sugarbun version and `engine_target` are recorded and logged. They do not by themselves reject the bundle. `engine_target` stays `javascriptcore` until a second engine exists. Polyfill and checker changes bump `format` when they would make the server's SWC pass disagree with the client's.
 
 ### Host API and permissions
 
@@ -419,7 +496,7 @@ The two layers are the same work whether or not we then evaluate.
 
 The dictation says to document `allow` and `allow-env`, and to show a file read and a domain fetch. Deno's names are `--allow-net`, `--allow-env`, and `--allow-read`.
 
-**Default:** use the Deno names. `allow` in the dictation means `--allow-net`. Accept flags before or after the script so `deno run` muscle memory works. Bare `--allow-net` or bare `--allow-env`, with no list, grants nothing.
+**Default:** use the Deno names. `allow` in the dictation means `--allow-net`. Accept flags before or after `--bundle <file>` so `deno run` muscle memory works. Bare `--allow-net` or bare `--allow-env`, with no list, grants nothing. `run` without `--bundle` is not a way to pass source.
 
 **10. How strict is the domain allowlist?**
 
@@ -465,7 +542,7 @@ Path checks in the host function still leave a bug in our own code as a way out,
 
 cgroups and `kill(-pgid)` target a process. Applied to an in-process engine, they target the Python host too. A tight loop or a memory bomb in a tool would take down the host.
 
-**Default:** untrusted code always runs in the worker process, including when the caller is Python. `sugarbun.run(...)` spawns the CLI. `sugarbun.Context` is in-process, trusted, and documented as sharing the host's fate. The C ABI has the same rule: in-process means trusted.
+**Default:** untrusted code always runs in the worker process, including when the caller is Python. `sugarbun.run_bundle(...)` spawns the CLI. `sugarbun.Context` is in-process, trusted, and documented as sharing the host's fate. `sugarbun_eval` has the same rule: in-process means trusted. `sugarbun_run_bundle` forks.
 
 **23. How many scripts share a process?**
 
@@ -477,11 +554,11 @@ cgroups and `kill(-pgid)` target a process. Applied to an in-process engine, the
 
 Linux wheel shape is decided: manylinux, CLI included, `libjavascriptcoregtk` not vendored, runtime dependency documented. macOS wheels link the system framework. The sdist does not build WebKit.
 
-**Default:** yes, PyO3 and maturin, under `bindings/python`. `sugarbun.run(...)` calls the CLI shipped in the wheel. In-process `Context` stays a build feature, off in the default wheel, because it would link JavaScriptCore into CPython. If the CLI is missing, `run()` fails with an error that says so.
+**Default:** yes, PyO3 and maturin, under `bindings/python`. `sugarbun.bundle(...)` is the client call. `sugarbun.run_bundle(...)` calls the CLI shipped in the wheel. In-process `Context` stays a build feature, off in the default wheel, because it would link JavaScriptCore into CPython. If the CLI is missing, `run_bundle()` fails with an error that says so.
 
 **25. A stable C ABI via cbindgen?**
 
-**Default:** yes. `sugarbun-ffi` exports a small C API: create a trusted engine, set permissions, eval a string, read a result buffer, free, last error. Integer error codes, caller-owned buffers, a version field on every struct. cbindgen writes the header. The ABI is unstable until 1.0 and carries its version so we can see a mismatch. This ABI is the trusted embed. Sandboxed callers still spawn the CLI.
+**Default:** yes. `sugarbun-ffi` exports a small C API: `sugarbun_bundle`, `sugarbun_run_bundle`, and `sugarbun_eval`, plus free and last-error. Integer error codes, caller-owned buffers, a version field on every struct. cbindgen writes the header. The ABI is unstable until 1.0 and carries its version so we can see a mismatch. `sugarbun_run_bundle` forks a worker. `sugarbun_eval` is the trusted in-process embed.
 
 **26. Node-API bindings?**
 
@@ -497,17 +574,17 @@ Linux wheel shape is decided: manylinux, CLI included, `libjavascriptcoregtk` no
 
 **29. Does in-process Python eval hold the GIL?**
 
-**Default:** release the GIL for the duration of a trusted `eval`. JavaScriptCore is not re-entrant on that context. Isolated `run()` does not hold the GIL while the worker is alive, because it is waiting on a subprocess.
+**Default:** release the GIL for the duration of a trusted `eval`. JavaScriptCore is not re-entrant on that context. Isolated `run_bundle()` does not hold the GIL while the worker is alive, because it is waiting on a subprocess. `bundle()` does not hold it across `npm ci` either.
 
 ### Async
 
 **30. Does the engine use Tokio?**
 
-**Default:** no. The public Rust API is synchronous: one `run` call returns a result. Host HTTP uses a blocking client on the worker thread, with the run timeout as its deadline. A small job pump settles `fetch` promises. Tokio inside a library that may be loaded into a Python process fights asyncio, and the first cut does not need a runtime. `ureq` is the HTTP client to start from, so we do not pull a runtime in through `reqwest`.
+**Default:** no Tokio on the execute path. The public execute API is synchronous: one `run_bundle` call returns a result. Host HTTP uses a blocking client on the worker thread, with the run timeout as its deadline. A small job pump settles `fetch` promises. Tokio inside a library that may be loaded into a Python process fights asyncio. `ureq` is the HTTP client to start from, so we do not pull a runtime in through `reqwest`. The client `bundle` call may `block_on` one bundler future (question 37). That runtime is not linked into the server.
 
 **31. How does a caller cancel a run?**
 
-**Default:** kill the worker process group. From Python, closing the handle or calling cancel does that. No cooperative cancellation signal into JavaScript in the first cut. In-process trusted eval has no kill switch that spares the host. Document that, and keep untrusted work on the worker.
+**Default:** kill the worker process group. From Python, closing the `run_bundle` handle or calling cancel does that. No cooperative cancellation signal into JavaScript in the first cut. In-process trusted eval has no kill switch that spares the host. Document that, and keep untrusted work on the worker. `bundle` is not cancelled this way. It is a client build, and stopping it is stopping that process.
 
 ### Platforms and packaging
 
