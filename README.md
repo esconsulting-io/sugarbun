@@ -1,45 +1,103 @@
-# SpringBun
+# sugarbun
 
-Spring bun is a secure JavaScript executor that uses JavaScript core under the hood for running one off type script and JavaScript modules on both macOS and Linux. 
+sugarbun runs one sandboxed TypeScript or JavaScript tool and gives you JSON back.
 
-SpringBun is designed to facilitate running external code whether written by human users or AI agents in a fast and secure way, it can be used as is or in a micro VM like firecracker or G visor. 
+> Nothing here ships yet. This repository is the plan. Implementation has not started. The commands below are the design. There is no binary and no wheel today.
 
-Spring bond is designed to be a drop-in replacement for deno run. and is heavily inspired by bun and the now EOL Deno. it implements the same security guarantees that the Dino runtime provided, including restricted network access, restricted access to environment, variables limited to no file system, access and strict memory, and CPU and runtime limits.
+## Highlights
 
-On macOS all code is executed in JavaScript course and I’m Lennox. It’s executed using JavaScript cord GTK.
+- The CLI is shaped like `deno run`, for tools that already live behind a sandbox.
+- The engine is JavaScriptCore, the one already on the machine. Apple's framework on macOS. The distro `libjavascriptcoregtk` on Linux.
+- Permissions start at deny. You name the host, the env var, or the file. Everything else stays off.
+- Packages are a normal `package.json` and a lockfile. No `npm:` specifiers, no `jsr:`, no URL imports.
+- The result is JSON on stdout. Logs stay on stderr. One run, one worker, then it exits.
+- The core is Rust. Python can call it. The license is MIT.
 
-## SPringBun is not
+## Overview
 
-unlike bun, SpringBun is not a full JavaScript typescript development environment. rather, it’s simply meant as a simple cross platform executor of single type script, JavaScript modules or one off commands. 
+Deno is being deprecated. If your tools already sit behind `deno run` and `--allow-*`, you still need a sandbox to run them in. We want to preserve that system, mostly. sugarbun is that sandbox.
 
-## Prerequisites 
+You hand it a `.ts`, `.js`, `.mjs`, or `.cjs` file, or a `.sugar` file you already bundled. It calls the default export. `JSON.stringify` of the return value is the only thing on stdout. The worker never opens a socket. `fetch` is a message to the parent, and the parent does the HTTP.
 
-on macOS, you can simply run the binary as directed in the getting started below
+### What it is not
 
-on Linux, install the JavaScript cord GTK development package using app or Yum or your Package manager of choice. 
+A few boundaries, so nobody has to guess.
 
-# getting started
+- **Not Node.** No `fs`, no `process`, no `require("crypto")`. A package that needs a Node built-in fails the bundle. WebCrypto is a separate host API, and that one is in: `crypto.subtle`, `crypto.getRandomValues`, `crypto.randomUUID`.
+- **Not a Deno clone.** The flags look familiar. There is no `Deno` namespace. `Deno.env.get` becomes `sugarbun.env.get`.
+- **Not a browser.** No DOM. No `setTimeout` in the first cut.
+- **Not a host, and not a trust platform.** sugarbun runs a file. It does not store it, sign it, or decide who was allowed to submit it. Hash locking and signing belong to whatever calls sugarbun. AgentFlow is the first of those.
+- **Not Windows, and not a daemon.** macOS and Linux. One run, then exit.
 
-<Cursor Complete This Section>
+Also not a package manager, a test runner, or a language server. Bundling a tool's own dependencies is part of running it. Publishing packages is somebody else's job. The full list is [Non-goals](docs/decisions.md#non-goals).
 
-Spring bun is designed to be a drop-in replacement for deno run. 
+### Who made this
 
-so they can simply execute a JavaScript  function. 
+sugarbun is a project of [esconsulting-io](https://github.com/esconsulting-io). Copyright 2026. The license on this repository is [MIT](LICENSE).
 
-this code runs in a sandbox with no access to the Internet to file files or to any type of environment variable. 
+On Linux the binary links `libjavascriptcoregtk` and GLib as shared libraries. Those stay under their own LGPL and BSD terms. We don't vendor them, and we don't statically link them. The details are in [docs/decisions.md](docs/decisions.md).
 
-it’s required that you proactively provided access to system resources
+## Usage
 
-include an example of running a function, accessing an environment variable with the flags, then include a function accessing a file, then include a function getting data from an external domain make sure to document the allow and allow-env features
+A tool is a module whose default export is a function.
 
+```ts
+// hello.ts
+export default function () {
+  return "hello from sugarbun";
+}
+```
 
-## using javascript/typescript modules 
+```bash
+sugarbun run hello.ts
+```
 
-before execution, SWC will be used to compile and bundle your script and any modules that it refers to setting up your project using any compliant ES module reference should work and all of your codes were one in a single bundled file within JavaScript core returning the output. 
+stdout:
 
-Add some examples of this.
+```json
+"hello from sugarbun"
+```
 
-# JavaScript/Typescript Usage
+`console.log` goes to stderr, so a log line can't sneak into the result. No allow flags means no network, no environment, and no filesystem. You opt in:
 
-all standard features of EcmaScript are available however this is not node.js. And only a small subset of functions like fetch are supplied. 
+```bash
+sugarbun run lookup.ts --allow-net=api.example.com
+```
 
+Coming from Deno, the file moves in front of the flags:
+
+```bash
+deno run --allow-net=api.example.com tool.ts
+sugarbun run tool.ts --allow-net=api.example.com
+```
+
+Fetch, env, files, WebCrypto, npm, `check`, `.sugar`, limits, Python, and the rest of that translation are in [Getting started](docs/getting-started.md). None of those commands run today.
+
+## Installation
+
+Planned. Not published.
+
+```bash
+pip install sugarbun
+```
+
+That wheel is the install we are aiming at. It carries the `sugarbun` CLI, so Python `run` doesn't depend on `PATH`. macOS and glibc Linux. Not Windows.
+
+On Linux you also install the distro `libjavascriptcoregtk`, with apt or yum. The wheel does not include that library, and we do not build WebKit. Debian 13 is the image this plan pins. Package names, the wheel policy, and what a future build needs are in [Prerequisites](docs/decisions.md#prerequisites).
+
+There is no source build to follow yet.
+
+## Feedback and contributing
+
+The useful work right now is the plan. Read [docs/decisions.md](docs/decisions.md) and react to it. A **proposal** there is a default, not a decision anyone has signed. If the default is wrong, say so on the open question.
+
+How that works today is [CONTRIBUTING.md](CONTRIBUTING.md). There is no runtime to patch yet.
+
+## Further reading
+
+- [Getting started](docs/getting-started.md) — the planned commands, with examples, and the Deno cheat sheet.
+- [Decisions and open questions](docs/decisions.md) — settled calls, and the defaults still open. Benchmarks are listed there. No numbers yet.
+- [Order of work](docs/decisions.md#order-of-work) — macOS CLI, then glibc Linux, then a microVM guest that already has the library.
+- [Architecture](docs/architecture.md) — the two processes, and why `fetch` lives in the parent.
+- [Security](docs/security.md) — who the sandbox is for, and what it refuses to promise.
+- [License](LICENSE)

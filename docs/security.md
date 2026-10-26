@@ -1,0 +1,157 @@
+# Security
+
+Planning notes for the sugarbun sandbox. The grants below are the model Luke described. The enforcement mechanics are a **proposal**, and the matching questions live in [decisions](decisions.md#open-questions). The short introduction is the [README](../README.md). The planned commands are in [getting-started](getting-started.md).
+
+## Threat model
+
+The guest is untrusted. That includes a script a person typed, a script an agent wrote, and an AgentFlow tool pulled in from a user.
+
+The host is trusted. The shell user, the Python process, and whatever launches `sugarbun` are allowed to see the guest, its source, and its output. sugarbun does not authenticate the host and does not try to hide the guest from it.
+
+What the sandbox is for:
+
+- The guest does not open network connections. `fetch` is a message to the parent, and the parent connects only to a hostname the host listed. The worker itself has no HTTP client.
+- The guest does not read environment variables except names the host listed.
+- The guest does not read files except under prefixes the host listed, and does not write files.
+- A guest that loops, allocates, or hangs dies inside a memory cap, a CPU cap, and a wall-clock cap, and the host survives.
+
+What the sandbox is not for:
+
+- A hostile host. If the caller is malicious, the game is already over.
+- Supply-chain compromise of sugarbun, SWC, the crypto crates, or the JavaScriptCore we link. On Linux that is the pinned build. On macOS that is the system framework.
+- CPU speculation bugs, and other hardware attacks that need a kernel boundary. A microVM is the later milestone for that, after the macOS CLI and the glibc Linux CLI exist. sugarbun does not implement Firecracker or gVisor.
+- A malicious package installed while bundling a source file. The sandbox still contains the script that runs. sugarbun does not review the registry. A host that only runs `.sugar` files never contacts one.
+- Hiding one trusted in-process eval from another inside the same process. They share an address space.
+
+## Grants
+
+| Resource | Default | How the guest gets it | Host surface |
+| --- | --- | --- | --- |
+| Network | Denied | `--allow-net=<host>` | `fetch` |
+| Environment | Denied | `--allow-env=<NAME>` | `sugarbun.env.get` |
+| File read | Denied | `--allow-read=<prefix>` | `sugarbun.readText`, `sugarbun.readBytes` |
+| File write | Denied | No flag in the first cut | No function |
+| Memory | Capped | `--memory-mb` | Enforced outside JS |
+| CPU | Capped | `--cpu` | Enforced outside JS |
+| Wall clock | Capped | `--timeout-s` | Enforced outside JS |
+
+A missing flag is a deny, not a prompt. Bare `--allow-net` or bare `--allow-env` grants nothing. Names and hosts are explicit.
+
+Recommended starting cap for an agent tool: 128 MiB, one CPU, 30 seconds. Those numbers are a default to change, not a measurement.
+
+## Proposal: network
+
+`fetch` in the guest serializes a request and writes it to a pipe or socketpair inherited from the parent. The worker does not resolve DNS, does not connect, and does not link an HTTP client. There is no socket, HTTP client, or DNS API anywhere else on the guest global object.
+
+The parent is the process that connects. For each request, including each redirect:
+
+1. Parse the URL. Require `https`.
+2. Compare the hostname to the allowlist. Exact match. No wildcards in the first cut.
+3. Resolve and connect only if the address is not loopback, link-local, a private range, or a cloud metadata address. An opt-in flag can relax that for a lab.
+4. Cap redirects (five), and cap the request body and the response body (1 MiB each). Refuse an oversize frame before reading it.
+5. Stop when the run's deadline hits, even if the peer is slow. Closing the channel aborts the request. The killed worker is not around to read a late response.
+
+No cookies are stored. The script may set request headers. The message layout, the in-flight cap, and what happens on kill are the proposal in the architecture note (questions 51 and 52).
+
+The parent treats that channel as hostile. A worker can ask for anything. The checks above are what say no. A bug in them is a bug in the parent, which is the process that has the network.
+
+This is an application allowlist. It holds on the parent. The worker no longer needs a network of its own, which is what makes two later walls possible: a seccomp filter that denies `socket` and `connect`, and an empty network namespace. Neither is decided. Landlock for files is in the same state (question 19). The later microVM milestone is still the kernel boundary beyond those. The guest image there installs `libjavascriptcoregtk` and runs the glibc binary. The CLIs do not wait on it.
+
+npm runs in the parent, and only when sugarbun is bundling a source file, which is before the worker exists. `sugarbun bundle` and `sugarbun run` of a `.ts` or `.js` file run `npm ci` there. A `.sugar` run does not install and does not resolve. sugarbun does not keep a registry allowlist. The guest still cannot `fetch` a registry unless that host was granted. The SWC pass on a `.sugar` file does not use the network.
+
+## WebCrypto
+
+`crypto.subtle`, `crypto.getRandomValues`, and `crypto.randomUUID` are host functions on the worker. Unlike `fetch`, they do not leave the process. They are not a grant. A tool can hash, encrypt, and draw random bytes with no `--allow-*` flag. It still cannot open a socket, read a file, or see the environment through this API.
+
+`getRandomValues` uses the operating system's CSPRNG. It is not `Math.random`, and it is not a seed the guest can set. `randomUUID` is formatted from those bytes. `subtle` work dies when the worker does. It does not outlive the deadline and it does not run in the parent.
+
+Node's `crypto` module is still missing. `require("crypto")` and `node:crypto` fail at bundle time. A bug in the host implementation is a bug in the worker, bounded by the same caps as the rest of the guest. It is not a second sandbox.
+
+## Proposal: environment
+
+The worker process is started with an empty environment. Granted names are not copied into the process environment. The guest reads them through `sugarbun.env.get`, and that function only returns names passed to `--allow-env`. There is no `Deno.env` and no `process.env`. A name that was not granted reads as missing.
+
+The trusted in-process engine applies the same filter in the `sugarbun.env` binding. It does not install the host's `environ` as a JavaScript object.
+
+## Proposal: files
+
+`sugarbun.readText` and `sugarbun.readBytes` canonicalize the path and require the result to sit under a granted prefix. A symlink that hops out of the prefix fails. `..` fails the same way, because canonicalization happens first.
+
+There is no write, delete, or directory listing function in the first cut.
+
+The worker process itself still has whatever filesystem rights the OS user has. The guarantee is "guest JavaScript has no API for it," plus careful path checks on the API we do expose. A bug in those checks is a sandbox bug. Landlock (Linux) and `sandbox-exec` (macOS) on the worker are the follow-up, and they are worth doing once the worker process exists, because they wrap the worker without wrapping the Python host. They are not decided. `fetch` moving to the parent means that follow-up does not also have to let the worker connect.
+
+## Proposal: memory, CPU, and time
+
+The JavaScriptCore watchdog timer is private SPI. The plan does not call it. Timeouts are applied from outside the engine.
+
+### Linux worker
+
+- The parent creates a cgroup v2 child under `SUGARBUN_CGROUP` and puts the worker pid in it.
+- `memory.max` is the memory cap. The kernel kills the worker if the guest (or the engine) blows past it. That includes native allocations, not only the JavaScript heap.
+- `cpu.max` is the CPU cap.
+- The parent's timer sends `SIGKILL` to the worker's process group.
+
+`SUGARBUN_CGROUP` has to be a directory the supervisor is allowed to create children in (a delegated cgroup). Isolated runs fail if it is missing or not writable. They do not fall back to an unlimited process. A Python service that wants real caps sets this up once for the workers, and does not put its own pid in that leaf.
+
+### macOS worker
+
+No cgroups. The parent sets `setrlimit` for address space and CPU time, and uses the same process-group `SIGKILL` for wall clock. Address-space rlimits are a blunt instrument (they count more than the JS heap, and they fail allocations in our own code too). The macOS CLI ships with that coarser cap anyway. It is a real target. The hard cgroup cap is the glibc Linux binary.
+
+### Why this is a second process
+
+The parent must outlive the guest and must be a different process from the guest. Otherwise:
+
+- A cgroup `memory.max` on the evaluating process is a cap on the host.
+- `kill` of that process group is a kill of the host.
+- A watchdog thread inside the guest process can be stalled by the same deadlock it is supposed to stop, and it cannot reliably kill its own stuck native call without help from outside.
+
+So `sugarbun run` forks. The parent never enters JavaScriptCore. The child's process group contains the worker and nothing else.
+
+## Embedding into Python
+
+This is the sharp edge of the bindings plan.
+
+| Call | Where JS runs | Memory and CPU cap | Timeout | Host dies if the guest goes feral |
+| --- | --- | --- | --- | --- |
+| `sugarbun.run(path)` on a source file or a `.sugar` file | Worker process | cgroup or rlimit on the worker | Process-group kill | No |
+| C ABI `sugarbun_run` | Worker process | cgroup or rlimit on the worker | Process-group kill | No |
+| `sugarbun.Context.eval(...)` | The Python process | None that spare Python | None that spare Python | Yes |
+| C ABI `sugarbun_eval` | The caller process | Same as `Context` | Same as `Context` | Yes |
+
+`run` is the sandboxed path for both kinds of file. It forks. Preparing a source file (`npm ci`, bundle, checks) happens in the parent before that fork and is not the guest. `Context` and `sugarbun_eval` exist so a trusted tool, a test, or a same-trust extension can evaluate JavaScript without a process hop. They are the wrong API for AgentFlow tools and for any other guest we do not trust. The Python default is `run`, which spawns the CLI shipped in the wheel. `bundle` is not in this table: it does not evaluate the guest.
+
+Practical consequences for an in-process caller:
+
+- Do not put the Python pid in the sugarbun cgroup.
+- Do not point the process-group kill at the interpreter.
+- Expect a runaway script to pin a core and to allocate until the host is in trouble.
+- There is no cancellation that saves the host. Cancellation of `run` is `SIGKILL` on the worker, and the parent aborts the HTTP it was doing for that worker. Cancellation of `Context.eval` is not a feature in the first cut.
+
+The worker's grants still apply in-process: env and file reads honor the same allowlists. A trusted in-process `fetch` runs in the caller, because there is no worker channel to send it on. The caller is already allowed to have a network. What you lose in-process is the hard stop, not the permission checks. Both matter. The hard stop is the one that cannot be faked inside the host address space.
+
+## Residual risk, stated plainly
+
+- A bug in the parent's `fetch` checks is a connection the host did not grant. The channel from the worker is untrusted input. The OS sandbox follow-up (seccomp, an empty network namespace, Landlock, `sandbox-exec`) is how we shrink what a worker bug can still do. None of those are decided. A bug in the path canonicalizer is a breakout, up to the worker's OS rights.
+- The worker may still read files that the OS user can read if there is a bug in our code, because the first cut does not add a kernel file policy.
+- On Linux the worker loads the distro `libjavascriptcoregtk`. A bug there is a base-image bump. On macOS the worker uses the system framework, and the OS update is the bump.
+- The parent treats stdout as the JSON return value. `console.log` is on stderr and is not parsed as the result. A killed child may leave a partial write. The parent treats a partial or missing JSON value as a failure.
+- Denial of service against the parent (a huge `--args` value, a huge `.sugar` file, or a runaway `npm ci` while preparing a source file) is a host-side limit. Cap the argument and the artifact. The worker is the same either way. sugarbun does not install when the path is a `.sugar` file.
+
+## Packages and the sandbox
+
+`bundle`, and `run` of a source file, install packages and read `node_modules` in the parent. That tree does not enter the worker. The worker receives one script. A `.sugar` run never sees the tree. sugarbun does not store the file, recompute a hash to compare with a claim, or decide whether the submitter was allowed to send it. A host that wants a lock keeps the bytes itself.
+
+The cache of build products, if we keep one (question 41), stays on the machine that bundled. The guest cannot write it. A content hash on the artifact is a convenience for that host. sugarbun does not treat it as a lock.
+
+A package that runs code at import time runs later, inside the worker, under the same grants as the tool. Bundling does not give it network, environment, or files. Those grants are the ones on `run`, and they are the same for a source file and a `.sugar` file.
+
+Node built-ins are rejected before that. The resolve hook and the SWC visitor fail a bundle on `fs`, `node:fs`, a bare `process`, and the other names in the architecture note. A `.sugar` run repeats the SWC visitor on `code`. A package that needed a forbidden builtin to load does not enter the worker.
+
+The check is static. `require(expr)`, `globalThis['process']`, and `eval` can hide a use. Those names are still missing at runtime, and the use fails loudly instead of behaving like Node. The sandbox does not grow an `fs` to make the miss softer. The resolve hook runs only while bundling. The SWC pass is the part a `.sugar` file can still run, because it does not need the package tree.
+
+## Outer wall, later
+
+The macOS CLI and the glibc Linux CLI come first. After both exist, the microVM guest is an image with `libjavascriptcoregtk` installed, running that same binary. Debian 13 is the image this plan pins, so the soname matches. sugarbun's own caps still apply inside that guest, so a tool dies at 30 seconds even when the microVM would have let it run all day.
+
+Nothing in the first cut builds a VMM, a guest image, or a kernel. The permission model does not change when the binary moves into a microVM. The microVM adds the kernel boundary the process sandbox does not have.
