@@ -18,22 +18,42 @@ pub struct Run {
 
 impl Run {
     pub fn ok(&self) -> &str {
-        assert_eq!(self.code, 0, "expected success\nstdout: {}\nstderr: {}", self.stdout, self.stderr);
+        assert_eq!(
+            self.code, 0,
+            "expected success\nstdout: {}\nstderr: {}",
+            self.stdout, self.stderr
+        );
         &self.stdout
     }
     pub fn json(&self) -> serde_json::Value {
-        serde_json::from_str(self.ok()).unwrap_or_else(|e| panic!("stdout is not JSON ({e}): {:?}", self.stdout))
+        serde_json::from_str(self.ok())
+            .unwrap_or_else(|e| panic!("stdout is not JSON ({e}): {:?}", self.stdout))
     }
     pub fn fails_with(&self, code: i32, needle: &str) {
-        assert_eq!(self.code, code, "exit code\nstdout: {}\nstderr: {}", self.stdout, self.stderr);
-        assert!(self.stdout.is_empty(), "stdout must be empty on failure, got {:?}", self.stdout);
-        assert!(self.stderr.contains(needle), "stderr should mention {needle:?}, got:\n{}", self.stderr);
+        assert_eq!(
+            self.code, code,
+            "exit code\nstdout: {}\nstderr: {}",
+            self.stdout, self.stderr
+        );
+        assert!(
+            self.stdout.is_empty(),
+            "stdout must be empty on failure, got {:?}",
+            self.stdout
+        );
+        assert!(
+            self.stderr.contains(needle),
+            "stderr should mention {needle:?}, got:\n{}",
+            self.stderr
+        );
     }
 }
 
 /// Isolated runs need a delegated cgroup on Linux. CI and the VM provide one
 /// with `scripts/setup-cgroup.sh -- cargo test`.
 pub fn require_cgroup() {
+    if !cfg!(target_os = "linux") {
+        return;
+    }
     static CHECK: Once = Once::new();
     CHECK.call_once(|| {
         if std::env::var_os("SUGARBUN_CGROUP").is_none() {
@@ -65,7 +85,9 @@ pub struct Tool {
 
 impl Tool {
     pub fn new() -> Self {
-        Tool { dir: tempfile::tempdir().unwrap() }
+        Tool {
+            dir: tempfile::tempdir().unwrap(),
+        }
     }
     pub fn path(&self) -> PathBuf {
         self.dir.path().canonicalize().unwrap()
@@ -85,7 +107,9 @@ impl Tool {
 }
 
 pub fn fixture(name: &str) -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures").join(name)
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures")
+        .join(name)
 }
 
 /// A local HTTPS server on 127.0.0.1 for `localhost`, signed by a throwaway
@@ -110,7 +134,10 @@ pub fn tls_server() -> TlsServer {
     let ca_cert = ca_params.self_signed(&ca_key).unwrap();
     let issuer = Issuer::new(ca_params, ca_key);
     let leaf_key = KeyPair::generate().unwrap();
-    let leaf = CertificateParams::new(vec!["localhost".to_string()]).unwrap().signed_by(&leaf_key, &issuer).unwrap();
+    let leaf = CertificateParams::new(vec!["localhost".to_string()])
+        .unwrap()
+        .signed_by(&leaf_key, &issuer)
+        .unwrap();
 
     let dir = tempfile::tempdir().unwrap();
     let ca_file = dir.path().join("ca.pem");
@@ -139,7 +166,11 @@ pub fn tls_server() -> TlsServer {
             });
         }
     });
-    TlsServer { port, ca_file, _dir: dir }
+    TlsServer {
+        port,
+        ca_file,
+        _dir: dir,
+    }
 }
 
 fn serve_one<S: Read + Write>(s: &mut S, port: u16) -> std::io::Result<()> {
@@ -169,7 +200,12 @@ fn serve_one<S: Read + Write>(s: &mut S, port: u16) -> std::io::Result<()> {
     reader.read_exact(&mut body)?;
     drop(reader);
     let (path, query) = target.split_once('?').unwrap_or((&target, ""));
-    let q = |k: &str| query.split('&').find_map(|kv| kv.strip_prefix(&format!("{k}="))).map(str::to_string);
+    let q = |k: &str| {
+        query
+            .split('&')
+            .find_map(|kv| kv.strip_prefix(&format!("{k}=")))
+            .map(str::to_string)
+    };
     let (status, extra, payload): (u16, Vec<(String, String)>, Vec<u8>) = match path {
         "/json" => (200, vec![], br#"{"items":[1,2,3],"ok":true}"#.to_vec()),
         "/echo" => {
@@ -182,7 +218,10 @@ fn serve_one<S: Read + Write>(s: &mut S, port: u16) -> std::io::Result<()> {
         }
         "/redirect" => {
             let to = q("to").unwrap_or_else(|| "/json".into());
-            let to = to.replace("%3A", ":").replace("%2F", "/").replace("PORT", &port.to_string());
+            let to = to
+                .replace("%3A", ":")
+                .replace("%2F", "/")
+                .replace("PORT", &port.to_string());
             (302, vec![("location".into(), to)], vec![])
         }
         "/loop" => (302, vec![("location".into(), "/loop".into())], vec![]),
@@ -194,7 +233,10 @@ fn serve_one<S: Read + Write>(s: &mut S, port: u16) -> std::io::Result<()> {
         }
         _ => (404, vec![], b"{}".to_vec()),
     };
-    let mut resp = format!("HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n", payload.len());
+    let mut resp = format!(
+        "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n",
+        payload.len()
+    );
     for (k, v) in extra {
         resp.push_str(&format!("{k}: {v}\r\n"));
     }

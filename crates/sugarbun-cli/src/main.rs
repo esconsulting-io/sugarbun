@@ -105,7 +105,9 @@ fn parse(argv: &[String], allow_grants: bool) -> Result<Parsed, Error> {
                         "--allow-env" => "NAME",
                         _ => "PATH",
                     };
-                    return Err(usage(format!("a bare {flag} grants nothing; write {flag}={what}")));
+                    return Err(usage(format!(
+                        "a bare {flag} grants nothing; write {flag}={what}"
+                    )));
                 };
                 for item in list.split(',') {
                     match flag {
@@ -115,28 +117,36 @@ fn parse(argv: &[String], allow_grants: bool) -> Result<Parsed, Error> {
                     }
                 }
             }
-            "--allow-private-net" if allow_grants && inline.is_none() => p.grants.allow_private_net = true,
+            "--allow-private-net" if allow_grants && inline.is_none() => {
+                p.grants.allow_private_net = true
+            }
             "--args" if allow_grants => p.args = Some(value("--args")?),
             "--memory-mb" if allow_grants => {
                 p.limits.memory_mb = value("--memory-mb")?
                     .parse()
                     .ok()
                     .filter(|n: &u64| *n >= 16)
-                    .ok_or_else(|| usage("--memory-mb must be a whole number of MiB, at least 16".into()))?;
+                    .ok_or_else(|| {
+                        usage("--memory-mb must be a whole number of MiB, at least 16".into())
+                    })?;
             }
             "--cpu" if allow_grants => {
                 p.limits.cpus = value("--cpu")?
                     .parse()
                     .ok()
                     .filter(|n: &u32| *n >= 1)
-                    .ok_or_else(|| usage("--cpu must be a whole number of CPUs, at least 1".into()))?;
+                    .ok_or_else(|| {
+                        usage("--cpu must be a whole number of CPUs, at least 1".into())
+                    })?;
             }
             "--timeout-s" if allow_grants => {
                 let s: f64 = value("--timeout-s")?
                     .parse()
                     .ok()
                     .filter(|s: &f64| s.is_finite() && *s > 0.0 && *s <= 86_400.0)
-                    .ok_or_else(|| usage("--timeout-s must be a positive number of seconds".into()))?;
+                    .ok_or_else(|| {
+                        usage("--timeout-s must be a positive number of seconds".into())
+                    })?;
                 p.limits.timeout = Duration::from_secs_f64(s);
             }
             "-o" | "--output" if !allow_grants => p.output = Some(value("--output")?),
@@ -150,7 +160,10 @@ fn one_positional(p: &Parsed, what: &str) -> Result<String, Error> {
     match p.positional.as_slice() {
         [one] => Ok(one.clone()),
         [] => Err(Error::Usage(format!("missing {what}"))),
-        more => Err(Error::Usage(format!("expected one {what}, got {}", more.len()))),
+        more => Err(Error::Usage(format!(
+            "expected one {what}, got {}",
+            more.len()
+        ))),
     }
 }
 
@@ -179,7 +192,13 @@ fn real_main(argv: Vec<String>) -> Result<ExitCode, Error> {
         "run" => {
             let p = parse(rest, true)?;
             let file = PathBuf::from(one_positional(&p, "file")?);
-            let out = sugarbun::run_with(&file, &p.grants, &p.limits, p.args.as_deref(), &RunConfig::default())?;
+            let out = sugarbun::run_with(
+                &file,
+                &p.grants,
+                &p.limits,
+                p.args.as_deref(),
+                &RunConfig::default(),
+            )?;
             print_result(&out.value_json)
         }
         "eval" => {
@@ -194,14 +213,17 @@ fn real_main(argv: Vec<String>) -> Result<ExitCode, Error> {
         "bundle" => {
             let p = parse(rest, false)?;
             let entry = PathBuf::from(one_positional(&p, "entry")?);
-            let output = p.output.ok_or_else(|| Error::Usage("bundle needs -o <out.sugar> (or -o - for stdout)".into()))?;
+            let output = p.output.ok_or_else(|| {
+                Error::Usage("bundle needs -o <out.sugar> (or -o - for stdout)".into())
+            })?;
             let artifact = sugarbun::bundle_with(&entry, &mut |d| eprintln!("{d}"))?;
             let bytes = artifact.to_bytes();
             if output == "-" {
                 std::io::stdout().write_all(&bytes)?;
                 eprintln!("sha256 {}", artifact.hash);
             } else {
-                std::fs::write(&output, &bytes).map_err(|e| Error::Usage(format!("{output}: {e}")))?;
+                std::fs::write(&output, &bytes)
+                    .map_err(|e| Error::Usage(format!("{output}: {e}")))?;
                 println!("{}  {output}", artifact.hash);
             }
             Ok(ExitCode::SUCCESS)

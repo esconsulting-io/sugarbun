@@ -108,7 +108,11 @@ unsafe extern "C" {
     pub fn JSStringGetLength(string: JSStringRef) -> usize;
     pub fn JSStringGetCharactersPtr(string: JSStringRef) -> *const JSChar;
     pub fn JSStringGetMaximumUTF8CStringSize(string: JSStringRef) -> usize;
-    pub fn JSStringGetUTF8CString(string: JSStringRef, buffer: *mut c_char, bufferSize: usize) -> usize;
+    pub fn JSStringGetUTF8CString(
+        string: JSStringRef,
+        buffer: *mut c_char,
+        bufferSize: usize,
+    ) -> usize;
 
     // Values
     pub fn JSValueMakeUndefined(ctx: JSContextRef) -> JSValueRef;
@@ -130,12 +134,28 @@ unsafe extern "C" {
     pub fn JSValueIsString(ctx: JSContextRef, value: JSValueRef) -> bool;
     pub fn JSValueIsObject(ctx: JSContextRef, value: JSValueRef) -> bool;
     pub fn JSValueToBoolean(ctx: JSContextRef, value: JSValueRef) -> bool;
-    pub fn JSValueToNumber(ctx: JSContextRef, value: JSValueRef, exception: *mut JSValueRef) -> c_double;
-    pub fn JSValueToStringCopy(ctx: JSContextRef, value: JSValueRef, exception: *mut JSValueRef) -> JSStringRef;
-    pub fn JSValueToObject(ctx: JSContextRef, value: JSValueRef, exception: *mut JSValueRef) -> JSObjectRef;
+    pub fn JSValueToNumber(
+        ctx: JSContextRef,
+        value: JSValueRef,
+        exception: *mut JSValueRef,
+    ) -> c_double;
+    pub fn JSValueToStringCopy(
+        ctx: JSContextRef,
+        value: JSValueRef,
+        exception: *mut JSValueRef,
+    ) -> JSStringRef;
+    pub fn JSValueToObject(
+        ctx: JSContextRef,
+        value: JSValueRef,
+        exception: *mut JSValueRef,
+    ) -> JSObjectRef;
     pub fn JSValueProtect(ctx: JSContextRef, value: JSValueRef);
     pub fn JSValueUnprotect(ctx: JSContextRef, value: JSValueRef);
-    pub fn JSValueGetTypedArrayType(ctx: JSContextRef, value: JSValueRef, exception: *mut JSValueRef) -> JSTypedArrayType;
+    pub fn JSValueGetTypedArrayType(
+        ctx: JSContextRef,
+        value: JSValueRef,
+        exception: *mut JSValueRef,
+    ) -> JSTypedArrayType;
 
     // Objects
     pub fn JSClassCreate(definition: *const JSClassDefinition) -> JSClassRef;
@@ -188,7 +208,19 @@ unsafe extern "C" {
     ) -> JSObjectRef;
     /// Whether the byte offset is applied has varied across releases; the
     /// engine only reads views whose byte offset is 0.
-    pub fn JSObjectGetTypedArrayBytesPtr(ctx: JSContextRef, object: JSObjectRef, exception: *mut JSValueRef) -> *mut c_void;
-    pub fn JSObjectGetTypedArrayByteOffset(ctx: JSContextRef, object: JSObjectRef, exception: *mut JSValueRef) -> usize;
-    pub fn JSObjectGetTypedArrayByteLength(ctx: JSContextRef, object: JSObjectRef, exception: *mut JSValueRef) -> usize;
+    pub fn JSObjectGetTypedArrayBytesPtr(
+        ctx: JSContextRef,
+        object: JSObjectRef,
+        exception: *mut JSValueRef,
+    ) -> *mut c_void;
+    pub fn JSObjectGetTypedArrayByteOffset(
+        ctx: JSContextRef,
+        object: JSObjectRef,
+        exception: *mut JSValueRef,
+    ) -> usize;
+    pub fn JSObjectGetTypedArrayByteLength(
+        ctx: JSContextRef,
+        object: JSObjectRef,
+        exception: *mut JSValueRef,
+    ) -> usize;
 }

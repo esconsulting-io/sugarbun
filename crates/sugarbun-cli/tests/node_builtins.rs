@@ -13,7 +13,10 @@ fn fails_check(t: &Tool, file: &str, needle: &str) {
         let r = t.run(&argv);
         r.fails_with(3, needle);
         if cmd == "bundle" {
-            assert!(!t.path().join("out.sugar").exists(), "bundle wrote a file despite errors");
+            assert!(
+                !t.path().join("out.sugar").exists(),
+                "bundle wrote a file despite errors"
+            );
         }
     }
 }
@@ -21,9 +24,23 @@ fn fails_check(t: &Tool, file: &str, needle: &str) {
 #[test]
 fn layer1_node_imports_in_the_tool() {
     let t = Tool::new();
-    for (i, spec) in ["node:fs", "fs", "fs/promises", "node:crypto", "crypto", "child_process", "node:sqlite"].iter().enumerate() {
+    for (i, spec) in [
+        "node:fs",
+        "fs",
+        "fs/promises",
+        "node:crypto",
+        "crypto",
+        "child_process",
+        "node:sqlite",
+    ]
+    .iter()
+    .enumerate()
+    {
         let name = format!("t{i}.ts");
-        t.file(&name, &format!("import * as m from \"{spec}\";\nexport default () => typeof m;\n"));
+        t.file(
+            &name,
+            &format!("import * as m from \"{spec}\";\nexport default () => typeof m;\n"),
+        );
         fails_check(&t, &name, &format!("imports {spec}"));
     }
 }
@@ -31,20 +48,35 @@ fn layer1_node_imports_in_the_tool() {
 #[test]
 fn layer1_require_and_dynamic_import() {
     let t = Tool::new();
-    t.file("r.cjs", "const fs = require('fs');\nmodule.exports = { default: () => 1 };\n");
+    t.file(
+        "r.cjs",
+        "const fs = require('fs');\nmodule.exports = { default: () => 1 };\n",
+    );
     fails_check(&t, "r.cjs", "imports fs");
-    t.file("d.ts", "export default async () => (await import('node:os')).platform();\n");
+    t.file(
+        "d.ts",
+        "export default async () => (await import('node:os')).platform();\n",
+    );
     fails_check(&t, "d.ts", "imports node:os");
 }
 
 #[test]
 fn layer1_rejects_url_jsr_and_npm_specifiers() {
     let t = Tool::new();
-    t.file("u.ts", "import x from 'https://esm.sh/lodash';\nexport default () => x;\n");
+    t.file(
+        "u.ts",
+        "import x from 'https://esm.sh/lodash';\nexport default () => x;\n",
+    );
     fails_check(&t, "u.ts", "URL imports are not supported");
-    t.file("j.ts", "import x from 'jsr:@std/path';\nexport default () => x;\n");
+    t.file(
+        "j.ts",
+        "import x from 'jsr:@std/path';\nexport default () => x;\n",
+    );
     fails_check(&t, "j.ts", "jsr: specifiers are not supported");
-    t.file("n.ts", "import x from 'npm:lodash';\nexport default () => x;\n");
+    t.file(
+        "n.ts",
+        "import x from 'npm:lodash';\nexport default () => x;\n",
+    );
     fails_check(&t, "n.ts", "npm: specifiers are not supported");
 }
 
@@ -57,7 +89,10 @@ fn layer2_unbound_globals() {
         ("export default () => __dirname", "__dirname"),
         ("export default () => __filename", "__filename"),
         ("export default () => global", "global"),
-        ("export default () => setImmediate(() => {})", "setImmediate"),
+        (
+            "export default () => setImmediate(() => {})",
+            "setImmediate",
+        ),
     ]
     .iter()
     .enumerate()
@@ -75,7 +110,11 @@ fn layer2_points_at_the_original_file() {
     let r = t.run(&["check", "src/tool.ts"]);
     r.fails_with(3, "tool.ts:3  error");
     assert!(r.stderr.contains("unbound Node global \"process\""));
-    assert!(r.stderr.contains("return process.env.NODE_ENV + x;"), "{}", r.stderr);
+    assert!(
+        r.stderr.contains("return process.env.NODE_ENV + x;"),
+        "{}",
+        r.stderr
+    );
 }
 
 #[test]
@@ -84,7 +123,11 @@ fn guarded_checks_warn_and_run() {
     t.file("iso.js", "export default () => typeof process !== 'undefined' ? 'node' : globalThis.process?.version ?? 'not node';\n");
     let r = t.run(&["run", "iso.js"]);
     assert_eq!(r.ok(), "\"not node\"");
-    assert!(r.stderr.contains("warning  guarded check `typeof process`"), "{}", r.stderr);
+    assert!(
+        r.stderr.contains("warning  guarded check `typeof process`"),
+        "{}",
+        r.stderr
+    );
 }
 
 #[test]
@@ -97,7 +140,10 @@ fn bound_names_are_not_node_globals() {
 #[test]
 fn runtime_computed_lookup_still_finds_nothing() {
     let t = Tool::new();
-    t.file("c.js", "export default () => { const p = globalThis['pro' + 'cess']; return p.env; }");
+    t.file(
+        "c.js",
+        "export default () => { const p = globalThis['pro' + 'cess']; return p.env; }",
+    );
     t.run(&["run", "c.js"]).fails_with(1, "TypeError");
 }
 
@@ -107,17 +153,21 @@ fn sugar_files_get_layer2() {
     let code = "globalThis.__sugarbun_entry = (async function () { \"use strict\";\nfunction f() { return process.env; }\nreturn { default: f };\n})();\n";
     let sugar = serde_json::json!({ "format": 1, "sugarbun": "0.0.0", "engine_target": "javascriptcore", "code": code, "source_map": {} });
     t.file("bad.sugar", &sugar.to_string());
-    t.run(&["run", "bad.sugar"]).fails_with(3, "unbound Node global \"process\"");
-    t.run(&["check", "bad.sugar"]).fails_with(3, "unbound Node global \"process\"");
+    t.run(&["run", "bad.sugar"])
+        .fails_with(3, "unbound Node global \"process\"");
+    t.run(&["check", "bad.sugar"])
+        .fails_with(3, "unbound Node global \"process\"");
 }
 
 #[test]
 fn sugar_unknown_format_is_refused() {
     let t = Tool::new();
     t.file("new.sugar", r#"{"format":2,"sugarbun":"9.9.9","engine_target":"javascriptcore","code":"","source_map":{}}"#);
-    t.run(&["run", "new.sugar"]).fails_with(3, ".sugar format 2");
+    t.run(&["run", "new.sugar"])
+        .fails_with(3, ".sugar format 2");
     t.file("junk.sugar", "not json");
-    t.run(&["run", "junk.sugar"]).fails_with(3, "not a .sugar file");
+    t.run(&["run", "junk.sugar"])
+        .fails_with(3, "not a .sugar file");
 }
 
 #[test]
@@ -130,7 +180,10 @@ fn npm_pure_package_works() {
 #[test]
 fn npm_package_importing_node_fs_names_package_and_file() {
     let r = sugarbun(&["run", "tool.ts"], &fixture("npm-fs"), &[]);
-    r.fails_with(3, "vendor/fs-lib/index.js:1  error  package \"fs-lib\" imports node:fs");
+    r.fails_with(
+        3,
+        "vendor/fs-lib/index.js:1  error  package \"fs-lib\" imports node:fs",
+    );
     assert!(r.stderr.contains("import fs from \"node:fs\";"));
 }
 
@@ -151,7 +204,11 @@ fn npm_package_touching_process_fails_layer2() {
 fn npm_guarded_package_warns() {
     let r = sugarbun(&["run", "tool.ts"], &fixture("npm-guarded"), &[]);
     assert_eq!(r.ok(), "\"not node\"");
-    assert!(r.stderr.contains("vendor/iso-lib/index.js:2  warning"), "{}", r.stderr);
+    assert!(
+        r.stderr.contains("vendor/iso-lib/index.js:2  warning"),
+        "{}",
+        r.stderr
+    );
 }
 
 #[test]
@@ -166,11 +223,19 @@ fn package_json_without_lockfile_fails() {
 fn check_writes_nothing() {
     let t = Tool::new();
     t.file("tool.ts", "export default () => 1");
-    let before: Vec<_> = std::fs::read_dir(t.path()).unwrap().flatten().map(|e| e.file_name()).collect();
+    let before: Vec<_> = std::fs::read_dir(t.path())
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name())
+        .collect();
     let r = t.run(&["check", "tool.ts"]);
     assert_eq!(r.code, 0, "{}", r.stderr);
     assert!(r.stdout.is_empty());
-    let after: Vec<_> = std::fs::read_dir(t.path()).unwrap().flatten().map(|e| e.file_name()).collect();
+    let after: Vec<_> = std::fs::read_dir(t.path())
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name())
+        .collect();
     assert_eq!(before, after);
 }
 
@@ -189,16 +254,28 @@ fn bundle_then_run_without_node_modules() {
     assert_eq!(v["format"], 1);
     assert_eq!(v["engine_target"], "javascriptcore");
     assert!(v["code"].as_str().unwrap().contains("slug"));
-    assert!(v.get("hash").is_none(), "the hash is not a field of the file");
-    let digest = std::process::Command::new("sha256sum").arg(t.path().join("tool.sugar")).output().unwrap();
-    assert!(String::from_utf8_lossy(&digest.stdout).starts_with(&printed), "printed hash is the file's SHA-256");
+    assert!(
+        v.get("hash").is_none(),
+        "the hash is not a field of the file"
+    );
+    let digest = std::process::Command::new("sha256sum")
+        .arg(t.path().join("tool.sugar"))
+        .output()
+        .unwrap();
+    assert!(
+        String::from_utf8_lossy(&digest.stdout).starts_with(&printed),
+        "printed hash is the file's SHA-256"
+    );
 
     std::fs::remove_dir_all(t.path().join("node_modules")).unwrap();
     std::fs::remove_dir_all(t.path().join("vendor")).unwrap();
     std::fs::remove_file(t.path().join("package-lock.json")).unwrap();
     let r = t.run(&["run", "tool.sugar"]);
     assert_eq!(r.ok(), "\"hello-sugarbun\"");
-    assert!(!t.path().join("node_modules").exists(), "a .sugar run must not install");
+    assert!(
+        !t.path().join("node_modules").exists(),
+        "a .sugar run must not install"
+    );
 }
 
 fn copy_dir(from: &std::path::Path, to: &std::path::Path) {

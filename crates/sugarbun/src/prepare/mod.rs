@@ -14,8 +14,12 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 
-use rolldown::plugin::{HookResolveIdArgs, HookResolveIdOutput, HookResolveIdReturn, HookUsage, Plugin, PluginContext};
-use rolldown::{Bundler, BundlerOptions, CodeSplittingMode, InputItem, OutputFormat, Platform, SourceMapType};
+use rolldown::plugin::{
+    HookResolveIdArgs, HookResolveIdOutput, HookResolveIdReturn, HookUsage, Plugin, PluginContext,
+};
+use rolldown::{
+    Bundler, BundlerOptions, CodeSplittingMode, InputItem, OutputFormat, Platform, SourceMapType,
+};
 
 use crate::artifact::{self, BundleArtifact};
 use crate::protocol::Mode;
@@ -42,11 +46,37 @@ pub struct Diagnostic {
 }
 
 impl Diagnostic {
-    pub fn error(file: &str, line: u32, column: u32, message: String, snippet: Option<String>) -> Self {
-        Diagnostic { severity: Severity::Error, file: file.into(), line, column, message, snippet }
+    pub fn error(
+        file: &str,
+        line: u32,
+        column: u32,
+        message: String,
+        snippet: Option<String>,
+    ) -> Self {
+        Diagnostic {
+            severity: Severity::Error,
+            file: file.into(),
+            line,
+            column,
+            message,
+            snippet,
+        }
     }
-    pub fn warning(file: &str, line: u32, column: u32, message: String, snippet: Option<String>) -> Self {
-        Diagnostic { severity: Severity::Warning, file: file.into(), line, column, message, snippet }
+    pub fn warning(
+        file: &str,
+        line: u32,
+        column: u32,
+        message: String,
+        snippet: Option<String>,
+    ) -> Self {
+        Diagnostic {
+            severity: Severity::Warning,
+            file: file.into(),
+            line,
+            column,
+            message,
+            snippet,
+        }
     }
     pub fn is_error(&self) -> bool {
         self.severity == Severity::Error
@@ -76,18 +106,32 @@ pub fn load(path: &Path, report: &mut dyn FnMut(&Diagnostic)) -> Result<Script> 
     match file_kind(path)? {
         FileKind::Source => {
             let a = prepare_source(path, report)?;
-            Ok(Script { mode: Mode::Module, code: a.code, source_url: BUNDLE_URL.into(), source_map: a.source_map })
+            Ok(Script {
+                mode: Mode::Module,
+                code: a.code,
+                source_url: BUNDLE_URL.into(),
+                source_map: a.source_map,
+            })
         }
         FileKind::Sugar => {
             let a = artifact::read_sugar(path)?;
             check_script(&a.code, a.source_map.as_deref(), report)?;
-            Ok(Script { mode: Mode::Module, code: a.code, source_url: BUNDLE_URL.into(), source_map: a.source_map })
+            Ok(Script {
+                mode: Mode::Module,
+                code: a.code,
+                source_url: BUNDLE_URL.into(),
+                source_map: a.source_map,
+            })
         }
     }
 }
 
 /// Layer 2 on a finished script. Errors fail; warnings are only reported.
-pub fn check_script(code: &str, source_map: Option<&str>, report: &mut dyn FnMut(&Diagnostic)) -> Result<()> {
+pub fn check_script(
+    code: &str,
+    source_map: Option<&str>,
+    report: &mut dyn FnMut(&Diagnostic),
+) -> Result<()> {
     finish(swc::check_script(code, source_map, BUNDLE_URL), report)
 }
 
@@ -97,7 +141,11 @@ fn finish(diags: Vec<Diagnostic>, report: &mut dyn FnMut(&Diagnostic)) -> Result
     for w in &warnings {
         report(w);
     }
-    if errors.is_empty() { Ok(()) } else { Err(Error::Prepare(errors)) }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(Error::Prepare(errors))
+    }
 }
 
 /// The nearest directory at or above `start` holding a `package.json`.
@@ -113,7 +161,8 @@ fn find_package_root(start: &Path) -> Option<PathBuf> {
 }
 
 fn npm_ci(root: &Path) -> Result<()> {
-    let has_lock = root.join("package-lock.json").is_file() || root.join("npm-shrinkwrap.json").is_file();
+    let has_lock =
+        root.join("package-lock.json").is_file() || root.join("npm-shrinkwrap.json").is_file();
     let pkg = root.join("package.json").display().to_string();
     if !has_lock {
         return Err(Error::Prepare(vec![Diagnostic::error(
@@ -132,9 +181,23 @@ fn npm_ci(root: &Path) -> Result<()> {
         .stdin(Stdio::null())
         .stdout(Stdio::from(stderr))
         .status()
-        .map_err(|e| Error::Prepare(vec![Diagnostic::error(&pkg, 0, 0, format!("could not start npm ci: {e}"), None)]))?;
+        .map_err(|e| {
+            Error::Prepare(vec![Diagnostic::error(
+                &pkg,
+                0,
+                0,
+                format!("could not start npm ci: {e}"),
+                None,
+            )])
+        })?;
     if !status.success() {
-        return Err(Error::Prepare(vec![Diagnostic::error(&pkg, 0, 0, format!("npm ci failed ({status})"), None)]));
+        return Err(Error::Prepare(vec![Diagnostic::error(
+            &pkg,
+            0,
+            0,
+            format!("npm ci failed ({status})"),
+            None,
+        )]));
     }
     Ok(())
 }
@@ -147,19 +210,25 @@ struct NodeBuiltinHook {
 
 impl NodeBuiltinHook {
     fn display(&self, p: &str) -> String {
-        Path::new(p).strip_prefix(&self.root).map(|r| r.display().to_string()).unwrap_or_else(|_| p.to_string())
+        Path::new(p)
+            .strip_prefix(&self.root)
+            .map(|r| r.display().to_string())
+            .unwrap_or_else(|_| p.to_string())
     }
 
     fn package_of(&self, importer: &str) -> String {
         let mut dir = Path::new(importer).parent();
         while let Some(d) = dir {
             if let Ok(text) = std::fs::read_to_string(d.join("package.json")) {
-                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
-                    if let Some(n) = v.get("name").and_then(|n| n.as_str()) {
-                        return n.to_string();
-                    }
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text)
+                    && let Some(n) = v.get("name").and_then(|n| n.as_str())
+                {
+                    return n.to_string();
                 }
-                return d.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
+                return d
+                    .file_name()
+                    .map(|f| f.to_string_lossy().into_owned())
+                    .unwrap_or_default();
             }
             dir = d.parent();
         }
@@ -168,9 +237,14 @@ impl NodeBuiltinHook {
 
     /// The first line in the importer that quotes the specifier.
     fn locate(importer: &str, specifier: &str) -> (u32, Option<String>) {
-        let Ok(text) = std::fs::read_to_string(importer) else { return (0, None) };
+        let Ok(text) = std::fs::read_to_string(importer) else {
+            return (0, None);
+        };
         for (i, line) in text.lines().enumerate() {
-            if line.contains(&format!("\"{specifier}\"")) || line.contains(&format!("'{specifier}'")) || line.contains(&format!("`{specifier}`")) {
+            if line.contains(&format!("\"{specifier}\""))
+                || line.contains(&format!("'{specifier}'"))
+                || line.contains(&format!("`{specifier}`"))
+            {
                 return (i as u32 + 1, Some(line.trim().to_string()));
             }
         }
@@ -187,7 +261,11 @@ impl Plugin for NodeBuiltinHook {
         HookUsage::ResolveId
     }
 
-    async fn resolve_id(&self, _ctx: &PluginContext, args: &HookResolveIdArgs<'_>) -> HookResolveIdReturn {
+    async fn resolve_id(
+        &self,
+        _ctx: &PluginContext,
+        args: &HookResolveIdArgs<'_>,
+    ) -> HookResolveIdReturn {
         let spec = args.specifier;
         let importer = args.importer.unwrap_or("");
         let message = if let Some(why) = builtins::forbidden_specifier(spec) {
@@ -196,14 +274,25 @@ impl Plugin for NodeBuiltinHook {
             if builtins::POLYFILLED_MODULES.contains(&b) {
                 None
             } else {
-                Some(format!("package \"{}\" imports {spec}", self.package_of(importer)))
+                Some(format!(
+                    "package \"{}\" imports {spec}",
+                    self.package_of(importer)
+                ))
             }
         } else {
             None
         };
-        let Some(message) = message else { return Ok(None) };
+        let Some(message) = message else {
+            return Ok(None);
+        };
         let (line, snippet) = Self::locate(importer, spec);
-        self.found.lock().unwrap().push(Diagnostic::error(&self.display(importer), line, 0, message, snippet));
+        self.found.lock().unwrap().push(Diagnostic::error(
+            &self.display(importer),
+            line,
+            0,
+            message,
+            snippet,
+        ));
         // Keep going so every offending import is reported, then fail.
         Ok(Some(HookResolveIdOutput {
             id: format!("\0sugarbun-denied:{spec}").into(),
@@ -215,7 +304,8 @@ impl Plugin for NodeBuiltinHook {
 
 /// `npm ci`, bundle, both checks. Returns the artifact. Writes nothing.
 pub fn prepare_source(entry: &Path, report: &mut dyn FnMut(&Diagnostic)) -> Result<BundleArtifact> {
-    let entry = std::fs::canonicalize(entry).map_err(|e| Error::Usage(format!("{}: {e}", entry.display())))?;
+    let entry = std::fs::canonicalize(entry)
+        .map_err(|e| Error::Usage(format!("{}: {e}", entry.display())))?;
     let entry_dir = entry.parent().unwrap_or(Path::new("/")).to_path_buf();
     let root = match find_package_root(&entry_dir) {
         Some(root) => {
@@ -226,9 +316,15 @@ pub fn prepare_source(entry: &Path, report: &mut dyn FnMut(&Diagnostic)) -> Resu
     };
 
     let found = Arc::new(Mutex::new(Vec::new()));
-    let hook = NodeBuiltinHook { root: root.clone(), found: found.clone() };
+    let hook = NodeBuiltinHook {
+        root: root.clone(),
+        found: found.clone(),
+    };
     let options = BundlerOptions {
-        input: Some(vec![InputItem { import: entry.to_string_lossy().into_owned(), ..Default::default() }]),
+        input: Some(vec![InputItem {
+            import: entry.to_string_lossy().into_owned(),
+            ..Default::default()
+        }]),
         cwd: Some(root.clone()),
         format: Some(OutputFormat::Esm),
         platform: Some(Platform::Browser),
@@ -236,7 +332,14 @@ pub fn prepare_source(entry: &Path, report: &mut dyn FnMut(&Diagnostic)) -> Resu
         code_splitting: Some(CodeSplittingMode::Bool(false)),
         // The browser platform would otherwise substitute 'development' here,
         // hiding a bare `process.env` from layer 2.
-        define: Some([("process.env.NODE_ENV".to_string(), "process.env.NODE_ENV".to_string())].into_iter().collect()),
+        define: Some(
+            [(
+                "process.env.NODE_ENV".to_string(),
+                "process.env.NODE_ENV".to_string(),
+            )]
+            .into_iter()
+            .collect(),
+        ),
         // Source map paths are relative to the output dir; make that the root.
         dir: Some(root.to_string_lossy().into_owned()),
         ..Default::default()
@@ -270,7 +373,10 @@ pub fn prepare_source(entry: &Path, report: &mut dyn FnMut(&Diagnostic)) -> Resu
             &entry.display().to_string(),
             0,
             0,
-            w.to_diagnostic_with(&diag_opts).convert_to_string(false).trim().to_string(),
+            w.to_diagnostic_with(&diag_opts)
+                .convert_to_string(false)
+                .trim()
+                .to_string(),
             None,
         ));
     }
@@ -291,13 +397,19 @@ pub fn prepare_source(entry: &Path, report: &mut dyn FnMut(&Diagnostic)) -> Resu
             &entry.display().to_string(),
             0,
             0,
-            format!("the bundler produced {} chunks; sugarbun needs exactly one script", chunks.len()),
+            format!(
+                "the bundler produced {} chunks; sugarbun needs exactly one script",
+                chunks.len()
+            ),
             None,
         )]));
     }
     let chunk = &chunks[0];
     let code = swc::wrap_esm(&chunk.code, BUNDLE_URL).map_err(|d| Error::Prepare(vec![d]))?;
-    let map = chunk.map.as_ref().and_then(|m| swc::shift_source_map(&m.to_json_string()));
+    let map = chunk
+        .map
+        .as_ref()
+        .and_then(|m| swc::shift_source_map(&m.to_json_string()));
 
     diags.extend(swc::check_script(&code, map.as_deref(), BUNDLE_URL));
     let warnings: Vec<Diagnostic> = diags.iter().filter(|d| !d.is_error()).cloned().collect();
@@ -311,7 +423,16 @@ fn rolldown_errors<'a>(
 ) -> Error {
     Error::Prepare(
         errs.map(|e| {
-            Diagnostic::error("bundle", 0, 0, e.to_diagnostic_with(opts).convert_to_string(false).trim().to_string(), None)
+            Diagnostic::error(
+                "bundle",
+                0,
+                0,
+                e.to_diagnostic_with(opts)
+                    .convert_to_string(false)
+                    .trim()
+                    .to_string(),
+                None,
+            )
         })
         .collect(),
     )

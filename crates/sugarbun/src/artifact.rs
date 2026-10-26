@@ -107,23 +107,40 @@ fn canonical(v: &Value, out: &mut String) {
 /// Parse a `.sugar` file. An unknown `format` is refused. A different
 /// sugarbun version or engine target is logged, not refused.
 pub fn read_sugar(path: &Path) -> Result<BundleArtifact> {
-    let bytes = std::fs::read(path).map_err(|e| Error::Usage(format!("{}: {e}", path.display())))?;
+    let bytes =
+        std::fs::read(path).map_err(|e| Error::Usage(format!("{}: {e}", path.display())))?;
     parse_sugar(&bytes, &path.display().to_string())
 }
 
 pub fn parse_sugar(bytes: &[u8], name: &str) -> Result<BundleArtifact> {
     let bad = |m: String| Error::Prepare(vec![Diagnostic::error(name, 0, 0, m, None)]);
-    let v: Value = serde_json::from_slice(bytes).map_err(|e| bad(format!("not a .sugar file: {e}")))?;
-    let format = v.get("format").and_then(Value::as_u64).ok_or_else(|| bad("missing \"format\"".into()))?;
+    let v: Value =
+        serde_json::from_slice(bytes).map_err(|e| bad(format!("not a .sugar file: {e}")))?;
+    let format = v
+        .get("format")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| bad("missing \"format\"".into()))?;
     if format != FORMAT as u64 {
         return Err(bad(format!(
             ".sugar format {format} is not one this sugarbun ({}) knows; it reads format {FORMAT}",
             crate::VERSION
         )));
     }
-    let code = v.get("code").and_then(Value::as_str).ok_or_else(|| bad("missing \"code\"".into()))?.to_string();
-    let version = v.get("sugarbun").and_then(Value::as_str).unwrap_or("").to_string();
-    let engine = v.get("engine_target").and_then(Value::as_str).unwrap_or("").to_string();
+    let code = v
+        .get("code")
+        .and_then(Value::as_str)
+        .ok_or_else(|| bad("missing \"code\"".into()))?
+        .to_string();
+    let version = v
+        .get("sugarbun")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let engine = v
+        .get("engine_target")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
     if version != crate::VERSION || engine != ENGINE_TARGET {
         eprintln!(
             "note: {name} was bundled by sugarbun {version:?} for engine {engine:?}; this is sugarbun {} for {ENGINE_TARGET}",
@@ -131,7 +148,9 @@ pub fn parse_sugar(bytes: &[u8], name: &str) -> Result<BundleArtifact> {
         );
     }
     let source_map = match v.get("source_map") {
-        Some(Value::Object(m)) if !m.is_empty() => Some(serde_json::to_string(&Value::Object(m.clone())).unwrap()),
+        Some(Value::Object(m)) if !m.is_empty() => {
+            Some(serde_json::to_string(&Value::Object(m.clone())).unwrap())
+        }
         _ => None,
     };
     let mut a = BundleArtifact::new(code, source_map, vec![]);
@@ -147,7 +166,11 @@ mod tests {
 
     #[test]
     fn canonical_bytes_and_hash() {
-        let a = BundleArtifact::new("x".into(), Some(r#"{"version":3,"mappings":"","sources":[]}"#.into()), vec![]);
+        let a = BundleArtifact::new(
+            "x".into(),
+            Some(r#"{"version":3,"mappings":"","sources":[]}"#.into()),
+            vec![],
+        );
         let s = String::from_utf8(a.to_bytes()).unwrap();
         assert_eq!(
             s,

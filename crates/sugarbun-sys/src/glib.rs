@@ -101,7 +101,10 @@ unsafe extern "C" {
     pub fn jsc_value_new_number(context: *mut JSCContext, number: c_double) -> *mut JSCValue;
     pub fn jsc_value_new_string(context: *mut JSCContext, string: *const c_char) -> *mut JSCValue;
     /// `bytes` is UTF-8 and may contain NUL.
-    pub fn jsc_value_new_string_from_bytes(context: *mut JSCContext, bytes: *mut GBytes) -> *mut JSCValue;
+    pub fn jsc_value_new_string_from_bytes(
+        context: *mut JSCContext,
+        bytes: *mut GBytes,
+    ) -> *mut JSCValue;
     pub fn jsc_value_new_from_json(context: *mut JSCContext, json: *const c_char) -> *mut JSCValue;
     pub fn jsc_value_new_function_variadic(
         context: *mut JSCContext,
@@ -136,7 +139,10 @@ unsafe extern "C" {
     /// Transfer full, free with [`g_free`]. NULL when the value has no JSON form.
     pub fn jsc_value_to_json(value: *mut JSCValue, indent: guint) -> *mut c_char;
 
-    pub fn jsc_value_object_get_property(value: *mut JSCValue, name: *const c_char) -> *mut JSCValue;
+    pub fn jsc_value_object_get_property(
+        value: *mut JSCValue,
+        name: *const c_char,
+    ) -> *mut JSCValue;
     pub fn jsc_value_object_set_property(
         value: *mut JSCValue,
         name: *const c_char,

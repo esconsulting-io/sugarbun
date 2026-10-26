@@ -6,12 +6,22 @@ use sugarbun_ffi::*;
 
 fn target_dir() -> PathBuf {
     // target/<profile>/deps/abi-<hash>
-    std::env::current_exe().unwrap().parent().unwrap().parent().unwrap().to_path_buf()
+    std::env::current_exe()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_path_buf()
 }
 
 fn cli() -> PathBuf {
     let p = target_dir().join("sugarbun");
-    assert!(p.is_file(), "build the CLI first (cargo build -p sugarbun-cli): {}", p.display());
+    assert!(
+        p.is_file(),
+        "build the CLI first (cargo build -p sugarbun-cli): {}",
+        p.display()
+    );
     p
 }
 
@@ -34,7 +44,7 @@ fn header_matches_cbindgen() {
         .expect("cbindgen")
         .write(&mut out);
     let path = crate_dir.join("include/sugarbun.h");
-    if std::env::var_os("UPDATE_HEADER").is_some() {
+    if std::env::var_os("UPDATE_HEADER").is_some_and(|v| !v.is_empty()) {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, &out).unwrap();
     }
@@ -48,7 +58,12 @@ fn header_matches_cbindgen() {
 #[test]
 fn versions() {
     assert_eq!(sugarbun_abi_version(), SUGARBUN_ABI_VERSION);
-    assert_eq!(unsafe { CStr::from_ptr(sugarbun_version()) }.to_str().unwrap(), "0.0.0");
+    assert_eq!(
+        unsafe { CStr::from_ptr(sugarbun_version()) }
+            .to_str()
+            .unwrap(),
+        "0.0.0"
+    );
 }
 
 #[test]
@@ -57,20 +72,43 @@ fn eval_in_process() {
     assert!(!engine.is_null());
     let src = CString::new("[1, 2].map(x => x * 21)").unwrap();
     let (mut json, mut err) = (ptr::null_mut(), ptr::null_mut());
-    assert_eq!(unsafe { sugarbun_eval(engine, src.as_ptr(), &mut json, &mut err) }, SUGARBUN_OK);
+    assert_eq!(
+        unsafe { sugarbun_eval(engine, src.as_ptr(), &mut json, &mut err) },
+        SUGARBUN_OK
+    );
     assert_eq!(take(json), "[21,42]");
     let bad = CString::new("throw new Error('nope')").unwrap();
-    assert_eq!(unsafe { sugarbun_eval(engine, bad.as_ptr(), &mut json, &mut err) }, SUGARBUN_ERR_GUEST);
+    assert_eq!(
+        unsafe { sugarbun_eval(engine, bad.as_ptr(), &mut json, &mut err) },
+        SUGARBUN_ERR_GUEST
+    );
     assert!(json.is_null());
     assert!(take(err).contains("Error: nope"));
-    assert!(unsafe { CStr::from_ptr(sugarbun_last_error()) }.to_str().unwrap().contains("nope"));
+    assert!(
+        unsafe { CStr::from_ptr(sugarbun_last_error()) }
+            .to_str()
+            .unwrap()
+            .contains("nope")
+    );
     unsafe { sugarbun_engine_free(engine) };
 }
 
 #[test]
 fn bad_arguments_are_errors_not_crashes() {
     let (mut json, mut err) = (ptr::null_mut(), ptr::null_mut());
-    assert_eq!(unsafe { sugarbun_run(ptr::null(), ptr::null(), ptr::null(), ptr::null(), &mut json, &mut err) }, SUGARBUN_ERR_INVALID);
+    assert_eq!(
+        unsafe {
+            sugarbun_run(
+                ptr::null(),
+                ptr::null(),
+                ptr::null(),
+                ptr::null(),
+                &mut json,
+                &mut err,
+            )
+        },
+        SUGARBUN_ERR_INVALID
+    );
     take(err);
     let cfg = sugarbun_config {
         version: 99,
@@ -83,19 +121,50 @@ fn bad_arguments_are_errors_not_crashes() {
         allow_private_net: false,
     };
     let p = CString::new("x.js").unwrap();
-    assert_eq!(unsafe { sugarbun_run(p.as_ptr(), &cfg, ptr::null(), ptr::null(), &mut json, &mut err) }, SUGARBUN_ERR_INVALID);
+    assert_eq!(
+        unsafe {
+            sugarbun_run(
+                p.as_ptr(),
+                &cfg,
+                ptr::null(),
+                ptr::null(),
+                &mut json,
+                &mut err,
+            )
+        },
+        SUGARBUN_ERR_INVALID
+    );
     assert!(take(err).contains("version"));
     let host = CString::new("*.example.com").unwrap();
     let hosts = [host.as_ptr()];
-    let cfg = sugarbun_config { version: 0, net_hosts: hosts.as_ptr(), net_host_count: 1, ..cfg };
-    assert_eq!(unsafe { sugarbun_run(p.as_ptr(), &cfg, ptr::null(), ptr::null(), &mut json, &mut err) }, SUGARBUN_ERR_USAGE);
+    let cfg = sugarbun_config {
+        version: 0,
+        net_hosts: hosts.as_ptr(),
+        net_host_count: 1,
+        ..cfg
+    };
+    assert_eq!(
+        unsafe {
+            sugarbun_run(
+                p.as_ptr(),
+                &cfg,
+                ptr::null(),
+                ptr::null(),
+                &mut json,
+                &mut err,
+            )
+        },
+        SUGARBUN_ERR_USAGE
+    );
     take(err);
 }
 
 #[test]
 fn run_and_bundle_through_the_abi() {
-    if std::env::var_os("SUGARBUN_CGROUP").is_none() {
-        panic!("SUGARBUN_CGROUP is not set. Run the tests with: scripts/setup-cgroup.sh -- cargo test");
+    if cfg!(target_os = "linux") && std::env::var_os("SUGARBUN_CGROUP").is_none() {
+        panic!(
+            "SUGARBUN_CGROUP is not set. Run the tests with: scripts/setup-cgroup.sh -- cargo test"
+        );
     }
     let dir = tempfile::tempdir().unwrap();
     let tool = dir.path().join("tool.ts");
@@ -114,39 +183,103 @@ fn run_and_bundle_through_the_abi() {
         allow_private_net: false,
     };
     let worker = CString::new(cli().to_str().unwrap()).unwrap();
-    let limits = sugarbun_limits { version: 0, memory_mb: 0, cpus: 0, timeout_ms: 5000, worker_path: worker.as_ptr() };
+    let limits = sugarbun_limits {
+        version: 0,
+        memory_mb: 0,
+        cpus: 0,
+        timeout_ms: 5000,
+        worker_path: worker.as_ptr(),
+    };
     let args = CString::new(r#"{"n":7}"#).unwrap();
     unsafe { std::env::set_var("FFI_TEST_TOKEN", "t0k") };
     let (mut json, mut err) = (ptr::null_mut(), ptr::null_mut());
-    let rc = unsafe { sugarbun_run(path.as_ptr(), &cfg, &limits, args.as_ptr(), &mut json, &mut err) };
-    assert_eq!(rc, SUGARBUN_OK, "{}", if err.is_null() { String::new() } else { take(err) });
+    let rc = unsafe {
+        sugarbun_run(
+            path.as_ptr(),
+            &cfg,
+            &limits,
+            args.as_ptr(),
+            &mut json,
+            &mut err,
+        )
+    };
+    assert_eq!(
+        rc,
+        SUGARBUN_OK,
+        "{}",
+        if err.is_null() {
+            String::new()
+        } else {
+            take(err)
+        }
+    );
     assert_eq!(take(json), r#"{"got":7,"env":"t0k"}"#);
 
     std::fs::write(&tool, "export default () => { for (;;) {} }").unwrap();
-    let limits = sugarbun_limits { timeout_ms: 300, ..limits };
-    let rc = unsafe { sugarbun_run(path.as_ptr(), &cfg, &limits, ptr::null(), &mut json, &mut err) };
+    let limits = sugarbun_limits {
+        timeout_ms: 300,
+        ..limits
+    };
+    let rc = unsafe {
+        sugarbun_run(
+            path.as_ptr(),
+            &cfg,
+            &limits,
+            ptr::null(),
+            &mut json,
+            &mut err,
+        )
+    };
     assert_eq!(rc, SUGARBUN_ERR_LIMIT);
     assert!(take(err).contains("wall-clock"));
 
-    std::fs::write(&tool, "export default () => { throw new TypeError('guest says no') }").unwrap();
-    let rc = unsafe { sugarbun_run(path.as_ptr(), &cfg, &limits, ptr::null(), &mut json, &mut err) };
+    std::fs::write(
+        &tool,
+        "export default () => { throw new TypeError('guest says no') }",
+    )
+    .unwrap();
+    let rc = unsafe {
+        sugarbun_run(
+            path.as_ptr(),
+            &cfg,
+            &limits,
+            ptr::null(),
+            &mut json,
+            &mut err,
+        )
+    };
     assert_eq!(rc, SUGARBUN_ERR_GUEST);
     assert!(take(err).contains("TypeError: guest says no"));
 
     std::fs::write(&tool, "export default () => 'bundled'").unwrap();
     let mut art = ptr::null_mut();
-    assert_eq!(unsafe { sugarbun_bundle(path.as_ptr(), &mut art, &mut err) }, SUGARBUN_OK);
+    assert_eq!(
+        unsafe { sugarbun_bundle(path.as_ptr(), &mut art, &mut err) },
+        SUGARBUN_OK
+    );
     let a = unsafe { &*art };
     assert_eq!(a.version, SUGARBUN_ABI_VERSION);
     assert_eq!(a.format, 1);
-    assert_eq!(unsafe { CStr::from_ptr(a.engine_target) }.to_str().unwrap(), "javascriptcore");
+    assert_eq!(
+        unsafe { CStr::from_ptr(a.engine_target) }.to_str().unwrap(),
+        "javascriptcore"
+    );
     assert_eq!(unsafe { CStr::from_ptr(a.hash) }.to_bytes().len(), 64);
     let bytes = unsafe { std::slice::from_raw_parts(a.bytes, a.bytes_len) };
     let sugar = dir.path().join("tool.sugar");
     std::fs::write(&sugar, bytes).unwrap();
     unsafe { sugarbun_artifact_free(art) };
     let spath = CString::new(sugar.to_str().unwrap()).unwrap();
-    let rc = unsafe { sugarbun_run(spath.as_ptr(), &cfg, &limits, ptr::null(), &mut json, &mut err) };
+    let rc = unsafe {
+        sugarbun_run(
+            spath.as_ptr(),
+            &cfg,
+            &limits,
+            ptr::null(),
+            &mut json,
+            &mut err,
+        )
+    };
     assert_eq!(rc, SUGARBUN_OK);
     assert_eq!(take(json), "\"bundled\"");
 }
@@ -155,7 +288,11 @@ fn run_and_bundle_through_the_abi() {
 fn c_program_links_against_the_header() {
     let crate_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
     let lib_dir = target_dir();
-    let so = lib_dir.join(if cfg!(target_os = "macos") { "libsugarbun_ffi.dylib" } else { "libsugarbun_ffi.so" });
+    let so = lib_dir.join(if cfg!(target_os = "macos") {
+        "libsugarbun_ffi.dylib"
+    } else {
+        "libsugarbun_ffi.so"
+    });
     assert!(so.is_file(), "cdylib not built: {}", so.display());
     let dir = tempfile::tempdir().unwrap();
     let exe = dir.path().join("smoke");
@@ -172,9 +309,20 @@ fn c_program_links_against_the_header() {
         .expect("cc");
     assert!(status.success());
     let out = std::process::Command::new(&exe)
-        .env(if cfg!(target_os = "macos") { "DYLD_LIBRARY_PATH" } else { "LD_LIBRARY_PATH" }, &lib_dir)
+        .env(
+            if cfg!(target_os = "macos") {
+                "DYLD_LIBRARY_PATH"
+            } else {
+                "LD_LIBRARY_PATH"
+            },
+            &lib_dir,
+        )
         .output()
         .unwrap();
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     assert_eq!(String::from_utf8_lossy(&out.stdout), "abi 0\n42\nerr 1\n");
 }

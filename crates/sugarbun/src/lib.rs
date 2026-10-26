@@ -76,9 +76,15 @@ impl std::fmt::Display for Error {
                 write!(f, "error: check failed with {} error(s)", d.len())
             }
             Error::Guest(m) => write!(f, "{m}"),
-            Error::Limit(LimitKind::Timeout) => write!(f, "the run hit its wall-clock limit and was killed"),
-            Error::Limit(LimitKind::Memory) => write!(f, "the run hit its memory limit and was killed"),
-            Error::Limit(LimitKind::Cpu) => write!(f, "the run hit its CPU-time limit and was killed"),
+            Error::Limit(LimitKind::Timeout) => {
+                write!(f, "the run hit its wall-clock limit and was killed")
+            }
+            Error::Limit(LimitKind::Memory) => {
+                write!(f, "the run hit its memory limit and was killed")
+            }
+            Error::Limit(LimitKind::Cpu) => {
+                write!(f, "the run hit its CPU-time limit and was killed")
+            }
             Error::Sandbox(m) => write!(f, "sandbox setup failed: {m}"),
             Error::Io(e) => write!(f, "{e}"),
         }
@@ -118,7 +124,10 @@ pub fn file_kind(path: &Path) -> Result<FileKind> {
 pub fn bundle(entry: &Path) -> Result<BundleArtifact> {
     match file_kind(entry)? {
         FileKind::Source => prepare::prepare_source(entry, &mut |_| {}),
-        FileKind::Sugar => Err(Error::Usage(format!("{} is already a .sugar file", entry.display()))),
+        FileKind::Sugar => Err(Error::Usage(format!(
+            "{} is already a .sugar file",
+            entry.display()
+        ))),
     }
 }
 
@@ -127,7 +136,10 @@ pub fn bundle(entry: &Path) -> Result<BundleArtifact> {
 pub fn bundle_with(entry: &Path, report: &mut dyn FnMut(&Diagnostic)) -> Result<BundleArtifact> {
     match file_kind(entry)? {
         FileKind::Source => prepare::prepare_source(entry, report),
-        FileKind::Sugar => Err(Error::Usage(format!("{} is already a .sugar file", entry.display()))),
+        FileKind::Sugar => Err(Error::Usage(format!(
+            "{} is already a .sugar file",
+            entry.display()
+        ))),
     }
 }
 
@@ -144,7 +156,12 @@ pub fn check(path: &Path, report: &mut dyn FnMut(&Diagnostic)) -> Result<()> {
 }
 
 /// Prepare `path` (source or `.sugar`) and evaluate it in a worker.
-pub fn run(path: &Path, grants: &Grants, limits: &Limits, args_json: Option<&str>) -> Result<RunOutput> {
+pub fn run(
+    path: &Path,
+    grants: &Grants,
+    limits: &Limits,
+    args_json: Option<&str>,
+) -> Result<RunOutput> {
     run_with(path, grants, limits, args_json, &RunConfig::default())
 }
 

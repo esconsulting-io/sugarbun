@@ -53,13 +53,22 @@ pub struct Throw {
 
 impl Throw {
     pub fn type_error(message: impl Into<String>) -> Self {
-        Throw { name: "TypeError", message: message.into() }
+        Throw {
+            name: "TypeError",
+            message: message.into(),
+        }
     }
     pub fn error(message: impl Into<String>) -> Self {
-        Throw { name: "Error", message: message.into() }
+        Throw {
+            name: "Error",
+            message: message.into(),
+        }
     }
     pub fn named(name: &'static str, message: impl Into<String>) -> Self {
-        Throw { name, message: message.into() }
+        Throw {
+            name,
+            message: message.into(),
+        }
     }
 }
 
@@ -83,7 +92,10 @@ pub struct Value<'c> {
 impl Context {
     /// Create a fresh context with only the ECMAScript built-ins.
     pub fn new() -> Result<Self, String> {
-        Ok(Context { raw: backend::RawContext::new()?, _not_send: PhantomData })
+        Ok(Context {
+            raw: backend::RawContext::new()?,
+            _not_send: PhantomData,
+        })
     }
 
     fn wrap(&self, raw: backend::RawValue) -> Value<'_> {
@@ -220,7 +232,10 @@ mod tests {
     #[test]
     fn exception_is_reported() {
         let ctx = Context::new().unwrap();
-        let err = ctx.eval("\n\nthrow new TypeError('nope')", "x.js").err().unwrap();
+        let err = ctx
+            .eval("\n\nthrow new TypeError('nope')", "x.js")
+            .err()
+            .unwrap();
         assert_eq!(err.name, "TypeError");
         assert_eq!(err.message, "nope");
         assert_eq!(err.line, 3);
@@ -269,7 +284,10 @@ mod tests {
         assert_eq!(err.name, "TypeError");
         assert_eq!(err.message, "add wants two numbers");
         let caught = ctx
-            .eval("try { add() } catch (e) { e.name === 'TypeError' && e.message }", "t.js")
+            .eval(
+                "try { add() } catch (e) { e.name === 'TypeError' && e.message }",
+                "t.js",
+            )
             .unwrap();
         assert_eq!(caught.to_string_lossy(), "add wants two numbers");
     }
@@ -277,11 +295,15 @@ mod tests {
     #[test]
     fn call_function_value() {
         let ctx = Context::new().unwrap();
-        let f = ctx.eval("(function (a, b) { return a * b })", "t.js").unwrap();
+        let f = ctx
+            .eval("(function (a, b) { return a * b })", "t.js")
+            .unwrap();
         assert!(f.is_function());
         let r = f.call(&[ctx.number(6.0), ctx.number(7.0)]).unwrap();
         assert_eq!(r.to_number(), 42.0);
-        let thrower = ctx.eval("(() => { throw new RangeError('r') })", "t.js").unwrap();
+        let thrower = ctx
+            .eval("(() => { throw new RangeError('r') })", "t.js")
+            .unwrap();
         assert_eq!(thrower.call(&[]).err().unwrap().name, "RangeError");
     }
 
@@ -291,7 +313,12 @@ mod tests {
         let b = ctx.bytes(&[1, 2, 3, 255]).unwrap();
         assert_eq!(b.uint8_bytes().unwrap(), vec![1, 2, 3, 255]);
         ctx.global().set("b", &b);
-        assert_eq!(ctx.eval("b instanceof Uint8Array && b[3]", "t.js").unwrap().to_number(), 255.0);
+        assert_eq!(
+            ctx.eval("b instanceof Uint8Array && b[3]", "t.js")
+                .unwrap()
+                .to_number(),
+            255.0
+        );
         let empty = ctx.bytes(&[]).unwrap();
         assert_eq!(empty.uint8_bytes().unwrap(), Vec::<u8>::new());
         assert!(ctx.number(1.0).uint8_bytes().is_none());
@@ -300,8 +327,11 @@ mod tests {
     #[test]
     fn microtasks_drain_after_eval() {
         let ctx = Context::new().unwrap();
-        ctx.eval("globalThis.r = 0; Promise.resolve(5).then(v => { globalThis.r = v })", "t.js")
-            .unwrap();
+        ctx.eval(
+            "globalThis.r = 0; Promise.resolve(5).then(v => { globalThis.r = v })",
+            "t.js",
+        )
+        .unwrap();
         assert_eq!(ctx.eval("r", "t.js").unwrap().to_number(), 5.0);
     }
 

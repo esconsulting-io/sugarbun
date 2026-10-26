@@ -49,7 +49,11 @@ pub fn main() -> ! {
 
 enum Outcome {
     Done(String),
-    Failed { name: String, message: String, stack: String },
+    Failed {
+        name: String,
+        message: String,
+        stack: String,
+    },
 }
 
 struct State {
@@ -77,9 +81,13 @@ fn worker(mut chan: UnixStream) -> Result<i32, String> {
     }));
 
     let ctx = Context::new()?;
-    let host = ctx.eval("({})", "sugarbun:host").map_err(|e| e.to_string())?;
+    let host = ctx
+        .eval("({})", "sugarbun:host")
+        .map_err(|e| e.to_string())?;
     install_host(&ctx, &host, &state);
-    let prelude = ctx.eval(PRELUDE, "sugarbun:prelude").map_err(|e| format!("prelude: {e}"))?;
+    let prelude = ctx
+        .eval(PRELUDE, "sugarbun:prelude")
+        .map_err(|e| format!("prelude: {e}"))?;
     let api = prelude.call(&[host]).map_err(|e| format!("prelude: {e}"))?;
 
     match init.mode {
@@ -89,13 +97,17 @@ fn worker(mut chan: UnixStream) -> Result<i32, String> {
                     Some(a) => ctx.string(a),
                     None => ctx.undefined(),
                 };
-                api.get("start").call(&[args]).map_err(|e| format!("start: {e}"))?;
+                api.get("start")
+                    .call(&[args])
+                    .map_err(|e| format!("start: {e}"))?;
             }
             Err(e) => fail_from_js_error(&state, e, &init.source_url),
         },
         Mode::Eval => match ctx.eval(&init.code, &init.source_url) {
             Ok(v) => {
-                api.get("finishEval").call(&[v]).map_err(|e| format!("finishEval: {e}"))?;
+                api.get("finishEval")
+                    .call(&[v])
+                    .map_err(|e| format!("finishEval: {e}"))?;
             }
             Err(e) => fail_from_js_error(&state, e, &init.source_url),
         },
@@ -111,9 +123,19 @@ fn worker(mut chan: UnixStream) -> Result<i32, String> {
             out.flush().map_err(|e| e.to_string())?;
             Ok(EXIT_OK)
         }
-        Some(Outcome::Failed { name, message, stack }) => {
-            let mapper = init.source_map.as_deref().and_then(|m| sourcemap::SourceMap::from_slice(m.as_bytes()).ok());
-            eprint!("{}", format_error(&name, &message, &stack, &init.source_url, mapper.as_ref()));
+        Some(Outcome::Failed {
+            name,
+            message,
+            stack,
+        }) => {
+            let mapper = init
+                .source_map
+                .as_deref()
+                .and_then(|m| sourcemap::SourceMap::from_slice(m.as_bytes()).ok());
+            eprint!(
+                "{}",
+                format_error(&name, &message, &stack, &init.source_url, mapper.as_ref())
+            );
             Ok(EXIT_GUEST)
         }
         None => Err("the job queue went idle without a result".into()),
@@ -127,7 +149,11 @@ fn fail_from_js_error(state: &Rc<RefCell<State>>, e: crate::engine::JsError, sou
         e.stack
     };
     state.borrow_mut().outcome = Some(Outcome::Failed {
-        name: if e.name.is_empty() { "Error".into() } else { e.name },
+        name: if e.name.is_empty() {
+            "Error".into()
+        } else {
+            e.name
+        },
         message: e.message,
         stack,
     });
@@ -137,7 +163,13 @@ fn fail_from_js_error(state: &Rc<RefCell<State>>, e: crate::engine::JsError, sou
 /// so the only thing left to wait for is a `fetch` response from the parent.
 /// There are no timers, so no pending fetch and no result means the result
 /// promise can never settle.
-fn pump(ctx: &Context, api: &Value<'_>, state: &Rc<RefCell<State>>, chan: &mut UnixStream, source_url: &str) {
+fn pump(
+    ctx: &Context,
+    api: &Value<'_>,
+    state: &Rc<RefCell<State>>,
+    chan: &mut UnixStream,
+    source_url: &str,
+) {
     loop {
         {
             let s = state.borrow();
@@ -157,7 +189,17 @@ fn pump(ctx: &Context, api: &Value<'_>, state: &Rc<RefCell<State>>, chan: &mut U
         let frame: Result<Option<(ParentMsg, Vec<u8>)>, _> = protocol::read_frame(chan, usize::MAX);
         let settle = api.get("settleFetch");
         let result = match frame {
-            Ok(Some((ParentMsg::Response { id, status, status_text, url, redirected, headers }, body))) => {
+            Ok(Some((
+                ParentMsg::Response {
+                    id,
+                    status,
+                    status_text,
+                    url,
+                    redirected,
+                    headers,
+                },
+                body,
+            ))) => {
                 state.borrow_mut().in_flight -= 1;
                 let meta = serde_json::json!({
                     "status": status, "status_text": status_text, "url": url,
@@ -170,15 +212,28 @@ fn pump(ctx: &Context, api: &Value<'_>, state: &Rc<RefCell<State>>, chan: &mut U
                         continue;
                     }
                 };
-                settle.call(&[ctx.number(id as f64), ctx.boolean(true), ctx.string(&meta.to_string()), body, ctx.undefined()])
+                settle.call(&[
+                    ctx.number(id as f64),
+                    ctx.boolean(true),
+                    ctx.string(&meta.to_string()),
+                    body,
+                    ctx.undefined(),
+                ])
             }
             Ok(Some((ParentMsg::Error { id, message }, _))) => {
                 state.borrow_mut().in_flight -= 1;
-                settle.call(&[ctx.number(id as f64), ctx.boolean(false), ctx.undefined(), ctx.null(), ctx.string(&message)])
+                settle.call(&[
+                    ctx.number(id as f64),
+                    ctx.boolean(false),
+                    ctx.undefined(),
+                    ctx.null(),
+                    ctx.string(&message),
+                ])
             }
             Ok(None) | Err(_) => {
                 state.borrow_mut().in_flight = 0;
-                api.get("rejectAllFetches").call(&[ctx.string("the fetch channel to the parent closed")])
+                api.get("rejectAllFetches")
+                    .call(&[ctx.string("the fetch channel to the parent closed")])
             }
         };
         if let Err(e) = result {
@@ -231,7 +286,12 @@ fn map_location(loc: &str, source_url: &str, map: Option<&sourcemap::SourceMap>)
     let map = map?;
     let tok = map.lookup_token(line.saturating_sub(1), col.saturating_sub(1))?;
     let src = tok.get_source()?;
-    Some(format!("{}:{}:{}", src, tok.get_src_line() + 1, tok.get_src_col() + 1))
+    Some(format!(
+        "{}:{}:{}",
+        src,
+        tok.get_src_line() + 1,
+        tok.get_src_col() + 1
+    ))
 }
 
 fn arg<'a, 'c>(args: &'a [Value<'c>], i: usize) -> Option<&'a Value<'c>> {
@@ -269,7 +329,10 @@ fn bytes_out<'c>(ctx: &'c Context, b: &[u8]) -> HostResult<'c> {
 
 fn install_host(ctx: &Context, host: &Value<'_>, state: &Rc<RefCell<State>>) {
     ctx.set_function(host, "stderr", |ctx, args| {
-        let s = args.first().map(|v| v.to_string_lossy()).unwrap_or_default();
+        let s = args
+            .first()
+            .map(|v| v.to_string_lossy())
+            .unwrap_or_default();
         let mut e = std::io::stderr().lock();
         let _ = e.write_all(s.as_bytes());
         let _ = e.flush();
@@ -296,42 +359,55 @@ fn install_host(ctx: &Context, host: &Value<'_>, state: &Rc<RefCell<State>>) {
             ),
             ReadDenied::NotFound(p) => Throw::named("NotFound", format!("no such file: {p:?}")),
         })?;
-        let mut f = std::fs::File::open(&canon).map_err(|e| Throw::named("NotFound", format!("{path:?}: {e}")))?;
+        let mut f = std::fs::File::open(&canon)
+            .map_err(|e| Throw::named("NotFound", format!("{path:?}: {e}")))?;
         if f.metadata().map(|m| m.is_dir()).unwrap_or(false) {
             return Err(Throw::type_error(format!("{path:?} is a directory")));
         }
         let mut buf = Vec::new();
-        f.read_to_end(&mut buf).map_err(|e| Throw::error(format!("{path:?}: {e}")))?;
+        f.read_to_end(&mut buf)
+            .map_err(|e| Throw::error(format!("{path:?}: {e}")))?;
         Ok(buf)
     };
     let read = Rc::new(read);
     let r = read.clone();
     ctx.set_function(host, "readText", move |ctx, args| {
         let bytes = r(args)?;
-        let s = String::from_utf8(bytes).map_err(|_| Throw::type_error("file is not valid UTF-8; use readBytes"))?;
+        let s = String::from_utf8(bytes)
+            .map_err(|_| Throw::type_error("file is not valid UTF-8; use readBytes"))?;
         Ok(ctx.string(&s))
     });
     let r = read.clone();
-    ctx.set_function(host, "readBytes", move |ctx, args| bytes_out(ctx, &r(args)?));
+    ctx.set_function(host, "readBytes", move |ctx, args| {
+        bytes_out(ctx, &r(args)?)
+    });
 
     ctx.set_function(host, "randomBytes", |ctx, args| {
         let n = arg(args, 0).map(|v| v.to_number()).unwrap_or(-1.0);
         if !(0.0..=65536.0).contains(&n) || n.fract() != 0.0 {
-            return Err(Throw::named("QuotaExceededError", "randomBytes is capped at 65536 bytes"));
+            return Err(Throw::named(
+                "QuotaExceededError",
+                "randomBytes is capped at 65536 bytes",
+            ));
         }
         bytes_out(ctx, &crypto::random_bytes(n as usize))
     });
-    ctx.set_function(host, "randomUUID", |ctx, _| Ok(ctx.string(&crypto::random_uuid())));
+    ctx.set_function(host, "randomUUID", |ctx, _| {
+        Ok(ctx.string(&crypto::random_uuid()))
+    });
 
     ctx.set_function(host, "utf8Encode", |ctx, args| {
-        let s = arg(args, 0).map(|v| v.to_string_lossy()).unwrap_or_default();
+        let s = arg(args, 0)
+            .map(|v| v.to_string_lossy())
+            .unwrap_or_default();
         bytes_out(ctx, s.as_bytes())
     });
     ctx.set_function(host, "utf8Decode", |ctx, args| {
         let b = bytes_arg(args, 0, "input")?;
         let fatal = arg(args, 1).map(|v| v.to_bool()).unwrap_or(false);
         let s = if fatal {
-            String::from_utf8(b).map_err(|_| Throw::type_error("The encoded data was not valid utf-8"))?
+            String::from_utf8(b)
+                .map_err(|_| Throw::type_error("The encoded data was not valid utf-8"))?
         } else {
             String::from_utf8_lossy(&b).into_owned()
         };
@@ -356,7 +432,10 @@ fn install_host(ctx: &Context, host: &Value<'_>, state: &Rc<RefCell<State>>) {
         } else {
             base64::engine::general_purpose::STANDARD.decode(s)
         };
-        bytes_out(ctx, &r.map_err(|e| Throw::named("DataError", format!("invalid base64: {e}")))?)
+        bytes_out(
+            ctx,
+            &r.map_err(|e| Throw::named("DataError", format!("invalid base64: {e}")))?,
+        )
     });
 
     ctx.set_function(host, "urlParse", |ctx, args| {
@@ -379,13 +458,21 @@ fn install_host(ctx: &Context, host: &Value<'_>, state: &Rc<RefCell<State>>) {
             "password" => u.set_password(if value.is_empty() { None } else { Some(&value) }),
             "host" => {
                 let (h, p) = match value.rsplit_once(':') {
-                    Some((h, p)) if p.chars().all(|c| c.is_ascii_digit()) => (h.to_string(), p.parse::<u16>().ok()),
+                    Some((h, p)) if p.chars().all(|c| c.is_ascii_digit()) => {
+                        (h.to_string(), p.parse::<u16>().ok())
+                    }
                     _ => (value.clone(), u.port()),
                 };
-                u.set_host(Some(&h)).map_err(|_| ()).and_then(|_| u.set_port(p))
+                u.set_host(Some(&h))
+                    .map_err(|_| ())
+                    .and_then(|_| u.set_port(p))
             }
             "hostname" => u.set_host(Some(&value)).map_err(|_| ()),
-            "port" => u.set_port(if value.is_empty() { None } else { value.parse().ok() }),
+            "port" => u.set_port(if value.is_empty() {
+                None
+            } else {
+                value.parse().ok()
+            }),
             "pathname" => {
                 u.set_path(&value);
                 Ok(())
@@ -409,16 +496,24 @@ fn install_host(ctx: &Context, host: &Value<'_>, state: &Rc<RefCell<State>>) {
         let h = hash_arg(args, 0)?;
         bytes_out(ctx, &crypto::digest(h, &bytes_arg(args, 1, "data")?))
     });
-    ctx.set_function(host, "hashBlockLen", |ctx, args| Ok(ctx.number(hash_arg(args, 0)?.block_len() as f64)));
+    ctx.set_function(host, "hashBlockLen", |ctx, args| {
+        Ok(ctx.number(hash_arg(args, 0)?.block_len() as f64))
+    });
     ctx.set_function(host, "hmacSign", |ctx, args| {
         let h = hash_arg(args, 0)?;
-        let out = crypto::hmac_sign(h, &bytes_arg(args, 1, "key")?, &bytes_arg(args, 2, "data")?).map_err(crypto_throw)?;
+        let out = crypto::hmac_sign(h, &bytes_arg(args, 1, "key")?, &bytes_arg(args, 2, "data")?)
+            .map_err(crypto_throw)?;
         bytes_out(ctx, &out)
     });
     ctx.set_function(host, "hmacVerify", |ctx, args| {
         let h = hash_arg(args, 0)?;
-        let ok = crypto::hmac_verify(h, &bytes_arg(args, 1, "key")?, &bytes_arg(args, 2, "signature")?, &bytes_arg(args, 3, "data")?)
-            .map_err(crypto_throw)?;
+        let ok = crypto::hmac_verify(
+            h,
+            &bytes_arg(args, 1, "key")?,
+            &bytes_arg(args, 2, "signature")?,
+            &bytes_arg(args, 3, "data")?,
+        )
+        .map_err(crypto_throw)?;
         Ok(ctx.boolean(ok))
     });
     ctx.set_function(host, "aesGcm", |ctx, args| {
@@ -440,33 +535,56 @@ fn install_host(ctx: &Context, host: &Value<'_>, state: &Rc<RefCell<State>>) {
         bytes_out(ctx, &[sk, pk].concat())
     });
     ctx.set_function(host, "ecPublic", |ctx, args| {
-        bytes_out(ctx, &crypto::ecdsa_public(&bytes_arg(args, 0, "key")?).map_err(crypto_throw)?)
+        bytes_out(
+            ctx,
+            &crypto::ecdsa_public(&bytes_arg(args, 0, "key")?).map_err(crypto_throw)?,
+        )
     });
     ctx.set_function(host, "ecNormalizePublic", |ctx, args| {
         let b = bytes_arg(args, 0, "key")?;
         let spki = crypto::ec_public_to_spki(&b).map_err(crypto_throw)?;
-        bytes_out(ctx, &crypto::ec_public_from_spki(&spki).map_err(crypto_throw)?)
+        bytes_out(
+            ctx,
+            &crypto::ec_public_from_spki(&spki).map_err(crypto_throw)?,
+        )
     });
     ctx.set_function(host, "ecToDer", |ctx, args| {
         let kind = str_arg(args, 0, "format")?;
         let b = bytes_arg(args, 1, "key")?;
-        let out = if kind == "spki" { crypto::ec_public_to_spki(&b) } else { crypto::ec_private_to_pkcs8(&b) };
+        let out = if kind == "spki" {
+            crypto::ec_public_to_spki(&b)
+        } else {
+            crypto::ec_private_to_pkcs8(&b)
+        };
         bytes_out(ctx, &out.map_err(crypto_throw)?)
     });
     ctx.set_function(host, "ecFromDer", |ctx, args| {
         let kind = str_arg(args, 0, "format")?;
         let b = bytes_arg(args, 1, "key")?;
-        let out = if kind == "spki" { crypto::ec_public_from_spki(&b) } else { crypto::ec_private_from_pkcs8(&b) };
+        let out = if kind == "spki" {
+            crypto::ec_public_from_spki(&b)
+        } else {
+            crypto::ec_private_from_pkcs8(&b)
+        };
         bytes_out(ctx, &out.map_err(crypto_throw)?)
     });
     ctx.set_function(host, "ecdsaSign", |ctx, args| {
         let h = hash_arg(args, 0)?;
-        bytes_out(ctx, &crypto::ecdsa_sign(h, &bytes_arg(args, 1, "key")?, &bytes_arg(args, 2, "data")?).map_err(crypto_throw)?)
+        bytes_out(
+            ctx,
+            &crypto::ecdsa_sign(h, &bytes_arg(args, 1, "key")?, &bytes_arg(args, 2, "data")?)
+                .map_err(crypto_throw)?,
+        )
     });
     ctx.set_function(host, "ecdsaVerify", |ctx, args| {
         let h = hash_arg(args, 0)?;
-        let ok = crypto::ecdsa_verify(h, &bytes_arg(args, 1, "key")?, &bytes_arg(args, 2, "signature")?, &bytes_arg(args, 3, "data")?)
-            .map_err(crypto_throw)?;
+        let ok = crypto::ecdsa_verify(
+            h,
+            &bytes_arg(args, 1, "key")?,
+            &bytes_arg(args, 2, "signature")?,
+            &bytes_arg(args, 3, "data")?,
+        )
+        .map_err(crypto_throw)?;
         Ok(ctx.boolean(ok))
     });
 
@@ -482,20 +600,33 @@ fn install_host(ctx: &Context, host: &Value<'_>, state: &Rc<RefCell<State>>) {
             .map_err(|e| Throw::type_error(format!("bad request: {e}")))?;
         let body = bytes_arg(args, 1, "body")?;
         if body.len() > MAX_BODY {
-            return Err(Throw::type_error(format!("request body is {} bytes; the cap is {MAX_BODY}", body.len())));
+            return Err(Throw::type_error(format!(
+                "request body is {} bytes; the cap is {MAX_BODY}",
+                body.len()
+            )));
         }
         let mut s = st.borrow_mut();
         if s.chan.is_none() {
-            return Err(Throw::type_error("fetch is not available in the in-process engine; use run() for network access"));
+            return Err(Throw::type_error(
+                "fetch is not available in the in-process engine; use run() for network access",
+            ));
         }
         if s.in_flight >= MAX_IN_FLIGHT {
-            return Err(Throw::type_error(format!("at most {MAX_IN_FLIGHT} fetch calls may be in flight")));
+            return Err(Throw::type_error(format!(
+                "at most {MAX_IN_FLIGHT} fetch calls may be in flight"
+            )));
         }
         let id = s.next_id;
         s.next_id += 1;
-        let msg = WorkerMsg::Fetch { id, method: meta.method, url: meta.url, headers: meta.headers };
-        protocol::write_frame(s.chan.as_mut().expect("checked above"), &msg, &body)
-            .map_err(|e| Throw::type_error(format!("the fetch channel to the parent failed: {e}")))?;
+        let msg = WorkerMsg::Fetch {
+            id,
+            method: meta.method,
+            url: meta.url,
+            headers: meta.headers,
+        };
+        protocol::write_frame(s.chan.as_mut().expect("checked above"), &msg, &body).map_err(
+            |e| Throw::type_error(format!("the fetch channel to the parent failed: {e}")),
+        )?;
         s.in_flight += 1;
         Ok(ctx.number(id as f64))
     });
@@ -514,7 +645,11 @@ fn install_host(ctx: &Context, host: &Value<'_>, state: &Rc<RefCell<State>>) {
         let get = |i: usize| args.get(i).map(|v| v.to_string_lossy()).unwrap_or_default();
         let mut s = st.borrow_mut();
         if s.outcome.is_none() {
-            s.outcome = Some(Outcome::Failed { name: get(0), message: get(1), stack: get(2) });
+            s.outcome = Some(Outcome::Failed {
+                name: get(0),
+                message: get(1),
+                stack: get(2),
+            });
         }
         Ok(ctx.undefined())
     });
@@ -530,20 +665,30 @@ pub struct Embedded {
 
 impl Embedded {
     pub fn new(grants: &crate::Grants) -> Result<Self, String> {
-        let prefixes = grants.canonical_read_prefixes().map_err(|e| e.to_string())?;
+        let prefixes = grants
+            .canonical_read_prefixes()
+            .map_err(|e| e.to_string())?;
         let state = Rc::new(RefCell::new(State {
             chan: None,
             next_id: 1,
             in_flight: 0,
             outcome: None,
-            env: grants.env_names.iter().map(|n| (n.clone(), std::env::var(n).ok())).collect(),
+            env: grants
+                .env_names
+                .iter()
+                .map(|n| (n.clone(), std::env::var(n).ok()))
+                .collect(),
             read_prefixes: prefixes,
         }));
         let ctx = Context::new()?;
         {
-            let host = ctx.eval("({})", "sugarbun:host").map_err(|e| e.to_string())?;
+            let host = ctx
+                .eval("({})", "sugarbun:host")
+                .map_err(|e| e.to_string())?;
             install_host(&ctx, &host, &state);
-            let prelude = ctx.eval(PRELUDE, "sugarbun:prelude").map_err(|e| format!("prelude: {e}"))?;
+            let prelude = ctx
+                .eval(PRELUDE, "sugarbun:prelude")
+                .map_err(|e| format!("prelude: {e}"))?;
             let api = prelude.call(&[host]).map_err(|e| format!("prelude: {e}"))?;
             ctx.global().set("__sugarbun_api_tmp", &api);
             ctx.eval(
@@ -563,16 +708,25 @@ impl Embedded {
         match self.ctx.eval(code, URL) {
             Ok(v) => {
                 let api = self.ctx.global().get("__sugarbun_api");
-                api.get("finishEval").call(&[v]).map_err(|e| e.to_string())?;
+                api.get("finishEval")
+                    .call(&[v])
+                    .map_err(|e| e.to_string())?;
             }
             Err(e) => fail_from_js_error(&self.state, e, URL),
         }
         match self.state.borrow_mut().outcome.take() {
             Some(Outcome::Done(json)) => Ok(json),
-            Some(Outcome::Failed { name, message, stack }) => {
-                Err(format_error(&name, &message, &stack, URL, None).trim_end().to_string())
-            }
-            None => Err("the value's promise did not settle (in-process eval has no fetch and no timers)".into()),
+            Some(Outcome::Failed {
+                name,
+                message,
+                stack,
+            }) => Err(format_error(&name, &message, &stack, URL, None)
+                .trim_end()
+                .to_string()),
+            None => Err(
+                "the value's promise did not settle (in-process eval has no fetch and no timers)"
+                    .into(),
+            ),
         }
     }
 }
@@ -580,7 +734,11 @@ impl Embedded {
 fn url_components(u: &url::Url) -> String {
     let port = u.port().map(|p| p.to_string()).unwrap_or_default();
     let hostname = u.host_str().unwrap_or("").to_string();
-    let host = if port.is_empty() { hostname.clone() } else { format!("{hostname}:{port}") };
+    let host = if port.is_empty() {
+        hostname.clone()
+    } else {
+        format!("{hostname}:{port}")
+    };
     serde_json::json!({
         "href": u.as_str(),
         "origin": u.origin().ascii_serialization(),
@@ -609,13 +767,32 @@ mod tests {
         assert_eq!(e.eval("1 + 1").unwrap(), "2");
         assert_eq!(e.eval("globalThis.k = 40; k + 2").unwrap(), "42");
         assert_eq!(e.eval("k").unwrap(), "40");
-        assert_eq!(e.eval("Promise.resolve({ a: [1] })").unwrap(), r#"{"a":[1]}"#);
-        assert_eq!(e.eval("sugarbun.env.get('SUGARBUN_TEST_UNSET_VAR')").unwrap(), "null");
+        assert_eq!(
+            e.eval("Promise.resolve({ a: [1] })").unwrap(),
+            r#"{"a":[1]}"#
+        );
+        assert_eq!(
+            e.eval("sugarbun.env.get('SUGARBUN_TEST_UNSET_VAR')")
+                .unwrap(),
+            "null"
+        );
         assert_eq!(e.eval("sugarbun.env.get('HOME')").unwrap(), "null");
-        assert!(e.eval("throw new RangeError('x')").unwrap_err().contains("RangeError: x"));
+        assert!(
+            e.eval("throw new RangeError('x')")
+                .unwrap_err()
+                .contains("RangeError: x")
+        );
         assert!(e.eval("undefined").unwrap_err().contains("undefined"));
-        assert!(e.eval("fetch('https://example.com').then(() => 1)").unwrap_err().contains("not available in the in-process engine"));
-        assert!(e.eval("new Promise(() => {})").unwrap_err().contains("did not settle"));
+        assert!(
+            e.eval("fetch('https://example.com').then(() => 1)")
+                .unwrap_err()
+                .contains("not available in the in-process engine")
+        );
+        assert!(
+            e.eval("new Promise(() => {})")
+                .unwrap_err()
+                .contains("did not settle")
+        );
         assert_eq!(e.eval("crypto.randomUUID().length").unwrap(), "36");
     }
 
@@ -623,7 +800,16 @@ mod tests {
     fn error_formatting_maps_through_source_maps() {
         let map = r#"{"version":3,"sources":["src/tool.ts"],"names":[],"mappings":";AAAA;AACA"}"#;
         let sm = sourcemap::SourceMap::from_slice(map.as_bytes()).unwrap();
-        let out = format_error("TypeError", "bad", "inner@sugarbun:bundle:3:1\n@sugarbun:prelude:10:2\n[native code]", "sugarbun:bundle", Some(&sm));
-        assert_eq!(out, "error: TypeError: bad\n    at inner (src/tool.ts:2:1)\n");
+        let out = format_error(
+            "TypeError",
+            "bad",
+            "inner@sugarbun:bundle:3:1\n@sugarbun:prelude:10:2\n[native code]",
+            "sugarbun:bundle",
+            Some(&sm),
+        );
+        assert_eq!(
+            out,
+            "error: TypeError: bad\n    at inner (src/tool.ts:2:1)\n"
+        );
     }
 }

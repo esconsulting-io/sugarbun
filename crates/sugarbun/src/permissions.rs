@@ -34,7 +34,11 @@ pub struct Limits {
 impl Default for Limits {
     /// 128 MiB, one CPU, 30 seconds.
     fn default() -> Self {
-        Limits { memory_mb: 128, cpus: 1, timeout: Duration::from_secs(30) }
+        Limits {
+            memory_mb: 128,
+            cpus: 1,
+            timeout: Duration::from_secs(30),
+        }
     }
 }
 
@@ -50,13 +54,19 @@ impl Grants {
                 "--allow-net takes exact hostnames only (no scheme, port, path, or wildcard): {raw:?}"
             )));
         }
-        if host.parse::<IpAddr>().is_ok() || host.trim_matches(['[', ']']).parse::<Ipv6Addr>().is_ok() {
-            return Err(Error::Usage(format!("--allow-net takes hostnames, not IP addresses: {raw:?}")));
+        if host.parse::<IpAddr>().is_ok()
+            || host.trim_matches(['[', ']']).parse::<Ipv6Addr>().is_ok()
+        {
+            return Err(Error::Usage(format!(
+                "--allow-net takes hostnames, not IP addresses: {raw:?}"
+            )));
         }
         let parsed = url::Host::parse(host)
             .map_err(|e| Error::Usage(format!("--allow-net: invalid hostname {raw:?}: {e}")))?;
         let url::Host::Domain(d) = parsed else {
-            return Err(Error::Usage(format!("--allow-net takes hostnames, not IP addresses: {raw:?}")));
+            return Err(Error::Usage(format!(
+                "--allow-net takes hostnames, not IP addresses: {raw:?}"
+            )));
         };
         if !self.net_hosts.contains(&d) {
             self.net_hosts.push(d);
@@ -67,7 +77,9 @@ impl Grants {
     pub fn add_env_name(&mut self, raw: &str) -> Result<(), Error> {
         let name = raw.trim();
         if name.is_empty() || name.contains('=') || name.contains('\0') {
-            return Err(Error::Usage(format!("--allow-env: invalid variable name {raw:?}")));
+            return Err(Error::Usage(format!(
+                "--allow-env: invalid variable name {raw:?}"
+            )));
         }
         if !self.env_names.iter().any(|n| n == name) {
             self.env_names.push(name.to_string());
@@ -86,7 +98,9 @@ impl Grants {
     /// Exact, case-insensitive hostname match.
     pub fn host_allowed(&self, host: &str) -> bool {
         let host = host.trim_end_matches('.').to_ascii_lowercase();
-        self.net_hosts.iter().any(|h| h.trim_end_matches('.') == host)
+        self.net_hosts
+            .iter()
+            .any(|h| h.trim_end_matches('.') == host)
     }
 
     /// Canonical absolute read prefixes. A prefix that does not exist is an error.
@@ -94,9 +108,8 @@ impl Grants {
         self.read_prefixes
             .iter()
             .map(|p| {
-                std::fs::canonicalize(p).map_err(|e| {
-                    Error::Usage(format!("--allow-read={}: {e}", p.display()))
-                })
+                std::fs::canonicalize(p)
+                    .map_err(|e| Error::Usage(format!("--allow-read={}: {e}", p.display())))
             })
             .collect()
     }
@@ -218,8 +231,19 @@ mod tests {
         assert!(!g.host_allowed("example.com"));
         assert!(!g.host_allowed("evil-api.example.com"));
         assert!(!g.host_allowed("api.example.com.evil.net"));
-        for bad in ["", "https://api.example.com", "*.example.com", "api.example.com:443", "1.2.3.4", "[::1]", "a/b"] {
-            assert!(g.clone().add_net_host(bad).is_err(), "{bad:?} should be refused");
+        for bad in [
+            "",
+            "https://api.example.com",
+            "*.example.com",
+            "api.example.com:443",
+            "1.2.3.4",
+            "[::1]",
+            "a/b",
+        ] {
+            assert!(
+                g.clone().add_net_host(bad).is_err(),
+                "{bad:?} should be refused"
+            );
         }
     }
 
@@ -228,7 +252,10 @@ mod tests {
         let g = Grants::default();
         assert!(!g.host_allowed("localhost"));
         assert!(g.env_names.is_empty());
-        assert_eq!(check_read("/etc/hostname", &[]), Err(ReadDenied::Denied("/etc/hostname".into())));
+        assert_eq!(
+            check_read("/etc/hostname", &[]),
+            Err(ReadDenied::Denied("/etc/hostname".into()))
+        );
     }
 
     #[test]
@@ -253,33 +280,92 @@ mod tests {
         std::os::unix::fs::symlink(&root, notes.join("up")).unwrap();
         let prefixes = vec![notes.clone()];
 
-        assert_eq!(check_read(notes.join("hello.txt").to_str().unwrap(), &prefixes).unwrap(), notes.join("hello.txt"));
+        assert_eq!(
+            check_read(notes.join("hello.txt").to_str().unwrap(), &prefixes).unwrap(),
+            notes.join("hello.txt")
+        );
         let dotdot = format!("{}/../secret.txt", notes.display());
-        assert!(matches!(check_read(&dotdot, &prefixes), Err(ReadDenied::Denied(_))));
-        assert!(matches!(check_read(notes.join("link.txt").to_str().unwrap(), &prefixes), Err(ReadDenied::Denied(_))));
-        assert!(matches!(check_read(notes.join("up/secret.txt").to_str().unwrap(), &prefixes), Err(ReadDenied::Denied(_))));
-        assert!(matches!(check_read(root.join("secret.txt").to_str().unwrap(), &prefixes), Err(ReadDenied::Denied(_))));
-        assert!(matches!(check_read(notes.join("missing.txt").to_str().unwrap(), &prefixes), Err(ReadDenied::NotFound(_))));
+        assert!(matches!(
+            check_read(&dotdot, &prefixes),
+            Err(ReadDenied::Denied(_))
+        ));
+        assert!(matches!(
+            check_read(notes.join("link.txt").to_str().unwrap(), &prefixes),
+            Err(ReadDenied::Denied(_))
+        ));
+        assert!(matches!(
+            check_read(notes.join("up/secret.txt").to_str().unwrap(), &prefixes),
+            Err(ReadDenied::Denied(_))
+        ));
+        assert!(matches!(
+            check_read(root.join("secret.txt").to_str().unwrap(), &prefixes),
+            Err(ReadDenied::Denied(_))
+        ));
+        assert!(matches!(
+            check_read(notes.join("missing.txt").to_str().unwrap(), &prefixes),
+            Err(ReadDenied::NotFound(_))
+        ));
         // A missing path outside the prefix does not say "not found".
-        assert!(matches!(check_read(root.join("missing.txt").to_str().unwrap(), &prefixes), Err(ReadDenied::Denied(_))));
+        assert!(matches!(
+            check_read(root.join("missing.txt").to_str().unwrap(), &prefixes),
+            Err(ReadDenied::Denied(_))
+        ));
         // A sibling whose name starts with the prefix is not under it.
         std::fs::create_dir(root.join("notes2")).unwrap();
         std::fs::write(root.join("notes2/x"), "x").unwrap();
-        assert!(matches!(check_read(root.join("notes2/x").to_str().unwrap(), &prefixes), Err(ReadDenied::Denied(_))));
+        assert!(matches!(
+            check_read(root.join("notes2/x").to_str().unwrap(), &prefixes),
+            Err(ReadDenied::Denied(_))
+        ));
     }
 
     #[test]
     fn forbidden_addresses() {
         for a in [
-            "127.0.0.1", "127.8.9.10", "0.0.0.0", "10.1.2.3", "172.16.0.1", "172.31.255.255", "192.168.1.1",
-            "169.254.169.254", "100.64.0.1", "100.100.100.200", "224.0.0.1", "255.255.255.255", "198.18.0.1",
-            "192.0.0.1", "240.0.0.1", "::1", "::", "fe80::1", "fd00:ec2::254", "fc00::1", "ff02::1",
-            "::ffff:127.0.0.1", "::ffff:169.254.169.254", "64:ff9b::a9fe:a9fe", "::127.0.0.1", "2001:db8::1",
+            "127.0.0.1",
+            "127.8.9.10",
+            "0.0.0.0",
+            "10.1.2.3",
+            "172.16.0.1",
+            "172.31.255.255",
+            "192.168.1.1",
+            "169.254.169.254",
+            "100.64.0.1",
+            "100.100.100.200",
+            "224.0.0.1",
+            "255.255.255.255",
+            "198.18.0.1",
+            "192.0.0.1",
+            "240.0.0.1",
+            "::1",
+            "::",
+            "fe80::1",
+            "fd00:ec2::254",
+            "fc00::1",
+            "ff02::1",
+            "::ffff:127.0.0.1",
+            "::ffff:169.254.169.254",
+            "64:ff9b::a9fe:a9fe",
+            "::127.0.0.1",
+            "2001:db8::1",
         ] {
-            assert!(is_forbidden_ip(a.parse().unwrap()), "{a} should be forbidden");
+            assert!(
+                is_forbidden_ip(a.parse().unwrap()),
+                "{a} should be forbidden"
+            );
         }
-        for a in ["93.184.215.14", "1.1.1.1", "172.32.0.1", "100.128.0.1", "2606:4700:4700::1111", "::ffff:8.8.8.8"] {
-            assert!(!is_forbidden_ip(a.parse().unwrap()), "{a} should be allowed");
+        for a in [
+            "93.184.215.14",
+            "1.1.1.1",
+            "172.32.0.1",
+            "100.128.0.1",
+            "2606:4700:4700::1111",
+            "::ffff:8.8.8.8",
+        ] {
+            assert!(
+                !is_forbidden_ip(a.parse().unwrap()),
+                "{a} should be allowed"
+            );
         }
     }
 }

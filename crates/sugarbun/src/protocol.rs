@@ -54,7 +54,12 @@ pub struct Init {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "t", rename_all = "lowercase")]
 pub enum WorkerMsg {
-    Fetch { id: u32, method: String, url: String, headers: Vec<(String, String)> },
+    Fetch {
+        id: u32,
+        method: String,
+        url: String,
+        headers: Vec<(String, String)>,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -68,7 +73,10 @@ pub enum ParentMsg {
         redirected: bool,
         headers: Vec<(String, String)>,
     },
-    Error { id: u32, message: String },
+    Error {
+        id: u32,
+        message: String,
+    },
 }
 
 #[derive(Debug)]
@@ -132,7 +140,9 @@ pub fn read_frame<R: Read, H: for<'de> Deserialize<'de>>(
     r.read_exact(&mut buf)?;
     let hlen = u32::from_be_bytes(buf[..4].try_into().unwrap()) as usize;
     if 4 + hlen > len {
-        return Err(FrameError::Malformed("header length past end of frame".into()));
+        return Err(FrameError::Malformed(
+            "header length past end of frame".into(),
+        ));
     }
     let header = serde_json::from_slice(&buf[4..4 + hlen])
         .map_err(|e| FrameError::Malformed(e.to_string()))?;
@@ -153,10 +163,14 @@ mod tests {
             headers: vec![("a".into(), "b".into())],
         };
         let bytes = encode(&msg, b"hello");
-        let (back, body): (WorkerMsg, Vec<u8>) =
-            read_frame(&mut &bytes[..], MAX_WORKER_FRAME).unwrap().unwrap();
+        let (back, body): (WorkerMsg, Vec<u8>) = read_frame(&mut &bytes[..], MAX_WORKER_FRAME)
+            .unwrap()
+            .unwrap();
         let WorkerMsg::Fetch { id, method, .. } = back;
-        assert_eq!((id, method.as_str(), body.as_slice()), (7, "POST", &b"hello"[..]));
+        assert_eq!(
+            (id, method.as_str(), body.as_slice()),
+            (7, "POST", &b"hello"[..])
+        );
     }
 
     #[test]

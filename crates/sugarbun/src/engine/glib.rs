@@ -183,7 +183,10 @@ unsafe extern "C" fn trampoline(
         let f = &*(user_data as *const HostFn);
         let ctx_ptr = sys::jsc_context_get_current();
         let ctx = ManuallyDrop::new(Context {
-            raw: RawContext { ptr: ctx_ptr, owned: false },
+            raw: RawContext {
+                ptr: ctx_ptr,
+                owned: false,
+            },
             _not_send: std::marker::PhantomData,
         });
         let ctx_ref: &Context = &ctx;
@@ -193,7 +196,10 @@ unsafe extern "C" fn trampoline(
             for i in 0..arr.len as usize {
                 let p = *arr.pdata.add(i) as *mut sys::JSCValue;
                 sys::g_object_ref(p.cast());
-                values.push(Value { raw: RawValue { ptr: p }, ctx: ctx_ref });
+                values.push(Value {
+                    raw: RawValue { ptr: p },
+                    ctx: ctx_ref,
+                });
             }
         }
         let outcome = catch_unwind(AssertUnwindSafe(|| f(ctx_ref, &values)));
@@ -325,7 +331,11 @@ pub fn get(v: &RawValue, name: &str) -> RawValue {
         let r = sys::jsc_value_object_get_property(v.ptr, n.as_ptr());
         let ctx = sys::jsc_value_get_context(v.ptr);
         let _ = take_exception(ctx);
-        if r.is_null() { own(sys::jsc_value_new_undefined(ctx)) } else { own(r) }
+        if r.is_null() {
+            own(sys::jsc_value_new_undefined(ctx))
+        } else {
+            own(r)
+        }
     }
 }
 
@@ -343,7 +353,11 @@ pub fn call(ctx: &RawContext, f: &RawValue, args: &[&RawValue]) -> Result<RawVal
         sys::jsc_value_function_callv(
             f.ptr,
             ptrs.len() as u32,
-            if ptrs.is_empty() { ptr::null_mut() } else { ptrs.as_mut_ptr() },
+            if ptrs.is_empty() {
+                ptr::null_mut()
+            } else {
+                ptrs.as_mut_ptr()
+            },
         )
     };
     if let Some(e) = take_exception(ctx.ptr) {

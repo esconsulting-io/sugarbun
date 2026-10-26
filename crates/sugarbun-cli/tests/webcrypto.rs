@@ -43,10 +43,16 @@ export default async function () {
   };
 }"#,
     );
-    assert_eq!(v["sha256"], "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    assert_eq!(
+        v["sha256"],
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    );
     assert_eq!(v["sha384"], "38b060a751ac9638");
     assert_eq!(v["sha512"], "ddaf35a193617aba");
-    assert_eq!(v["hmac"], "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843");
+    assert_eq!(
+        v["hmac"],
+        "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+    );
     assert_eq!(v["verified"], true);
     assert_eq!(v["tampered"], false);
 }
@@ -142,7 +148,10 @@ fn random_values_fill_in_place_and_differ() {
   return { same, differ: a.join() !== b.join(), nonzero: a.some(x => x !== 0), viewFilled: view.some(x => x !== 0), outside: new Uint8Array(view.buffer, 0, 8).every(x => x === 0) };
 }"#,
     );
-    assert_eq!(v, serde_json::json!({ "same": true, "differ": true, "nonzero": true, "viewFilled": true, "outside": true }));
+    assert_eq!(
+        v,
+        serde_json::json!({ "same": true, "differ": true, "nonzero": true, "viewFilled": true, "outside": true })
+    );
 }
 
 #[test]

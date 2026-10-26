@@ -93,7 +93,9 @@ thread_local! {
 }
 
 fn cstring(s: &str) -> *mut c_char {
-    CString::new(s.replace('\0', "\u{FFFD}")).unwrap().into_raw()
+    CString::new(s.replace('\0', "\u{FFFD}"))
+        .unwrap()
+        .into_raw()
 }
 
 fn set_error(out: *mut *mut c_char, msg: &str) {
@@ -107,7 +109,9 @@ unsafe fn str_arg<'a>(p: *const c_char) -> Result<&'a str, String> {
     if p.is_null() {
         return Err("NULL string argument".into());
     }
-    unsafe { CStr::from_ptr(p) }.to_str().map_err(|_| "argument is not UTF-8".into())
+    unsafe { CStr::from_ptr(p) }
+        .to_str()
+        .map_err(|_| "argument is not UTF-8".into())
 }
 
 unsafe fn list<'a>(p: *const *const c_char, n: usize) -> Result<Vec<&'a str>, String> {
@@ -127,7 +131,13 @@ unsafe fn grants_from(config: *const sugarbun_config) -> Result<Grants, (i32, St
     }
     let c = unsafe { &*config };
     if c.version != SUGARBUN_ABI_VERSION {
-        return Err((SUGARBUN_ERR_INVALID, format!("sugarbun_config.version {} != {SUGARBUN_ABI_VERSION}", c.version)));
+        return Err((
+            SUGARBUN_ERR_INVALID,
+            format!(
+                "sugarbun_config.version {} != {SUGARBUN_ABI_VERSION}",
+                c.version
+            ),
+        ));
     }
     let inv = |e: String| (SUGARBUN_ERR_INVALID, e);
     let usage = |e: Error| (e.exit_code(), e.to_string());
@@ -163,7 +173,9 @@ fn guard(error_out: *mut *mut c_char, f: impl FnOnce() -> Result<(), (i32, Strin
 
 fn find_worker(explicit: *const c_char) -> Result<PathBuf, (i32, String)> {
     if !explicit.is_null() {
-        return unsafe { str_arg(explicit) }.map(PathBuf::from).map_err(|e| (SUGARBUN_ERR_INVALID, e));
+        return unsafe { str_arg(explicit) }
+            .map(PathBuf::from)
+            .map_err(|e| (SUGARBUN_ERR_INVALID, e));
     }
     if let Some(p) = std::env::var_os("SUGARBUN_CLI") {
         return Ok(PathBuf::from(p));
@@ -174,7 +186,10 @@ fn find_worker(explicit: *const c_char) -> Result<PathBuf, (i32, String)> {
             return Ok(p);
         }
     }
-    Err((SUGARBUN_ERR_SANDBOX, "the sugarbun CLI was not found; set worker_path or SUGARBUN_CLI".into()))
+    Err((
+        SUGARBUN_ERR_SANDBOX,
+        "the sugarbun CLI was not found; set worker_path or SUGARBUN_CLI".into(),
+    ))
 }
 
 /// The ABI version this library was built with.
@@ -186,10 +201,11 @@ pub extern "C" fn sugarbun_abi_version() -> u32 {
 /// The sugarbun version string. Static; do not free.
 #[unsafe(no_mangle)]
 pub extern "C" fn sugarbun_version() -> *const c_char {
-    static V: &CStr = match CStr::from_bytes_with_nul(concat!(env!("CARGO_PKG_VERSION"), "\0").as_bytes()) {
-        Ok(v) => v,
-        Err(_) => panic!(),
-    };
+    static V: &CStr =
+        match CStr::from_bytes_with_nul(concat!(env!("CARGO_PKG_VERSION"), "\0").as_bytes()) {
+            Ok(v) => v,
+            Err(_) => panic!(),
+        };
     V.as_ptr()
 }
 
@@ -197,7 +213,12 @@ pub extern "C" fn sugarbun_version() -> *const c_char {
 /// sugarbun call on this thread. Do not free.
 #[unsafe(no_mangle)]
 pub extern "C" fn sugarbun_last_error() -> *const c_char {
-    LAST_ERROR.with(|e| e.borrow().as_ref().map(|c| c.as_ptr()).unwrap_or(ptr::null()))
+    LAST_ERROR.with(|e| {
+        e.borrow()
+            .as_ref()
+            .map(|c| c.as_ptr())
+            .unwrap_or(ptr::null())
+    })
 }
 
 /// Run a source file or a `.sugar` file in a sandboxed worker.
@@ -225,7 +246,13 @@ pub unsafe extern "C" fn sugarbun_run(
         if !limits.is_null() {
             let lim = unsafe { &*limits };
             if lim.version != SUGARBUN_ABI_VERSION {
-                return Err((SUGARBUN_ERR_INVALID, format!("sugarbun_limits.version {} != {SUGARBUN_ABI_VERSION}", lim.version)));
+                return Err((
+                    SUGARBUN_ERR_INVALID,
+                    format!(
+                        "sugarbun_limits.version {} != {SUGARBUN_ABI_VERSION}",
+                        lim.version
+                    ),
+                ));
             }
             if lim.memory_mb > 0 {
                 l.memory_mb = lim.memory_mb;
@@ -269,7 +296,8 @@ pub unsafe extern "C" fn sugarbun_bundle(
         }
         unsafe { *out = ptr::null_mut() };
         let entry = unsafe { str_arg(entry_path) }.map_err(|e| (SUGARBUN_ERR_INVALID, e))?;
-        let a = sugarbun::bundle(std::path::Path::new(entry)).map_err(|e| (e.exit_code(), e.to_string()))?;
+        let a = sugarbun::bundle(std::path::Path::new(entry))
+            .map_err(|e| (e.exit_code(), e.to_string()))?;
         let mut bytes = a.to_bytes().into_boxed_slice();
         let bytes_len = bytes.len();
         let bytes_ptr = bytes.as_mut_ptr();
@@ -281,7 +309,11 @@ pub unsafe extern "C" fn sugarbun_bundle(
             engine_target: cstring(&a.engine_target),
             hash: cstring(&a.hash),
             code: cstring(&a.code),
-            source_map: a.source_map.as_deref().map(cstring).unwrap_or(ptr::null_mut()),
+            source_map: a
+                .source_map
+                .as_deref()
+                .map(cstring)
+                .unwrap_or(ptr::null_mut()),
             bytes: bytes_ptr,
             bytes_len,
         });
@@ -296,7 +328,13 @@ pub unsafe extern "C" fn sugarbun_artifact_free(artifact: *mut sugarbun_artifact
         return;
     }
     let a = unsafe { Box::from_raw(artifact) };
-    for p in [a.sugarbun_version, a.engine_target, a.hash, a.code, a.source_map] {
+    for p in [
+        a.sugarbun_version,
+        a.engine_target,
+        a.hash,
+        a.code,
+        a.source_map,
+    ] {
         unsafe { sugarbun_string_free(p) };
     }
     if !a.bytes.is_null() {
@@ -314,7 +352,9 @@ pub unsafe extern "C" fn sugarbun_string_free(s: *mut c_char) {
 /// A trusted in-process engine with these grants. NULL on failure (see
 /// `sugarbun_last_error`).
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn sugarbun_engine_new(config: *const sugarbun_config) -> *mut sugarbun_engine {
+pub unsafe extern "C" fn sugarbun_engine_new(
+    config: *const sugarbun_config,
+) -> *mut sugarbun_engine {
     let mut result = ptr::null_mut();
     guard(ptr::null_mut(), || {
         let g = unsafe { grants_from(config) }?;
@@ -346,7 +386,10 @@ pub unsafe extern "C" fn sugarbun_eval(
         }
         unsafe { *json_out = ptr::null_mut() };
         let src = unsafe { str_arg(source) }.map_err(|e| (SUGARBUN_ERR_INVALID, e))?;
-        let json = unsafe { &*engine }.inner.eval(src).map_err(|e| (SUGARBUN_ERR_GUEST, e))?;
+        let json = unsafe { &*engine }
+            .inner
+            .eval(src)
+            .map_err(|e| (SUGARBUN_ERR_GUEST, e))?;
         unsafe { *json_out = cstring(&json) };
         Ok(())
     })

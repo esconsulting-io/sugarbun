@@ -26,7 +26,9 @@ use std::time::{Duration, Instant};
 
 use crate::permissions::{Grants, Limits};
 use crate::prepare::Diagnostic;
-use crate::protocol::{self, FrameError, Init, MAX_IN_FLIGHT, MAX_WORKER_FRAME, Mode, ParentMsg, WORKER_FD, WorkerMsg};
+use crate::protocol::{
+    self, FrameError, Init, MAX_IN_FLIGHT, MAX_WORKER_FRAME, Mode, ParentMsg, WORKER_FD, WorkerMsg,
+};
 use crate::{Error, LimitKind, Result, net, worker};
 
 /// What the worker evaluates.
@@ -95,7 +97,8 @@ fn worker_exe(config: &RunConfig) -> Result<PathBuf> {
     if let Some(p) = std::env::var_os("SUGARBUN_CLI") {
         return Ok(PathBuf::from(p));
     }
-    std::env::current_exe().map_err(|e| Error::Sandbox(format!("locating the sugarbun binary: {e}")))
+    std::env::current_exe()
+        .map_err(|e| Error::Sandbox(format!("locating the sugarbun binary: {e}")))
 }
 
 /// Writes that never raise `SIGPIPE`: a killed worker must not take the
@@ -109,7 +112,11 @@ impl Write for Channel {
         #[cfg(not(target_os = "linux"))]
         let flags = 0;
         let n = unsafe { libc::send(self.0.as_raw_fd(), buf.as_ptr().cast(), buf.len(), flags) };
-        if n < 0 { Err(io::Error::last_os_error()) } else { Ok(n as usize) }
+        if n < 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(n as usize)
+        }
     }
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
@@ -149,7 +156,11 @@ pub fn execute(
         return Err(Error::Usage("limits must be positive".into()));
     }
     let prefixes = grants.canonical_read_prefixes()?;
-    let env = grants.env_names.iter().map(|n| (n.clone(), std::env::var(n).ok())).collect();
+    let env = grants
+        .env_names
+        .iter()
+        .map(|n| (n.clone(), std::env::var(n).ok()))
+        .collect();
     let init = Init {
         mode: script.mode,
         code: script.code,
@@ -157,7 +168,10 @@ pub fn execute(
         source_map: script.source_map,
         args: args_json.map(str::to_string),
         env,
-        read_prefixes: prefixes.iter().map(|p| p.to_string_lossy().into_owned()).collect(),
+        read_prefixes: prefixes
+            .iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect(),
     };
     let agent = net::agent(grants).map_err(Error::Sandbox)?;
     let exe = worker_exe(config)?;
@@ -184,7 +198,10 @@ pub fn execute(
     #[cfg(target_os = "linux")]
     let parent_pid = unsafe { libc::getpid() };
     #[cfg(target_os = "macos")]
-    let (mem_bytes, cpu_secs) = (limits.memory_mb.saturating_mul(1024 * 1024), limits.timeout.as_secs().max(1) + 1);
+    let (mem_bytes, cpu_secs) = (
+        limits.memory_mb.saturating_mul(1024 * 1024),
+        limits.timeout.as_secs().max(1) + 1,
+    );
 
     // SAFETY: only async-signal-safe calls between fork and exec.
     unsafe {
@@ -196,13 +213,18 @@ pub fn execute(
             } else if libc::dup2(child_fd, WORKER_FD) < 0 {
                 return Err(io::Error::last_os_error());
             }
-            let zero = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+            let zero = libc::rlimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            };
             libc::setrlimit(libc::RLIMIT_CORE, &zero);
             #[cfg(target_os = "linux")]
             {
                 // A supervisor that is killed (a cancelled Python run, say)
                 // takes the worker with it.
-                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 || libc::getppid() != parent_pid {
+                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0
+                    || libc::getppid() != parent_pid
+                {
                     return Err(io::Error::other("the supervisor exited during startup"));
                 }
                 let fd = libc::open(procs.as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC);
@@ -218,11 +240,17 @@ pub fn execute(
             }
             #[cfg(target_os = "macos")]
             {
-                let mem = libc::rlimit { rlim_cur: mem_bytes, rlim_max: mem_bytes };
+                let mem = libc::rlimit {
+                    rlim_cur: mem_bytes,
+                    rlim_max: mem_bytes,
+                };
                 if libc::setrlimit(libc::RLIMIT_AS, &mem) != 0 {
                     return Err(io::Error::last_os_error());
                 }
-                let cpu = libc::rlimit { rlim_cur: cpu_secs, rlim_max: cpu_secs + 1 };
+                let cpu = libc::rlimit {
+                    rlim_cur: cpu_secs,
+                    rlim_max: cpu_secs + 1,
+                };
                 if libc::setrlimit(libc::RLIMIT_CPU, &cpu) != 0 {
                     return Err(io::Error::last_os_error());
                 }
@@ -261,9 +289,12 @@ pub fn execute(
         })
     });
 
-    let proxy_sock = parent_sock.try_clone().map_err(|e| Error::Sandbox(e.to_string()))?;
+    let proxy_sock = parent_sock
+        .try_clone()
+        .map_err(|e| Error::Sandbox(e.to_string()))?;
     let proxy_grants = grants.clone();
-    let proxy_thread = thread::spawn(move || serve(proxy_sock, init, proxy_grants, agent, deadline));
+    let proxy_thread =
+        thread::spawn(move || serve(proxy_sock, init, proxy_grants, agent, deadline));
 
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
@@ -271,7 +302,14 @@ pub fn execute(
             // Wait without reaping, so the pid (and its process group) stay
             // ours until the main thread has sent any kill.
             let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
-            let r = unsafe { libc::waitid(libc::P_PID, pid as libc::id_t, &mut info, libc::WEXITED | libc::WNOWAIT) };
+            let r = unsafe {
+                libc::waitid(
+                    libc::P_PID,
+                    pid as libc::id_t,
+                    &mut info,
+                    libc::WEXITED | libc::WNOWAIT,
+                )
+            };
             if r == 0 || io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
                 break;
             }
@@ -300,7 +338,9 @@ pub fn execute(
     std::mem::forget(child);
 
     let out = stdout_thread.join().unwrap_or_default();
-    let err_bytes = stderr_thread.map(|t| t.join().unwrap_or_default()).unwrap_or_default();
+    let err_bytes = stderr_thread
+        .map(|t| t.join().unwrap_or_default())
+        .unwrap_or_default();
     let _ = proxy_thread.join();
 
     #[cfg(target_os = "linux")]
@@ -339,10 +379,17 @@ pub fn execute(
     match libc::WEXITSTATUS(status) {
         worker::EXIT_OK => {
             if serde_json::from_slice::<serde::de::IgnoredAny>(&out).is_err() {
-                return Err(Error::Sandbox("the worker exited 0 without a complete JSON value".into()));
+                return Err(Error::Sandbox(
+                    "the worker exited 0 without a complete JSON value".into(),
+                ));
             }
-            let value_json = String::from_utf8(out).map_err(|_| Error::Sandbox("worker output is not UTF-8".into()))?;
-            Ok(RunOutput { value_json, stderr: err_bytes, stats })
+            let value_json = String::from_utf8(out)
+                .map_err(|_| Error::Sandbox("worker output is not UTF-8".into()))?;
+            Ok(RunOutput {
+                value_json,
+                stderr: err_bytes,
+                stats,
+            })
         }
         worker::EXIT_GUEST => Err(Error::Guest(match config.stderr {
             StderrMode::Capture => captured(),
@@ -352,13 +399,17 @@ pub fn execute(
             StderrMode::Capture => captured(),
             StderrMode::Inherit => "the worker hit an internal error".into(),
         })),
-        code => Err(Error::Sandbox(format!("the worker exited with status {code}"))),
+        code => Err(Error::Sandbox(format!(
+            "the worker exited with status {code}"
+        ))),
     }
 }
 
 /// Send the script, then answer `fetch` frames until the worker goes away.
 fn serve(sock: UnixStream, init: Init, grants: Grants, agent: ureq::Agent, deadline: Instant) {
-    let Ok(write_half) = sock.try_clone() else { return };
+    let Ok(write_half) = sock.try_clone() else {
+        return;
+    };
     let writer = Arc::new(Mutex::new(Channel(write_half)));
     if protocol::write_frame(&mut *writer.lock().unwrap(), &init, &[]).is_err() {
         return;
@@ -371,16 +422,33 @@ fn serve(sock: UnixStream, init: Init, grants: Grants, agent: ureq::Agent, deadl
         let frame: std::result::Result<Option<(WorkerMsg, Vec<u8>)>, FrameError> =
             protocol::read_frame(&mut reader, MAX_WORKER_FRAME);
         match frame {
-            Ok(Some((WorkerMsg::Fetch { id, method, url, headers }, body))) => {
+            Ok(Some((
+                WorkerMsg::Fetch {
+                    id,
+                    method,
+                    url,
+                    headers,
+                },
+                body,
+            ))) => {
                 if in_flight.load(Ordering::SeqCst) >= MAX_IN_FLIGHT {
-                    let msg = ParentMsg::Error { id, message: format!("at most {MAX_IN_FLIGHT} fetch calls may be in flight") };
+                    let msg = ParentMsg::Error {
+                        id,
+                        message: format!("at most {MAX_IN_FLIGHT} fetch calls may be in flight"),
+                    };
                     let _ = protocol::write_frame(&mut *writer.lock().unwrap(), &msg, &[]);
                     continue;
                 }
                 in_flight.fetch_add(1, Ordering::SeqCst);
-                let (writer, in_flight, grants, agent) = (writer.clone(), in_flight.clone(), grants.clone(), agent.clone());
+                let (writer, in_flight, grants, agent) = (
+                    writer.clone(),
+                    in_flight.clone(),
+                    grants.clone(),
+                    agent.clone(),
+                );
                 thread::spawn(move || {
-                    let res = net::perform(&agent, &grants, &method, &url, &headers, body, deadline);
+                    let res =
+                        net::perform(&agent, &grants, &method, &url, &headers, body, deadline);
                     in_flight.fetch_sub(1, Ordering::SeqCst);
                     let mut w = writer.lock().unwrap();
                     let _ = match res {
@@ -396,7 +464,9 @@ fn serve(sock: UnixStream, init: Init, grants: Grants, agent: ureq::Agent, deadl
                             },
                             &r.body,
                         ),
-                        Err(message) => protocol::write_frame(&mut *w, &ParentMsg::Error { id, message }, &[]),
+                        Err(message) => {
+                            protocol::write_frame(&mut *w, &ParentMsg::Error { id, message }, &[])
+                        }
                     };
                 });
             }

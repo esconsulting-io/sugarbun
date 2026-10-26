@@ -12,7 +12,9 @@ fn main() {
                 .probe("javascriptcoregtk-6.0")
                 .is_err()
             {
-                println!("cargo:warning=pkg-config could not find javascriptcoregtk-6.0; linking by name");
+                println!(
+                    "cargo:warning=pkg-config could not find javascriptcoregtk-6.0; linking by name"
+                );
                 println!("cargo:rustc-link-lib=dylib=javascriptcoregtk-6.0");
                 println!("cargo:rustc-link-lib=dylib=gobject-2.0");
                 println!("cargo:rustc-link-lib=dylib=glib-2.0");

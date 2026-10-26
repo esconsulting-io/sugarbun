@@ -23,7 +23,9 @@ fn spawn_and_wait(py: Python<'_>, cli: &str, argv: &[String]) -> PyResult<(i32, 
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|e| PyFileNotFoundError::new_err(format!("could not start the sugarbun CLI {cli:?}: {e}")))?;
+        .map_err(|e| {
+            PyFileNotFoundError::new_err(format!("could not start the sugarbun CLI {cli:?}: {e}"))
+        })?;
     let mut out = child.stdout.take().unwrap();
     let mut err = child.stderr.take().unwrap();
     let t_out = std::thread::spawn(move || {
@@ -42,7 +44,9 @@ fn spawn_and_wait(py: Python<'_>, cli: &str, argv: &[String]) -> PyResult<(i32, 
             loop {
                 match child.try_wait() {
                     Ok(Some(s)) => return Ok(Some(s)),
-                    Ok(None) if std::time::Instant::now() < deadline => std::thread::sleep(Duration::from_millis(1)),
+                    Ok(None) if std::time::Instant::now() < deadline => {
+                        std::thread::sleep(Duration::from_millis(1))
+                    }
                     Ok(None) => return Ok(None),
                     Err(e) => return Err(e),
                 }
@@ -61,7 +65,9 @@ fn spawn_and_wait(py: Python<'_>, cli: &str, argv: &[String]) -> PyResult<(i32, 
     let stdout = t_out.join().unwrap_or_default();
     let stderr = t_err.join().unwrap_or_default();
     use std::os::unix::process::ExitStatusExt;
-    let code = status.code().unwrap_or_else(|| 128 + status.signal().unwrap_or(0));
+    let code = status
+        .code()
+        .unwrap_or_else(|| 128 + status.signal().unwrap_or(0));
     Ok((code, stdout, stderr))
 }
 
@@ -83,7 +89,11 @@ fn run(
     cpu: u32,
 ) -> PyResult<(i32, String, String)> {
     let mut argv = vec!["run".to_string(), path.to_string_lossy().into_owned()];
-    for (flag, items) in [("--allow-net", &allow_net), ("--allow-env", &allow_env), ("--allow-read", &allow_read)] {
+    for (flag, items) in [
+        ("--allow-net", &allow_net),
+        ("--allow-env", &allow_env),
+        ("--allow-read", &allow_read),
+    ] {
         if !items.is_empty() {
             argv.push(format!("{flag}={}", items.join(",")));
         }
@@ -98,20 +108,36 @@ fn run(
     argv.push(format!("--memory-mb={memory_mb}"));
     argv.push(format!("--cpu={cpu}"));
     let (code, out, err) = spawn_and_wait(py, cli, &argv)?;
-    Ok((code, String::from_utf8_lossy(&out).into_owned(), String::from_utf8_lossy(&err).into_owned()))
+    Ok((
+        code,
+        String::from_utf8_lossy(&out).into_owned(),
+        String::from_utf8_lossy(&err).into_owned(),
+    ))
 }
 
 /// Run the CLI's `bundle` command. Returns (exit_code, artifact dict or None, stderr).
 #[pyfunction]
-fn bundle<'py>(py: Python<'py>, cli: &str, entry: PathBuf) -> PyResult<(i32, Option<Bound<'py, PyDict>>, String)> {
-    let argv = vec!["bundle".to_string(), entry.to_string_lossy().into_owned(), "-o".into(), "-".into()];
+fn bundle<'py>(
+    py: Python<'py>,
+    cli: &str,
+    entry: PathBuf,
+) -> PyResult<(i32, Option<Bound<'py, PyDict>>, String)> {
+    let argv = vec![
+        "bundle".to_string(),
+        entry.to_string_lossy().into_owned(),
+        "-o".into(),
+        "-".into(),
+    ];
     let (code, out, err) = spawn_and_wait(py, cli, &argv)?;
     let stderr = String::from_utf8_lossy(&err).into_owned();
     if code != 0 {
         return Ok((code, None, stderr));
     }
-    let v: serde_json::Value = serde_json::from_slice(&out)
-        .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(format!("bundle output is not a .sugar file: {e}")))?;
+    let v: serde_json::Value = serde_json::from_slice(&out).map_err(|e| {
+        pyo3::exceptions::PyRuntimeError::new_err(format!(
+            "bundle output is not a .sugar file: {e}"
+        ))
+    })?;
     let d = PyDict::new(py);
     d.set_item("hash", format!("{:x}", Sha256::digest(&out)))?;
     d.set_item("format", v["format"].as_u64())?;
@@ -148,10 +174,12 @@ mod context {
         fn new(allow_env: Vec<String>, allow_read: Vec<String>) -> PyResult<Self> {
             let mut g = sugarbun::Grants::default();
             for n in &allow_env {
-                g.add_env_name(n).map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+                g.add_env_name(n)
+                    .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
             }
             for p in &allow_read {
-                g.add_read_prefix(p).map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+                g.add_read_prefix(p)
+                    .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
             }
             let inner = sugarbun::worker::Embedded::new(&g).map_err(PyRuntimeError::new_err)?;
             Ok(Context { inner })

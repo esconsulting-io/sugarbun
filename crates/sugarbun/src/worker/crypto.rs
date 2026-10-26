@@ -32,7 +32,14 @@ pub fn random_uuid() -> String {
     b[6] = (b[6] & 0x0f) | 0x40;
     b[8] = (b[8] & 0x3f) | 0x80;
     let h: String = b.iter().map(|x| format!("{x:02x}")).collect();
-    format!("{}-{}-{}-{}-{}", &h[0..8], &h[8..12], &h[12..16], &h[16..20], &h[20..32])
+    format!(
+        "{}-{}-{}-{}-{}",
+        &h[0..8],
+        &h[8..12],
+        &h[12..16],
+        &h[16..20],
+        &h[20..32]
+    )
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -48,7 +55,9 @@ impl Hash {
             "SHA-256" => Ok(Hash::Sha256),
             "SHA-384" => Ok(Hash::Sha384),
             "SHA-512" => Ok(Hash::Sha512),
-            _ => Err(CryptoError::NotSupported(format!("hash {name:?} is not supported (SHA-256, SHA-384, SHA-512)"))),
+            _ => Err(CryptoError::NotSupported(format!(
+                "hash {name:?} is not supported (SHA-256, SHA-384, SHA-512)"
+            ))),
         }
     }
 
@@ -106,12 +115,23 @@ pub fn hmac_verify(hash: Hash, key: &[u8], sig: &[u8], data: &[u8]) -> CResult<b
     })
 }
 
-pub fn aes_gcm(encrypt: bool, key: &[u8], iv: &[u8], data: &[u8], aad: &[u8], tag_bits: u32) -> CResult<Vec<u8>> {
+pub fn aes_gcm(
+    encrypt: bool,
+    key: &[u8],
+    iv: &[u8],
+    data: &[u8],
+    aad: &[u8],
+    tag_bits: u32,
+) -> CResult<Vec<u8>> {
     if tag_bits != 128 {
-        return Err(CryptoError::NotSupported("AES-GCM tagLength other than 128 is not supported".into()));
+        return Err(CryptoError::NotSupported(
+            "AES-GCM tagLength other than 128 is not supported".into(),
+        ));
     }
     if iv.len() != 12 {
-        return Err(CryptoError::NotSupported("AES-GCM iv must be 12 bytes".into()));
+        return Err(CryptoError::NotSupported(
+            "AES-GCM iv must be 12 bytes".into(),
+        ));
     }
     let nonce_arr: [u8; 12] = iv.try_into().expect("length checked above");
     let nonce = &Nonce::from(nonce_arr);
@@ -119,16 +139,37 @@ pub fn aes_gcm(encrypt: bool, key: &[u8], iv: &[u8], data: &[u8], aad: &[u8], ta
     let res = match key.len() {
         16 => {
             let c = Aes128Gcm::new_from_slice(key).map_err(|e| CryptoError::Data(e.to_string()))?;
-            if encrypt { c.encrypt_in_place(nonce, aad, &mut buf) } else { c.decrypt_in_place(nonce, aad, &mut buf) }
+            if encrypt {
+                c.encrypt_in_place(nonce, aad, &mut buf)
+            } else {
+                c.decrypt_in_place(nonce, aad, &mut buf)
+            }
         }
         32 => {
             let c = Aes256Gcm::new_from_slice(key).map_err(|e| CryptoError::Data(e.to_string()))?;
-            if encrypt { c.encrypt_in_place(nonce, aad, &mut buf) } else { c.decrypt_in_place(nonce, aad, &mut buf) }
+            if encrypt {
+                c.encrypt_in_place(nonce, aad, &mut buf)
+            } else {
+                c.decrypt_in_place(nonce, aad, &mut buf)
+            }
         }
         24 => return Err(CryptoError::NotSupported("AES-192 is not supported".into())),
-        n => return Err(CryptoError::Data(format!("AES key must be 16 or 32 bytes, got {n}"))),
+        n => {
+            return Err(CryptoError::Data(format!(
+                "AES key must be 16 or 32 bytes, got {n}"
+            )));
+        }
     };
-    res.map_err(|_| CryptoError::Operation(if encrypt { "encryption failed" } else { "decryption failed" }.into()))?;
+    res.map_err(|_| {
+        CryptoError::Operation(
+            if encrypt {
+                "encryption failed"
+            } else {
+                "decryption failed"
+            }
+            .into(),
+        )
+    })?;
     Ok(buf)
 }
 
@@ -137,20 +178,30 @@ pub fn ecdsa_generate() -> (Vec<u8>, Vec<u8>) {
     loop {
         let bytes = random_bytes(32);
         if let Ok(sk) = SigningKey::from_slice(&bytes) {
-            let pk = sk.verifying_key().to_encoded_point(false).as_bytes().to_vec();
+            let pk = sk
+                .verifying_key()
+                .to_encoded_point(false)
+                .as_bytes()
+                .to_vec();
             return (bytes, pk);
         }
     }
 }
 
 pub fn ecdsa_public(private: &[u8]) -> CResult<Vec<u8>> {
-    let sk = SigningKey::from_slice(private).map_err(|_| CryptoError::Data("invalid P-256 private key".into()))?;
-    Ok(sk.verifying_key().to_encoded_point(false).as_bytes().to_vec())
+    let sk = SigningKey::from_slice(private)
+        .map_err(|_| CryptoError::Data("invalid P-256 private key".into()))?;
+    Ok(sk
+        .verifying_key()
+        .to_encoded_point(false)
+        .as_bytes()
+        .to_vec())
 }
 
 /// Raw `r || s`, 64 bytes, as WebCrypto returns it.
 pub fn ecdsa_sign(hash: Hash, private: &[u8], data: &[u8]) -> CResult<Vec<u8>> {
-    let sk = SigningKey::from_slice(private).map_err(|_| CryptoError::Data("invalid P-256 private key".into()))?;
+    let sk = SigningKey::from_slice(private)
+        .map_err(|_| CryptoError::Data("invalid P-256 private key".into()))?;
     let sig: Signature = sk
         .sign_prehash(&digest(hash, data))
         .map_err(|e| CryptoError::Operation(e.to_string()))?;
@@ -158,28 +209,42 @@ pub fn ecdsa_sign(hash: Hash, private: &[u8], data: &[u8]) -> CResult<Vec<u8>> {
 }
 
 pub fn ecdsa_verify(hash: Hash, public: &[u8], sig: &[u8], data: &[u8]) -> CResult<bool> {
-    let vk = VerifyingKey::from_sec1_bytes(public).map_err(|_| CryptoError::Data("invalid P-256 public key".into()))?;
-    let Ok(sig) = Signature::from_slice(sig) else { return Ok(false) };
+    let vk = VerifyingKey::from_sec1_bytes(public)
+        .map_err(|_| CryptoError::Data("invalid P-256 public key".into()))?;
+    let Ok(sig) = Signature::from_slice(sig) else {
+        return Ok(false);
+    };
     Ok(vk.verify_prehash(&digest(hash, data), &sig).is_ok())
 }
 
 pub fn ec_public_to_spki(public: &[u8]) -> CResult<Vec<u8>> {
-    let vk = VerifyingKey::from_sec1_bytes(public).map_err(|_| CryptoError::Data("invalid P-256 public key".into()))?;
-    Ok(vk.to_public_key_der().map_err(|e| CryptoError::Operation(e.to_string()))?.into_vec())
+    let vk = VerifyingKey::from_sec1_bytes(public)
+        .map_err(|_| CryptoError::Data("invalid P-256 public key".into()))?;
+    Ok(vk
+        .to_public_key_der()
+        .map_err(|e| CryptoError::Operation(e.to_string()))?
+        .into_vec())
 }
 
 pub fn ec_public_from_spki(der: &[u8]) -> CResult<Vec<u8>> {
-    let vk = VerifyingKey::from_public_key_der(der).map_err(|_| CryptoError::Data("invalid P-256 SPKI".into()))?;
+    let vk = VerifyingKey::from_public_key_der(der)
+        .map_err(|_| CryptoError::Data("invalid P-256 SPKI".into()))?;
     Ok(vk.to_encoded_point(false).as_bytes().to_vec())
 }
 
 pub fn ec_private_to_pkcs8(private: &[u8]) -> CResult<Vec<u8>> {
-    let sk = SigningKey::from_slice(private).map_err(|_| CryptoError::Data("invalid P-256 private key".into()))?;
-    Ok(sk.to_pkcs8_der().map_err(|e| CryptoError::Operation(e.to_string()))?.as_bytes().to_vec())
+    let sk = SigningKey::from_slice(private)
+        .map_err(|_| CryptoError::Data("invalid P-256 private key".into()))?;
+    Ok(sk
+        .to_pkcs8_der()
+        .map_err(|e| CryptoError::Operation(e.to_string()))?
+        .as_bytes()
+        .to_vec())
 }
 
 pub fn ec_private_from_pkcs8(der: &[u8]) -> CResult<Vec<u8>> {
-    let sk = SigningKey::from_pkcs8_der(der).map_err(|_| CryptoError::Data("invalid P-256 PKCS#8".into()))?;
+    let sk = SigningKey::from_pkcs8_der(der)
+        .map_err(|_| CryptoError::Data("invalid P-256 PKCS#8".into()))?;
     Ok(sk.to_bytes().to_vec())
 }
 
@@ -206,7 +271,10 @@ mod tests {
     #[test]
     fn hmac_rfc4231_case2() {
         let mac = hmac_sign(Hash::Sha256, b"Jefe", b"what do ya want for nothing?").unwrap();
-        assert_eq!(hex(&mac), "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843");
+        assert_eq!(
+            hex(&mac),
+            "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+        );
         assert!(hmac_verify(Hash::Sha256, b"Jefe", &mac, b"what do ya want for nothing?").unwrap());
         assert!(!hmac_verify(Hash::Sha256, b"Jefe", &mac, b"tampered").unwrap());
     }
@@ -217,11 +285,20 @@ mod tests {
         let iv = random_bytes(12);
         let ct = aes_gcm(true, &key, &iv, b"secret", b"aad", 128).unwrap();
         assert_eq!(ct.len(), 6 + 16);
-        assert_eq!(aes_gcm(false, &key, &iv, &ct, b"aad", 128).unwrap(), b"secret");
+        assert_eq!(
+            aes_gcm(false, &key, &iv, &ct, b"aad", 128).unwrap(),
+            b"secret"
+        );
         let mut bad = ct.clone();
         bad[0] ^= 1;
-        assert!(matches!(aes_gcm(false, &key, &iv, &bad, b"aad", 128), Err(CryptoError::Operation(_))));
-        assert!(matches!(aes_gcm(true, &key[..24], &iv, b"x", b"", 128), Err(CryptoError::NotSupported(_))));
+        assert!(matches!(
+            aes_gcm(false, &key, &iv, &bad, b"aad", 128),
+            Err(CryptoError::Operation(_))
+        ));
+        assert!(matches!(
+            aes_gcm(true, &key[..24], &iv, b"x", b"", 128),
+            Err(CryptoError::NotSupported(_))
+        ));
     }
 
     #[test]
@@ -232,8 +309,14 @@ mod tests {
         assert_eq!(sig.len(), 64);
         assert!(ecdsa_verify(Hash::Sha256, &pk, &sig, b"msg").unwrap());
         assert!(!ecdsa_verify(Hash::Sha256, &pk, &sig, b"other").unwrap());
-        assert_eq!(ec_public_from_spki(&ec_public_to_spki(&pk).unwrap()).unwrap(), pk);
-        assert_eq!(ec_private_from_pkcs8(&ec_private_to_pkcs8(&sk).unwrap()).unwrap(), sk);
+        assert_eq!(
+            ec_public_from_spki(&ec_public_to_spki(&pk).unwrap()).unwrap(),
+            pk
+        );
+        assert_eq!(
+            ec_private_from_pkcs8(&ec_private_to_pkcs8(&sk).unwrap()).unwrap(),
+            sk
+        );
         assert_eq!(ecdsa_public(&sk).unwrap(), pk);
     }
 

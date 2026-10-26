@@ -6,11 +6,18 @@ use common::*;
 #[test]
 fn infinite_loop_is_killed_at_the_deadline() {
     let t = Tool::new();
-    t.file("loop.js", "export default function () { console.log('spinning'); for (;;) {} }");
+    t.file(
+        "loop.js",
+        "export default function () { console.log('spinning'); for (;;) {} }",
+    );
     let r = t.run(&["run", "loop.js", "--timeout-s=1"]);
     r.fails_with(4, "wall-clock limit");
     assert!(r.stderr.contains("spinning"));
-    assert!(r.elapsed.as_secs_f64() >= 1.0 && r.elapsed.as_secs_f64() < 3.0, "took {:?}", r.elapsed);
+    assert!(
+        r.elapsed.as_secs_f64() >= 1.0 && r.elapsed.as_secs_f64() < 3.0,
+        "took {:?}",
+        r.elapsed
+    );
 }
 
 #[test]
@@ -26,17 +33,23 @@ fn fractional_timeout() {
 fn top_level_loop_is_killed_too() {
     let t = Tool::new();
     // An empty `while (true) {}` is dropped by the bundler's tree shaking.
-    t.file("tl.js", "let n = 0;\nwhile (true) { n++; globalThis.n = n; }\nexport default () => n;");
-    t.run(&["run", "tl.js", "--timeout-s=1"]).fails_with(4, "wall-clock limit");
+    t.file(
+        "tl.js",
+        "let n = 0;\nwhile (true) { n++; globalThis.n = n; }\nexport default () => n;",
+    );
+    t.run(&["run", "tl.js", "--timeout-s=1"])
+        .fails_with(4, "wall-clock limit");
 }
 
 #[test]
 fn eval_is_capped() {
     let t = Tool::new();
-    t.run(&["eval", "for(;;){}", "--timeout-s=0.5"]).fails_with(4, "wall-clock limit");
+    t.run(&["eval", "for(;;){}", "--timeout-s=0.5"])
+        .fails_with(4, "wall-clock limit");
 }
 
 #[test]
+#[cfg(target_os = "linux")]
 fn memory_bomb_is_killed_by_the_cgroup() {
     let t = Tool::new();
     t.file("mem.js", "export default function () { const a = []; for (;;) a.push(new Array(1e5).fill(Math.random())); }");
@@ -46,6 +59,7 @@ fn memory_bomb_is_killed_by_the_cgroup() {
 }
 
 #[test]
+#[cfg(target_os = "linux")]
 fn string_bomb_is_killed_by_the_cgroup() {
     let t = Tool::new();
     t.file("s.js", "export default function () { let s = 'x'; const keep = []; for (;;) { s = s + s; keep.push(s + '!'); } }");
@@ -58,7 +72,10 @@ fn string_bomb_is_killed_by_the_cgroup() {
 #[test]
 fn small_work_fits_under_a_small_cap() {
     let t = Tool::new();
-    t.file("ok.js", "export default () => Array.from({ length: 1000 }, (_, i) => i).reduce((a, b) => a + b)");
+    t.file(
+        "ok.js",
+        "export default () => Array.from({ length: 1000 }, (_, i) => i).reduce((a, b) => a + b)",
+    );
     assert_eq!(t.run(&["run", "ok.js", "--memory-mb=48"]).ok(), "499500");
 }
 
@@ -72,6 +89,7 @@ fn never_settling_promise_fails_instead_of_hanging() {
 }
 
 #[test]
+#[cfg(target_os = "linux")]
 fn cgroup_is_cleaned_up() {
     let t = Tool::new();
     t.file("ok.js", "export default () => 1");
@@ -86,7 +104,11 @@ fn cgroup_is_cleaned_up() {
         .map(|e| e.file_name().to_string_lossy().into_owned())
         .filter(|n| n.starts_with("run-"))
         .filter(|n| {
-            let pid: u32 = n.split('-').nth(1).and_then(|p| p.parse().ok()).unwrap_or(0);
+            let pid: u32 = n
+                .split('-')
+                .nth(1)
+                .and_then(|p| p.parse().ok())
+                .unwrap_or(0);
             !std::path::Path::new(&format!("/proc/{pid}")).exists()
         })
         .collect();
@@ -94,6 +116,7 @@ fn cgroup_is_cleaned_up() {
 }
 
 #[test]
+#[cfg(target_os = "linux")]
 fn no_cgroup_fails_closed() {
     let t = Tool::new();
     t.file("ok.js", "export default () => 1");
@@ -109,6 +132,7 @@ fn no_cgroup_fails_closed() {
 }
 
 #[test]
+#[cfg(target_os = "linux")]
 fn unusable_cgroup_fails_closed() {
     let t = Tool::new();
     t.file("ok.js", "export default () => 1");

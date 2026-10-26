@@ -99,7 +99,11 @@ fn get_prop(ctx: sys::JSContextRef, obj: sys::JSValueRef, name: &str) -> sys::JS
         let o = sys::JSValueToObject(ctx, obj, &mut exc);
         let n = JsStr::new(name);
         let r = sys::JSObjectGetProperty(ctx, o, n.0, &mut exc);
-        if r.is_null() || !exc.is_null() { sys::JSValueMakeUndefined(ctx) } else { r }
+        if r.is_null() || !exc.is_null() {
+            sys::JSValueMakeUndefined(ctx)
+        } else {
+            r
+        }
     }
 }
 
@@ -125,9 +129,19 @@ fn exception_to_error(ctx: sys::JSContextRef, exc: sys::JSValueRef) -> JsError {
         };
         let s = |name: &str| {
             let v = get_prop(ctx, exc, name);
-            if sys::JSValueIsUndefined(ctx, v) { String::new() } else { value_to_string(ctx, v) }
+            if sys::JSValueIsUndefined(ctx, v) {
+                String::new()
+            } else {
+                value_to_string(ctx, v)
+            }
         };
-        JsError { name: s("name"), message: s("message"), line: num("line"), column: num("column"), stack: s("stack") }
+        JsError {
+            name: s("name"),
+            message: s("message"),
+            line: num("line"),
+            column: num("column"),
+            stack: s("stack"),
+        }
     }
 }
 
@@ -135,7 +149,8 @@ pub fn eval(ctx: &RawContext, code: &str, source_url: &str) -> Result<RawValue, 
     let script = JsStr::new(code);
     let url = JsStr::new(source_url);
     let mut exc: sys::JSValueRef = ptr::null();
-    let v = unsafe { sys::JSEvaluateScript(ctx.ctx, script.0, ptr::null_mut(), url.0, 1, &mut exc) };
+    let v =
+        unsafe { sys::JSEvaluateScript(ctx.ctx, script.0, ptr::null_mut(), url.0, 1, &mut exc) };
     if !exc.is_null() {
         return Err(exception_to_error(ctx.ctx, exc));
     }
@@ -143,7 +158,8 @@ pub fn eval(ctx: &RawContext, code: &str, source_url: &str) -> Result<RawValue, 
 }
 
 pub fn global(ctx: &RawContext) -> RawValue {
-    own(ctx.ctx, unsafe { sys::JSContextGetGlobalObject(ctx.ctx) } as sys::JSValueRef)
+    own(ctx.ctx, unsafe { sys::JSContextGetGlobalObject(ctx.ctx) }
+        as sys::JSValueRef)
 }
 
 pub fn undefined(ctx: &RawContext) -> RawValue {
@@ -185,7 +201,12 @@ pub fn from_json(ctx: &RawContext, json: &str) -> Result<RawValue, JsError> {
 pub fn bytes(ctx: &RawContext, data: &[u8]) -> Result<RawValue, JsError> {
     unsafe {
         let mut exc: sys::JSValueRef = ptr::null();
-        let o = sys::JSObjectMakeTypedArray(ctx.ctx, sys::kJSTypedArrayTypeUint8Array, data.len(), &mut exc);
+        let o = sys::JSObjectMakeTypedArray(
+            ctx.ctx,
+            sys::kJSTypedArrayTypeUint8Array,
+            data.len(),
+            &mut exc,
+        );
         if !exc.is_null() || o.is_null() {
             return Err(exception_to_error(ctx.ctx, exc));
         }
@@ -271,13 +292,19 @@ unsafe extern "C" fn trampoline(
         let f = &*(sys::JSObjectGetPrivate(function) as *const HostFn);
         let global_ctx = sys::JSContextGetGlobalContext(ctx);
         let context = ManuallyDrop::new(Context {
-            raw: RawContext { ctx: global_ctx, owned: false },
+            raw: RawContext {
+                ctx: global_ctx,
+                owned: false,
+            },
             _not_send: std::marker::PhantomData,
         });
         let cref: &Context = &context;
         let mut values = Vec::with_capacity(argc);
         for i in 0..argc {
-            values.push(Value { raw: own(global_ctx, *argv.add(i)), ctx: cref });
+            values.push(Value {
+                raw: own(global_ctx, *argv.add(i)),
+                ctx: cref,
+            });
         }
         let outcome = catch_unwind(AssertUnwindSafe(|| f(cref, &values)));
         drop(values);
@@ -389,7 +416,14 @@ pub fn set(v: &RawValue, name: &str, value: &RawValue) {
         let mut exc: sys::JSValueRef = ptr::null();
         let o = sys::JSValueToObject(v.ctx, v.v, &mut exc);
         let n = JsStr::new(name);
-        sys::JSObjectSetProperty(v.ctx, o, n.0, value.v, sys::kJSPropertyAttributeNone, &mut exc);
+        sys::JSObjectSetProperty(
+            v.ctx,
+            o,
+            n.0,
+            value.v,
+            sys::kJSPropertyAttributeNone,
+            &mut exc,
+        );
     }
 }
 
@@ -406,7 +440,11 @@ pub fn call(ctx: &RawContext, f: &RawValue, args: &[&RawValue]) -> Result<RawVal
             o,
             ptr::null_mut(),
             argv.len(),
-            if argv.is_empty() { ptr::null() } else { argv.as_ptr() },
+            if argv.is_empty() {
+                ptr::null()
+            } else {
+                argv.as_ptr()
+            },
             &mut exc,
         );
         if !exc.is_null() {

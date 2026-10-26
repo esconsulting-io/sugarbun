@@ -7,10 +7,11 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
+BIN_DIR="$PWD/bindings/python/python/sugarbun/_bin"
 cargo build --release -p sugarbun-cli
-mkdir -p bindings/python/python/sugarbun/_bin
-cp target/release/sugarbun bindings/python/python/sugarbun/_bin/sugarbun
-trap 'rm -rf bindings/python/python/sugarbun/_bin' EXIT
+mkdir -p "$BIN_DIR"
+cp target/release/sugarbun "$BIN_DIR/sugarbun"
+trap 'rm -rf "$BIN_DIR"' EXIT
 
 cd bindings/python
 maturin build --release "$@"

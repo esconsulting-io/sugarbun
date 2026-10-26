@@ -53,13 +53,23 @@ impl Leaf {
                 )));
             }
         }
+        sweep_stale(&root);
         static SEQ: AtomicU64 = AtomicU64::new(0);
-        let name = format!("run-{}-{}", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed));
+        let name = format!(
+            "run-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        );
         let path = root.join(name);
-        fs::create_dir(&path).map_err(|e| sandbox_err(format!("creating {}: {e}", path.display())))?;
+        fs::create_dir(&path)
+            .map_err(|e| sandbox_err(format!("creating {}: {e}", path.display())))?;
         let leaf = Leaf {
-            procs: CString::new(path.join("cgroup.procs").into_os_string().into_encoded_bytes())
-                .map_err(|_| sandbox_err("cgroup path contains NUL"))?,
+            procs: CString::new(
+                path.join("cgroup.procs")
+                    .into_os_string()
+                    .into_encoded_bytes(),
+            )
+            .map_err(|_| sandbox_err("cgroup path contains NUL"))?,
             path,
         };
         let mem = limits.memory_mb.saturating_mul(1024 * 1024);
@@ -68,13 +78,20 @@ impl Leaf {
             leaf.write("memory.swap.max", "0")?;
         }
         let period = 100_000u64;
-        leaf.write("cpu.max", &format!("{} {period}", period * limits.cpus.max(1) as u64))?;
+        leaf.write(
+            "cpu.max",
+            &format!("{} {period}", period * limits.cpus.max(1) as u64),
+        )?;
         Ok(leaf)
     }
 
     fn write(&self, file: &str, value: &str) -> Result<(), Error> {
-        fs::write(self.path.join(file), value)
-            .map_err(|e| sandbox_err(format!("writing {value:?} to {}: {e}", self.path.join(file).display())))
+        fs::write(self.path.join(file), value).map_err(|e| {
+            sandbox_err(format!(
+                "writing {value:?} to {}: {e}",
+                self.path.join(file).display()
+            ))
+        })
     }
 
     pub fn path(&self) -> &Path {
@@ -85,12 +102,44 @@ impl Leaf {
         let oom_kills = fs::read_to_string(self.path.join("memory.events"))
             .ok()
             .and_then(|s| {
-                s.lines()
-                    .find_map(|l| l.strip_prefix("oom_kill ").and_then(|n| n.trim().parse().ok()))
+                s.lines().find_map(|l| {
+                    l.strip_prefix("oom_kill ")
+                        .and_then(|n| n.trim().parse().ok())
+                })
             })
             .unwrap_or(0);
-        let memory_peak = fs::read_to_string(self.path.join("memory.peak")).ok().and_then(|s| s.trim().parse().ok());
-        LeafStats { oom_kills, memory_peak }
+        let memory_peak = fs::read_to_string(self.path.join("memory.peak"))
+            .ok()
+            .and_then(|s| s.trim().parse().ok());
+        LeafStats {
+            oom_kills,
+            memory_peak,
+        }
+    }
+}
+
+/// Remove leaves left by supervisors that were killed before they could
+/// clean up (a cancelled run, a `SIGKILL`ed CLI). A leaf is stale when the
+/// supervisor pid in its name no longer exists.
+fn sweep_stale(root: &Path) {
+    let Ok(entries) = fs::read_dir(root) else {
+        return;
+    };
+    for e in entries.flatten() {
+        let name = e.file_name();
+        let Some(pid) = name
+            .to_str()
+            .and_then(|n| n.strip_prefix("run-"))
+            .and_then(|r| r.split('-').next())
+            .and_then(|p| p.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        if Path::new(&format!("/proc/{pid}")).exists() {
+            continue;
+        }
+        let _ = fs::write(e.path().join("cgroup.kill"), "1");
+        let _ = fs::remove_dir(e.path());
     }
 }
 
