@@ -3,10 +3,12 @@ resolver = "3"
 members = [
     "crates/sugarbun-sys",
     "crates/sugarbun",
+    "crates/sugarbun-cli",
 ]
 default-members = [
     "crates/sugarbun-sys",
     "crates/sugarbun",
+    "crates/sugarbun-cli",
 ]
 
 [workspace.package]
