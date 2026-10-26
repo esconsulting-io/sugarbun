@@ -53,7 +53,8 @@ enum Outcome {
 }
 
 struct State {
-    chan: UnixStream,
+    /// `None` in the trusted in-process engine, which has no parent.
+    chan: Option<UnixStream>,
     next_id: u32,
     in_flight: usize,
     outcome: Option<Outcome>,
@@ -67,7 +68,7 @@ fn worker(mut chan: UnixStream) -> Result<i32, String> {
         .ok_or("the supervisor closed the channel before sending the script")?;
 
     let state = Rc::new(RefCell::new(State {
-        chan: chan.try_clone().map_err(|e| e.to_string())?,
+        chan: Some(chan.try_clone().map_err(|e| e.to_string())?),
         next_id: 1,
         in_flight: 0,
         outcome: None,
@@ -484,13 +485,16 @@ fn install_host(ctx: &Context, host: &Value<'_>, state: &Rc<RefCell<State>>) {
             return Err(Throw::type_error(format!("request body is {} bytes; the cap is {MAX_BODY}", body.len())));
         }
         let mut s = st.borrow_mut();
+        if s.chan.is_none() {
+            return Err(Throw::type_error("fetch is not available in the in-process engine; use run() for network access"));
+        }
         if s.in_flight >= MAX_IN_FLIGHT {
             return Err(Throw::type_error(format!("at most {MAX_IN_FLIGHT} fetch calls may be in flight")));
         }
         let id = s.next_id;
         s.next_id += 1;
         let msg = WorkerMsg::Fetch { id, method: meta.method, url: meta.url, headers: meta.headers };
-        protocol::write_frame(&mut s.chan, &msg, &body)
+        protocol::write_frame(s.chan.as_mut().expect("checked above"), &msg, &body)
             .map_err(|e| Throw::type_error(format!("the fetch channel to the parent failed: {e}")))?;
         s.in_flight += 1;
         Ok(ctx.number(id as f64))
@@ -516,6 +520,63 @@ fn install_host(ctx: &Context, host: &Value<'_>, state: &Rc<RefCell<State>>) {
     });
 }
 
+/// Trusted, in-process evaluation: the same globals and grant checks as the
+/// worker, inside the caller's process. No cgroup, no rlimits, no kill, and
+/// no `fetch` (there is no parent to send it to). Not a sandbox.
+pub struct Embedded {
+    ctx: Context,
+    state: Rc<RefCell<State>>,
+}
+
+impl Embedded {
+    pub fn new(grants: &crate::Grants) -> Result<Self, String> {
+        let prefixes = grants.canonical_read_prefixes().map_err(|e| e.to_string())?;
+        let state = Rc::new(RefCell::new(State {
+            chan: None,
+            next_id: 1,
+            in_flight: 0,
+            outcome: None,
+            env: grants.env_names.iter().map(|n| (n.clone(), std::env::var(n).ok())).collect(),
+            read_prefixes: prefixes,
+        }));
+        let ctx = Context::new()?;
+        {
+            let host = ctx.eval("({})", "sugarbun:host").map_err(|e| e.to_string())?;
+            install_host(&ctx, &host, &state);
+            let prelude = ctx.eval(PRELUDE, "sugarbun:prelude").map_err(|e| format!("prelude: {e}"))?;
+            let api = prelude.call(&[host]).map_err(|e| format!("prelude: {e}"))?;
+            ctx.global().set("__sugarbun_api_tmp", &api);
+            ctx.eval(
+                "Object.defineProperty(globalThis, '__sugarbun_api', { value: globalThis.__sugarbun_api_tmp }); delete globalThis.__sugarbun_api_tmp;",
+                "sugarbun:host",
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        Ok(Embedded { ctx, state })
+    }
+
+    /// Evaluate `code` and return `JSON.stringify` of its value (awaited if
+    /// it is a promise). State persists between calls.
+    pub fn eval(&self, code: &str) -> Result<String, String> {
+        const URL: &str = "sugarbun:eval";
+        self.state.borrow_mut().outcome = None;
+        match self.ctx.eval(code, URL) {
+            Ok(v) => {
+                let api = self.ctx.global().get("__sugarbun_api");
+                api.get("finishEval").call(&[v]).map_err(|e| e.to_string())?;
+            }
+            Err(e) => fail_from_js_error(&self.state, e, URL),
+        }
+        match self.state.borrow_mut().outcome.take() {
+            Some(Outcome::Done(json)) => Ok(json),
+            Some(Outcome::Failed { name, message, stack }) => {
+                Err(format_error(&name, &message, &stack, URL, None).trim_end().to_string())
+            }
+            None => Err("the value's promise did not settle (in-process eval has no fetch and no timers)".into()),
+        }
+    }
+}
+
 fn url_components(u: &url::Url) -> String {
     let port = u.port().map(|p| p.to_string()).unwrap_or_default();
     let hostname = u.host_str().unwrap_or("").to_string();
@@ -534,4 +595,35 @@ fn url_components(u: &url::Url) -> String {
         "hash": u.fragment().filter(|f| !f.is_empty()).map(|f| format!("#{f}")).unwrap_or_default(),
     })
     .to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn embedded_eval_keeps_state_and_grants() {
+        let mut g = crate::Grants::default();
+        g.add_env_name("SUGARBUN_TEST_UNSET_VAR").unwrap();
+        let e = Embedded::new(&g).unwrap();
+        assert_eq!(e.eval("1 + 1").unwrap(), "2");
+        assert_eq!(e.eval("globalThis.k = 40; k + 2").unwrap(), "42");
+        assert_eq!(e.eval("k").unwrap(), "40");
+        assert_eq!(e.eval("Promise.resolve({ a: [1] })").unwrap(), r#"{"a":[1]}"#);
+        assert_eq!(e.eval("sugarbun.env.get('SUGARBUN_TEST_UNSET_VAR')").unwrap(), "null");
+        assert_eq!(e.eval("sugarbun.env.get('HOME')").unwrap(), "null");
+        assert!(e.eval("throw new RangeError('x')").unwrap_err().contains("RangeError: x"));
+        assert!(e.eval("undefined").unwrap_err().contains("undefined"));
+        assert!(e.eval("fetch('https://example.com').then(() => 1)").unwrap_err().contains("not available in the in-process engine"));
+        assert!(e.eval("new Promise(() => {})").unwrap_err().contains("did not settle"));
+        assert_eq!(e.eval("crypto.randomUUID().length").unwrap(), "36");
+    }
+
+    #[test]
+    fn error_formatting_maps_through_source_maps() {
+        let map = r#"{"version":3,"sources":["src/tool.ts"],"names":[],"mappings":";AAAA;AACA"}"#;
+        let sm = sourcemap::SourceMap::from_slice(map.as_bytes()).unwrap();
+        let out = format_error("TypeError", "bad", "inner@sugarbun:bundle:3:1\n@sugarbun:prelude:10:2\n[native code]", "sugarbun:bundle", Some(&sm));
+        assert_eq!(out, "error: TypeError: bad\n    at inner (src/tool.ts:2:1)\n");
+    }
 }

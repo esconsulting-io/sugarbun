@@ -4,11 +4,13 @@ members = [
     "crates/sugarbun-sys",
     "crates/sugarbun",
     "crates/sugarbun-cli",
+    "crates/sugarbun-ffi",
 ]
 default-members = [
     "crates/sugarbun-sys",
     "crates/sugarbun",
     "crates/sugarbun-cli",
+    "crates/sugarbun-ffi",
 ]
 
 [workspace.package]
