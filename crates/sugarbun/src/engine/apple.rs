@@ -276,7 +276,20 @@ fn make_throw(ctx: sys::JSContextRef, t: &Throw) -> sys::JSValueRef {
                 return e as sys::JSValueRef;
             }
         }
-        sys::JSObjectMakeError(ctx, 1, args.as_ptr(), &mut exc) as sys::JSValueRef
+        // Not a global constructor (PermissionDenied, OperationError, ...):
+        // a plain Error carrying the name, as on the GLib backend.
+        let e = sys::JSObjectMakeError(ctx, 1, args.as_ptr(), &mut exc);
+        let name_key = JsStr::new("name");
+        let name_val = JsStr::new(t.name);
+        sys::JSObjectSetProperty(
+            ctx,
+            e,
+            name_key.0,
+            sys::JSValueMakeString(ctx, name_val.0),
+            sys::kJSPropertyAttributeNone,
+            &mut exc,
+        );
+        e as sys::JSValueRef
     }
 }
 

@@ -258,7 +258,8 @@ fn bundle_then_run_without_node_modules() {
         v.get("hash").is_none(),
         "the hash is not a field of the file"
     );
-    let digest = std::process::Command::new("sha256sum")
+    let digest = std::process::Command::new("shasum")
+        .args(["-a", "256"])
         .arg(t.path().join("tool.sugar"))
         .output()
         .unwrap();

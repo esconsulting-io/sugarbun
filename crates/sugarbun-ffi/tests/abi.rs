@@ -287,12 +287,16 @@ fn run_and_bundle_through_the_abi() {
 #[test]
 fn c_program_links_against_the_header() {
     let crate_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let lib_dir = target_dir();
-    let so = lib_dir.join(if cfg!(target_os = "macos") {
+    let name = if cfg!(target_os = "macos") {
         "libsugarbun_ffi.dylib"
     } else {
         "libsugarbun_ffi.so"
-    });
+    };
+    let lib_dir = [target_dir(), target_dir().join("deps")]
+        .into_iter()
+        .find(|d| d.join(name).is_file())
+        .unwrap_or_else(target_dir);
+    let so = lib_dir.join(name);
     assert!(so.is_file(), "cdylib not built: {}", so.display());
     let dir = tempfile::tempdir().unwrap();
     let exe = dir.path().join("smoke");

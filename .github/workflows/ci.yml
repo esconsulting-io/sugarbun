@@ -46,7 +46,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Build
-        run: cargo build -p sugarbun-cli
+        run: cargo build -p sugarbun-cli -p sugarbun-ffi
       - name: Engine tests
         run: cargo test -p sugarbun --lib
       - name: CLI and C ABI tests (setrlimit + process-group kill + memory watchdog, no cgroup)
