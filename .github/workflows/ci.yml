@@ -49,5 +49,5 @@ jobs:
         run: cargo build -p sugarbun-cli
       - name: Engine tests
         run: cargo test -p sugarbun --lib
-      - name: CLI tests (setrlimit + process-group kill, no cgroup)
-        run: cargo test -p sugarbun-cli
+      - name: CLI and C ABI tests (setrlimit + process-group kill + memory watchdog, no cgroup)
+        run: cargo test -p sugarbun-cli -p sugarbun-ffi --no-fail-fast
