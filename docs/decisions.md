@@ -2,7 +2,7 @@
 
 The long form of the sugarbun plan. The [README](../README.md) is the short page for people coming from Deno. The planned commands are in [getting-started.md](getting-started.md). [Architecture](architecture.md) is how a run is put together. [Security](security.md) is the threat model.
 
-Decisions below are settled. Anything marked **Proposal** is a default to argue with, and it shows up again under [Open questions](#open-questions). Nothing here is implemented yet.
+Decisions below are settled. Anything marked **Proposal** is a default to argue with, and it shows up again under [Open questions](#open-questions). The first implementation and the calls it had to make are tracked in [implementation.md](implementation.md).
 
 ## Goals
 
@@ -305,7 +305,7 @@ The numbers, when they exist, come from running sugarbun itself. They are not co
 - **`fetch`.** One granted request. The parent does the allowlist check and the HTTP. The worker only waits for the response frame.
 - **Memory.** The worker's footprint for a small script, under the cap.
 
-Results land next to this plan after the CLI can run them. Until then, no figures.
+Measured results are in [bench/RESULTS.md](../bench/RESULTS.md), and `bench/run.sh` reproduces them.
 
 ## Open questions
 

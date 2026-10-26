@@ -19,6 +19,8 @@ use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+#[cfg(target_os = "macos")]
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
@@ -296,6 +298,17 @@ pub fn execute(
     let proxy_thread =
         thread::spawn(move || serve(proxy_sock, init, proxy_grants, agent, deadline));
 
+    #[cfg(target_os = "macos")]
+    let (mem_exceeded, watch_done) = (
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicBool::new(false)),
+    );
+    #[cfg(target_os = "macos")]
+    let watchdog = {
+        let (exceeded, done) = (mem_exceeded.clone(), watch_done.clone());
+        thread::spawn(move || watch_memory(pid, mem_bytes, &exceeded, &done))
+    };
+
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
         loop {
@@ -323,6 +336,11 @@ pub fn execute(
     );
     // Kill the whole group. On a normal exit this only sweeps up stragglers.
     unsafe { libc::kill(-pid, libc::SIGKILL) };
+    #[cfg(target_os = "macos")]
+    {
+        watch_done.store(true, Ordering::SeqCst);
+        let _ = watchdog.join();
+    }
 
     let mut status: libc::c_int = 0;
     let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
@@ -368,6 +386,10 @@ pub fn execute(
     if leaf_stats.oom_kills > 0 {
         return Err(Error::Limit(LimitKind::Memory));
     }
+    #[cfg(target_os = "macos")]
+    if mem_exceeded.load(Ordering::SeqCst) {
+        return Err(Error::Limit(LimitKind::Memory));
+    }
     let captured = || String::from_utf8_lossy(&err_bytes).trim().to_string();
     if libc::WIFSIGNALED(status) {
         let sig = libc::WTERMSIG(status);
@@ -402,6 +424,32 @@ pub fn execute(
         code => Err(Error::Sandbox(format!(
             "the worker exited with status {code}"
         ))),
+    }
+}
+
+/// macOS memory cap: poll the worker's physical footprint and kill its
+/// process group when it passes the cap. Coarser than a cgroup: a fast
+/// allocation can overshoot between polls.
+#[cfg(target_os = "macos")]
+fn watch_memory(pid: libc::pid_t, cap: u64, exceeded: &AtomicBool, done: &AtomicBool) {
+    while !done.load(Ordering::SeqCst) {
+        let mut info: libc::rusage_info_v2 = unsafe { std::mem::zeroed() };
+        let r = unsafe {
+            libc::proc_pid_rusage(
+                pid,
+                libc::RUSAGE_INFO_V2,
+                (&mut info as *mut libc::rusage_info_v2).cast(),
+            )
+        };
+        if r != 0 {
+            return;
+        }
+        if info.ri_phys_footprint > cap {
+            exceeded.store(true, Ordering::SeqCst);
+            unsafe { libc::kill(-pid, libc::SIGKILL) };
+            return;
+        }
+        thread::sleep(Duration::from_millis(5));
     }
 }
 

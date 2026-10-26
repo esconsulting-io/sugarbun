@@ -1,6 +1,6 @@
 # Getting started
 
-Every example on this page is the planned contract. None of these commands run today. The project is not implemented. The short page is the [README](../README.md). Settled calls and the questions still open are in [decisions](decisions.md).
+Every example on this page is the contract. They run on Linux from a source build today. macOS compiles but is untested. Where the first version differs, [implementation](implementation.md) says so. On Linux, isolated runs need a delegated cgroup: `scripts/setup-cgroup.sh -- sugarbun run hello.ts`. The short page is the [README](../README.md). Settled calls and the questions still open are in [decisions](decisions.md).
 
 A tool is a module whose default export is a function. sugarbun calls it. `JSON.stringify` of the return value is the only thing that lands on stdout. `console.log` and `console.error` go to stderr, so a log line can't sneak into the result. A throw leaves stdout empty, prints the error on stderr, and exits non-zero. The return value has to be JSON: null, bool, number, string, array, or object. A function, a bigint, or `undefined` fails the run.
 

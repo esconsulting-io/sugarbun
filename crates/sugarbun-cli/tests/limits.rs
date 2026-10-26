@@ -49,7 +49,6 @@ fn eval_is_capped() {
 }
 
 #[test]
-#[cfg(target_os = "linux")]
 fn memory_bomb_is_killed_by_the_cgroup() {
     let t = Tool::new();
     t.file("mem.js", "export default function () { const a = []; for (;;) a.push(new Array(1e5).fill(Math.random())); }");
