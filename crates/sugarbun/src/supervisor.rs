@@ -517,6 +517,11 @@ fn serve(sock: UnixStream, init: Init, grants: Grants, agent: ureq::Agent, deadl
                     let res =
                         net::perform(&agent, &grants, &method, &url, &headers, body, deadline);
                     in_flight.fetch_sub(1, Ordering::SeqCst);
+                    // Past the deadline the worker is about to be killed. An
+                    // answer now would only let it finish a run that is over.
+                    if Instant::now() >= deadline {
+                        return;
+                    }
                     let mut w = writer.lock().unwrap();
                     let _ = match res {
                         Ok(r) => protocol::write_frame(
