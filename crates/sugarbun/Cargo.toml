@@ -1,0 +1,11 @@
+[package]
+name = "sugarbun"
+description = "sugarbun engine: bundle, run, permissions, host fetch, evaluation"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+sugarbun-sys.workspace = true
