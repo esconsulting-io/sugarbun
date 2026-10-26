@@ -33,6 +33,9 @@ use crate::protocol::{
 };
 use crate::{Error, LimitKind, Result, net, worker};
 
+/// Error codes from the pre-exec hook carry their step in the thousands.
+const STEP: i32 = 10_000;
+
 /// What the worker evaluates.
 #[derive(Debug, Clone)]
 pub struct Script {
@@ -205,15 +208,21 @@ pub fn execute(
         limits.timeout.as_secs().max(1) + 1,
     );
 
-    // SAFETY: only async-signal-safe calls between fork and exec.
+    // SAFETY: only async-signal-safe calls between fork and exec. A failing
+    // step reports `step * STEP + errno` so the parent can say which one.
     unsafe {
         cmd.pre_exec(move || {
+            let fail = |step: i32| {
+                io::Error::from_raw_os_error(
+                    step * STEP + io::Error::last_os_error().raw_os_error().unwrap_or(0),
+                )
+            };
             if child_fd == WORKER_FD {
                 if libc::fcntl(child_fd, libc::F_SETFD, 0) < 0 {
-                    return Err(io::Error::last_os_error());
+                    return Err(fail(1));
                 }
             } else if libc::dup2(child_fd, WORKER_FD) < 0 {
-                return Err(io::Error::last_os_error());
+                return Err(fail(1));
             }
             let zero = libc::rlimit {
                 rlim_cur: 0,
@@ -227,34 +236,30 @@ pub fn execute(
                 if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0
                     || libc::getppid() != parent_pid
                 {
-                    return Err(io::Error::other("the supervisor exited during startup"));
+                    return Err(fail(2));
                 }
                 let fd = libc::open(procs.as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC);
                 if fd < 0 {
-                    return Err(io::Error::last_os_error());
+                    return Err(fail(3));
                 }
                 let n = libc::write(fd, b"0\n".as_ptr().cast(), 2);
-                let err = io::Error::last_os_error();
+                let err = fail(3);
                 libc::close(fd);
                 if n != 2 {
                     return Err(err);
                 }
             }
+            // macOS rejects RLIMIT_AS (EINVAL) because a process already
+            // maps far more address space than any useful cap; memory is
+            // watched from the parent instead (see `watch_memory`).
             #[cfg(target_os = "macos")]
             {
-                let mem = libc::rlimit {
-                    rlim_cur: mem_bytes,
-                    rlim_max: mem_bytes,
-                };
-                if libc::setrlimit(libc::RLIMIT_AS, &mem) != 0 {
-                    return Err(io::Error::last_os_error());
-                }
                 let cpu = libc::rlimit {
                     rlim_cur: cpu_secs,
                     rlim_max: cpu_secs + 1,
                 };
                 if libc::setrlimit(libc::RLIMIT_CPU, &cpu) != 0 {
-                    return Err(io::Error::last_os_error());
+                    return Err(fail(4));
                 }
             }
             Ok(())
@@ -264,6 +269,20 @@ pub fn execute(
     let started = Instant::now();
     let deadline = started + limits.timeout;
     let mut child = cmd.spawn().map_err(|e| {
+        let e = match e.raw_os_error() {
+            Some(code) if code >= STEP => {
+                let step = match code / STEP {
+                    1 => "putting the channel on fd 3",
+                    2 => "PR_SET_PDEATHSIG",
+                    3 => "joining the cgroup leaf",
+                    4 => "setrlimit(RLIMIT_CPU)",
+                    _ => "worker setup",
+                };
+                let inner = io::Error::from_raw_os_error(code % STEP);
+                io::Error::new(inner.kind(), format!("{step}: {inner}"))
+            }
+            _ => e,
+        };
         #[cfg(target_os = "linux")]
         if e.kind() == io::ErrorKind::PermissionDenied {
             return Error::Sandbox(format!(
