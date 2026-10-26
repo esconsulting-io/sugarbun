@@ -88,11 +88,16 @@ pub fn load(path: &Path, report: &mut dyn FnMut(&Diagnostic)) -> Result<Script> 
 
 /// Layer 2 on a finished script. Errors fail; warnings are only reported.
 pub fn check_script(code: &str, source_map: Option<&str>, report: &mut dyn FnMut(&Diagnostic)) -> Result<()> {
-    let diags = swc::check_script(code, source_map, BUNDLE_URL);
-    for d in &diags {
-        report(d);
+    finish(swc::check_script(code, source_map, BUNDLE_URL), report)
+}
+
+/// Warnings go to `report`. Errors, if any, come back in [`Error::Prepare`].
+fn finish(diags: Vec<Diagnostic>, report: &mut dyn FnMut(&Diagnostic)) -> Result<()> {
+    let (errors, warnings): (Vec<_>, Vec<_>) = diags.into_iter().partition(Diagnostic::is_error);
+    for w in &warnings {
+        report(w);
     }
-    if diags.iter().any(Diagnostic::is_error) { Err(Error::Prepare(diags)) } else { Ok(()) }
+    if errors.is_empty() { Ok(()) } else { Err(Error::Prepare(errors)) }
 }
 
 /// The nearest directory at or above `start` holding a `package.json`.
@@ -229,6 +234,9 @@ pub fn prepare_source(entry: &Path, report: &mut dyn FnMut(&Diagnostic)) -> Resu
         platform: Some(Platform::Browser),
         sourcemap: Some(SourceMapType::Hidden),
         code_splitting: Some(CodeSplittingMode::Bool(false)),
+        // The browser platform would otherwise substitute 'development' here,
+        // hiding a bare `process.env` from layer 2.
+        define: Some([("process.env.NODE_ENV".to_string(), "process.env.NODE_ENV".to_string())].into_iter().collect()),
         // Source map paths are relative to the output dir; make that the root.
         dir: Some(root.to_string_lossy().into_owned()),
         ..Default::default()
@@ -253,10 +261,8 @@ pub fn prepare_source(entry: &Path, report: &mut dyn FnMut(&Diagnostic)) -> Resu
                     all.extend(more);
                 }
             }
-            for d in &all {
-                report(d);
-            }
-            return Err(Error::Prepare(all));
+            finish(all, report)?;
+            return Err(Error::Prepare(vec![]));
         }
     };
     for w in &output.warnings {
@@ -269,10 +275,7 @@ pub fn prepare_source(entry: &Path, report: &mut dyn FnMut(&Diagnostic)) -> Resu
         ));
     }
     if diags.iter().any(Diagnostic::is_error) {
-        for d in &diags {
-            report(d);
-        }
-        return Err(Error::Prepare(diags));
+        return finish(diags, report).and(Err(Error::Prepare(vec![])));
     }
 
     let chunks: Vec<_> = output
@@ -296,15 +299,10 @@ pub fn prepare_source(entry: &Path, report: &mut dyn FnMut(&Diagnostic)) -> Resu
     let code = swc::wrap_esm(&chunk.code, BUNDLE_URL).map_err(|d| Error::Prepare(vec![d]))?;
     let map = chunk.map.as_ref().and_then(|m| swc::shift_source_map(&m.to_json_string()));
 
-    let layer2 = swc::check_script(&code, map.as_deref(), BUNDLE_URL);
-    diags.extend(layer2);
-    for d in &diags {
-        report(d);
-    }
-    if diags.iter().any(Diagnostic::is_error) {
-        return Err(Error::Prepare(diags));
-    }
-    Ok(BundleArtifact::new(code, map, diags))
+    diags.extend(swc::check_script(&code, map.as_deref(), BUNDLE_URL));
+    let warnings: Vec<Diagnostic> = diags.iter().filter(|d| !d.is_error()).cloned().collect();
+    finish(diags, report)?;
+    Ok(BundleArtifact::new(code, map, warnings))
 }
 
 fn rolldown_errors<'a>(

@@ -70,8 +70,10 @@ impl std::fmt::Display for Error {
         match self {
             Error::Usage(m) => write!(f, "{m}"),
             Error::Prepare(d) => {
-                let errors = d.iter().filter(|d| d.is_error()).count();
-                write!(f, "check failed with {errors} error(s)")
+                for diag in d {
+                    writeln!(f, "{diag}")?;
+                }
+                write!(f, "error: check failed with {} error(s)", d.len())
             }
             Error::Guest(m) => write!(f, "{m}"),
             Error::Limit(LimitKind::Timeout) => write!(f, "the run hit its wall-clock limit and was killed"),

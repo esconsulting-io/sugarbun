@@ -45,7 +45,7 @@ fn main() -> ExitCode {
             match &e {
                 // The worker already printed the guest error on stderr.
                 Error::Guest(m) if m == "the tool failed" => {}
-                Error::Prepare(_) => eprintln!("error: {e}"),
+                Error::Prepare(_) => eprintln!("{e}"),
                 Error::Usage(m) => eprintln!("error: {m}\n\nRun `sugarbun --help` for usage."),
                 _ => eprintln!("error: {e}"),
             }
