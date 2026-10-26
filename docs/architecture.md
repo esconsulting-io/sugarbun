@@ -1,6 +1,6 @@
 # Architecture
 
-Planning notes for the sugarbun Rust core. The product introduction is the [README](../README.md). Settled calls and the open questions live in [decisions](decisions.md). The threat model is in [security](security.md). This file does not keep a second copy of the question list.
+Planning notes for the sugarbun Rust core. The short introduction is the [README](../README.md). The planned commands are in [getting-started](getting-started.md). Settled calls and the open questions live in [decisions](decisions.md). The threat model is in [security](security.md). This file does not keep a second copy of the question list.
 
 ## What is decided
 

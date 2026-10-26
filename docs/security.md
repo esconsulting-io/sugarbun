@@ -1,6 +1,6 @@
 # Security
 
-Planning notes for the sugarbun sandbox. The grants below are the model Luke described. The enforcement mechanics are a **proposal**, and the matching questions live in [decisions](decisions.md#open-questions). The introduction is the [README](../README.md).
+Planning notes for the sugarbun sandbox. The grants below are the model Luke described. The enforcement mechanics are a **proposal**, and the matching questions live in [decisions](decisions.md#open-questions). The short introduction is the [README](../README.md). The planned commands are in [getting-started](getting-started.md).
 
 ## Threat model
 

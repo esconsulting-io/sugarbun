@@ -1,6 +1,6 @@
 # Decisions and open questions
 
-The long form of the sugarbun plan. The [README](../README.md) is the introduction for people coming from Deno. [Architecture](architecture.md) is how a run is put together. [Security](security.md) is the threat model.
+The long form of the sugarbun plan. The [README](../README.md) is the short page for people coming from Deno. The planned commands are in [getting-started.md](getting-started.md). [Architecture](architecture.md) is how a run is put together. [Security](security.md) is the threat model.
 
 Decisions below are settled. Anything marked **Proposal** is a default to argue with, and it shows up again under [Open questions](#open-questions). Nothing here is implemented yet.
 
@@ -135,6 +135,7 @@ These are settled. They are not in [Open questions](#open-questions).
 **Proposal.** A Cargo workspace, bindings kept next to it, docs where they are now:
 
 ```
+CONTRIBUTING.md             how to react to the plan
 Cargo.toml                  workspace
 crates/
   sugarbun-sys/             JavaScriptCore FFI
@@ -147,6 +148,7 @@ docs/
   architecture.md
   security.md
   decisions.md
+  getting-started.md
 ```
 
 No Node binding directory in the first cut. No WebKit tree. Linux builds link the image's `libjavascriptcoregtk`.
@@ -214,123 +216,15 @@ sugarbun refuses a `format` value it does not know. The sugarbun version and `en
 
 ## Getting started
 
-The walkthrough is in the [README](../README.md#getting-started). The commands below are the same contract, kept next to the plan.
+The walkthrough is [getting-started.md](getting-started.md). That page has the examples: JSON on stdout, permissions, env, files, fetch, WebCrypto, npm, `check`, `.sugar`, limits, Python, `eval`, and the Deno translation table. The [README](../README.md) points there. This section does not keep a second copy of the examples.
 
-### Run a source file, or a `.sugar` file
+A few notes that belong next to the decisions:
 
-`run` takes the entry directly. The same flags work for the artifact `bundle` writes.
-
-```bash
-sugarbun run hello.ts
-sugarbun bundle hello.ts -o hello.sugar
-sugarbun run hello.sugar
-```
-
-```ts
-export default function () {
-  return "hello from sugarbun";
-}
-```
-
-stdout is the JSON string `"hello from sugarbun"`. With no allow flags, that function has no network, no environment variables, and no filesystem.
-
-### One-off command
-
-Luke included one-off commands, not only files:
-
-```bash
-sugarbun eval '1 + 1'
-```
-
-stdout is `2`. `console.log` inside an eval still goes to stderr. The value of the expression is the result, same as a function's return value.
-
-### Environment variables
-
-Denied unless you pass `--allow-env`. Names are exact.
-
-```bash
-sugarbun run show-env.ts --allow-env=API_TOKEN
-```
-
-`sugarbun run show-env.sugar --allow-env=API_TOKEN` is the same grant on an artifact.
-
-```ts
-export default function () {
-  console.log("reading the token");
-  return sugarbun.env.get("API_TOKEN");
-}
-```
-
-stdout is the JSON string of the token, or `null` if it was not granted. stderr gets `reading the token`. There is no `Deno.env`. `API_TOKEN` is the only name `sugarbun.env.get` can see. `--allow-env` with no names grants nothing.
-
-### Read a file
-
-Denied unless you pass `--allow-read`.
-
-```bash
-sugarbun run read-note.ts --allow-read=./notes
-```
-
-```ts
-export default function () {
-  return sugarbun.readText("./notes/hello.txt");
-}
-```
-
-A read outside `./notes` fails. **Proposal:** there is no write API in the first cut. Luke described reading a file, not writing one.
-
-### Fetch an allowed domain
-
-Denied unless you pass the network allow. Luke called this `allow`; the sketch uses Deno's `--allow-net` so the flag says what it grants.
-
-```bash
-sugarbun run lookup.ts --allow-net=api.example.com
-```
-
-```ts
-export default async function () {
-  const response = await fetch("https://api.example.com/v1/items");
-  return await response.text();
-}
-```
-
-`fetch("https://other.example.com")` fails even in that run. The worker only forwards the call. The parent is what rejects the host. **Proposal:** the allowlist is hostnames, `https` only, and a redirect is checked again against the same list. Question 10 is the full rule.
-
-### What a host gets back
-
-stdout is the function's return value, JSON, and nothing else. stderr is `console.log`, `console.error`, and sugarbun's own errors. A thrown exception is a non-zero exit, a message on stderr, and an empty stdout. Hosts and humans use that same contract. There is no `--call` and no wrapper document.
-
-### Python
-
-**Proposal.** Isolated by default:
-
-```python
-import sugarbun
-
-artifact = sugarbun.bundle("lookup.ts")
-# artifact.hash, artifact.sugarbun_version, artifact.engine_target, artifact.source_map
-# Serialize the artifact to lookup.sugar, or use the CLI's -o.
-# artifact.hash is for the caller. sugarbun does not lock it.
-
-result = sugarbun.run(
-    "lookup.ts",  # or "lookup.sugar". Same grants, same caps.
-    allow_net=["api.example.com"],
-    allow_env=["API_TOKEN"],
-    allow_read=["./notes"],
-    timeout_s=30,
-    memory_mb=128,
-)
-print(result.value)  # parsed JSON from stdout. logs came back on stderr.
-```
-
-`run` of a source path bundles on the fly, then sandboxes the script. `run` of a `.sugar` path skips the install and sandboxes the script. A host that wants a locked store keeps the file itself and passes the path.
-
-Trusted and in-process, same OS process as the caller, no cgroup and no process-group kill:
-
-```python
-ctx = sugarbun.Context()
-print(ctx.eval("1 + 1"))
-```
+- One-off commands are in, not only files. Luke included them. `sugarbun eval` is that command. The value of the expression is the result, same as a function's return value. `console.log` inside an eval still goes to stderr.
+- Luke called the network grant `allow`. The flag is Deno's `--allow-net`, so the name says what it grants. The same flags apply to a source file and to a `.sugar` file. `--allow-env` with no names grants nothing.
+- **Proposal:** there is no write API in the first cut. Luke described reading a file, not writing one. A read outside the granted prefix fails.
+- stdout is the function's return value, JSON, and nothing else. stderr is `console.log`, `console.error`, and sugarbun's own errors. A thrown exception is a non-zero exit, a message on stderr, and an empty stdout. Hosts and humans use that same contract. There is no `--call` and no wrapper document.
+- **Proposal.** Python `run` is isolated by default. It spawns the CLI. `bundle()` returns the artifact, including a content hash for the caller. sugarbun does not lock that hash. A trusted in-process `Context.eval` shares the caller's process: no cgroup and no process-group kill. The examples are in [getting-started.md](getting-started.md). The embed rules are in [security](security.md).
 
 ## JavaScript and TypeScript
 
