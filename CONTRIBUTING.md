@@ -26,7 +26,7 @@ SUGARBUN_CLI=$PWD/target/debug/sugarbun scripts/setup-cgroup.sh -- .venv/bin/pyt
 scripts/build-wheel.sh                             # wheel with the CLI inside
 ```
 
-macOS cannot be run from here. `scripts/check-macos.sh` type-checks the macOS backend from Linux (it needs `pip install ziglang`). The `macos` CI job builds and tests on a real Mac and is allowed to fail.
+macOS cannot be run from the Linux VM. The `macos` CI job builds and runs the Rust tests on a real Mac (GitHub `macos-14`). `scripts/check-macos.sh` type-checks the macOS backend from Linux (it needs `pip install ziglang`).
 
 The C header `crates/sugarbun-ffi/include/sugarbun.h` is generated. After changing the ABI, run `UPDATE_HEADER=1 cargo test -p sugarbun-ffi header`.
 

@@ -1,7 +1,6 @@
 //! macOS backend over the system framework's C API.
 //!
-//! UNTESTED: compiled by design (`cargo check --target aarch64-apple-darwin`)
-//! but never linked or run in CI.
+//! Tested in CI on GitHub's `macos-14` runner only.
 
 use std::ffi::c_void;
 use std::mem::ManuallyDrop;

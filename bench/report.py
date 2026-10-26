@@ -92,7 +92,7 @@ def main():
             p(f"| `{name}` | {fmt_ns(med)} | {fmt_ns(mean)} |")
         p("")
     p("## Not measured\n")
-    p("- macOS. The macOS backend has never been run; there are no macOS numbers.")
+    p("- macOS. The macOS backend passes its tests in CI, but no benchmarks have run there.")
     p("- A cold OS page cache. Every case had warm-up runs, so binaries and libraries were already in the page cache.")
     p("- Deno with a cold module cache, and sugarbun with a bundle cache (sugarbun has none yet, question 41).")
     print("\n".join(out))

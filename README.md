@@ -2,7 +2,7 @@
 
 sugarbun runs one sandboxed TypeScript or JavaScript tool and gives you JSON back.
 
-> First working version, not published. Built and tested on glibc Linux (`libjavascriptcoregtk-6.0`). The macOS backend compiles but has never been run. What works, what is stubbed, and the open calls are in [docs/implementation.md](docs/implementation.md).
+> First working version, not published. Built and tested on glibc Linux (`libjavascriptcoregtk-6.0`). macOS passes the test suite in CI (GitHub's Apple Silicon runner) but nobody has run it by hand. What works, what is stubbed, and the open calls are in [docs/implementation.md](docs/implementation.md).
 
 ## Highlights
 

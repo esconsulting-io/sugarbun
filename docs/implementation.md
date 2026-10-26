@@ -8,7 +8,7 @@ This page tracks the first working version against the plan. The plan itself is 
 | --- | --- |
 | `x86_64-unknown-linux-gnu`, Ubuntu 24.04, `libjavascriptcoregtk-6.0` 2.52.6 | Built, tested, benchmarked. |
 | Debian 13 (the pin) | CI job builds the CLI and runs the in-process engine tests in a `debian:trixie` container. Not run by hand. |
-| `aarch64-apple-darwin` | Type-checks (`scripts/check-macos.sh`, the whole workspace, Zig for C headers). Never linked, never run. A `macos-14` CI job builds and tests it and is allowed to fail. Treat macOS as untested. |
+| `aarch64-apple-darwin` | The full Rust test suite (engine, CLI, fetch, limits, Node built-ins, permissions, WebCrypto, C ABI) passes on GitHub's `macos-14` Apple Silicon runner. Nobody has run it by hand. There are no macOS benchmarks, and the Python tests have not run there. `scripts/check-macos.sh` type-checks it from Linux. |
 | `x86_64-apple-darwin`, `aarch64-unknown-linux-gnu` | Not attempted. |
 
 ## What works
@@ -49,7 +49,7 @@ Each of these is the default from [Open questions](decisions.md#open-questions),
 | 13 file access | As written. |
 | 14 caps | 128 MiB, 1 CPU, 30 s, overridable. Fails closed without a delegated cgroup. `SUGARBUN_CGROUP`. |
 | 15 second process | Yes: the same binary, an internal `--worker` flag, and a process-group `SIGKILL`. |
-| 16 macOS caps | `RLIMIT_AS` + `RLIMIT_CPU` + the process-group kill. Untested. |
+| 16 macOS caps | `RLIMIT_CPU` (timeout + 1 s) and the process-group kill, as proposed. **Not `RLIMIT_AS`**: macOS rejects it with `EINVAL` (seen on `macos-14`), so memory is a parent-side watchdog instead (see item 27 below). |
 | 17 network | The guest has no socket API and the worker code path does no HTTP. No seccomp or network namespace. |
 | 19 OS file sandbox | Path checks only. |
 | 20–23 process model | A library plus the CLI. No daemon. One context, one script, one process. Untrusted code is always in the worker. |
@@ -103,7 +103,8 @@ These need a yes or no from Luke. Each is implemented one way today.
 24. **No Python run handle or `cancel()`** (question 31 mentions one). Cancellation is `KeyboardInterrupt` / signals for now.
 25. **FFI details.** `sugarbun_limits` carries `worker_path`. `sugarbun_config` carries `allow_private_net`. The artifact struct includes the file bytes.
 26. **The `.sugar` `code` field** is the async-wrapped script (it sets `globalThis.__sugarbun_entry`), and `source_map` is shifted by its one header line. Should that wrapper be part of the format 1 contract?
-27. **The Python API shape**: `run(path, *, allow_net, allow_env, allow_read, allow_private_net, args, timeout_s, memory_mb, cpu, cli)` returns `RunResult(value, json, stderr)`, and `bundle()` returns `Artifact(hash, format, sugarbun_version, engine_target, code, source_map, bytes)`.
+27. **The macOS memory cap is a watchdog, not an rlimit.** The parent polls the worker's `phys_footprint` (`proc_pid_rusage`) every 5 ms and kills the process group above `--memory-mb`. It is coarser than a cgroup: a fast allocation can overshoot between polls. macOS also has no `PR_SET_PDEATHSIG`, so a killed supervisor leaves the worker running until its `RLIMIT_CPU` or its own exit.
+28. **The Python API shape**: `run(path, *, allow_net, allow_env, allow_read, allow_private_net, args, timeout_s, memory_mb, cpu, cli)` returns `RunResult(value, json, stderr)`, and `bundle()` returns `Artifact(hash, format, sugarbun_version, engine_target, code, source_map, bytes)`.
 
 ## Stubbed or not built
 
@@ -124,4 +125,4 @@ These need a yes or no from Luke. Each is implemented one way today.
 - **Library and FFI callers keep parent HTTP threads after a run ends.** Those threads time out at the run's deadline and are not joined. The CLI exits, so this does not apply to it.
 - **The binary is 22 MB stripped.** rolldown, oxc, SWC, and rustls are all linked, because a source `run` needs the bundler.
 - **`memory.peak` is lower than the worker's RSS.** The cgroup does not charge shared library pages that were already in the page cache, while RSS counts them. Both numbers are in `bench/RESULTS.md`.
-- **macOS `RLIMIT_AS` is unverified.** It may not limit anything on macOS, or JavaScriptCore's large virtual reservations may fail under it. Nobody has checked.
+- **The macOS memory cap can overshoot.** It is a 5 ms polling watchdog, not a kernel limit.

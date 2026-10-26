@@ -40,9 +40,8 @@ jobs:
           ldd target/debug/sugarbun | grep javascriptcoregtk-6.0
 
   macos:
-    name: macOS (experimental; never run by the author)
+    name: macOS (Apple Silicon, no cgroup)
     runs-on: macos-14
-    continue-on-error: true
     steps:
       - uses: actions/checkout@v4
       - name: Build

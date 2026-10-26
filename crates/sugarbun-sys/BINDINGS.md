@@ -39,5 +39,5 @@ Copy only the declarations the engine uses into `src/glib.rs` /
 `src/apple.rs`, keep the ownership notes, and run the test suite.
 
 Status: the GLib backend is built and tested on Linux (javascriptcoregtk-6.0
-2.52.6). The macOS backend type-checks with `cargo check --target
-aarch64-apple-darwin -p sugarbun-sys` but has never been linked or run.
+2.52.6, and the Debian 13 image in CI). The macOS backend passes the test
+suite on GitHub's `macos-14` runner; nobody has run it by hand.

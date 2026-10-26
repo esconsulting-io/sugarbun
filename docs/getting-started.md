@@ -1,6 +1,6 @@
 # Getting started
 
-Every example on this page is the contract. They run on Linux from a source build today. macOS compiles but is untested. Where the first version differs, [implementation](implementation.md) says so. On Linux, isolated runs need a delegated cgroup: `scripts/setup-cgroup.sh -- sugarbun run hello.ts`. The short page is the [README](../README.md). Settled calls and the questions still open are in [decisions](decisions.md).
+Every example on this page is the contract. They run on Linux from a source build today. macOS passes the test suite in CI only. Where the first version differs, [implementation](implementation.md) says so. On Linux, isolated runs need a delegated cgroup: `scripts/setup-cgroup.sh -- sugarbun run hello.ts`. The short page is the [README](../README.md). Settled calls and the questions still open are in [decisions](decisions.md).
 
 A tool is a module whose default export is a function. sugarbun calls it. `JSON.stringify` of the return value is the only thing that lands on stdout. `console.log` and `console.error` go to stderr, so a log line can't sneak into the result. A throw leaves stdout empty, prints the error on stderr, and exits non-zero. The return value has to be JSON: null, bool, number, string, array, or object. A function, a bigint, or `undefined` fails the run.
 
@@ -183,7 +183,7 @@ The caps we're planning for an agent tool are 128 MiB, one CPU, and 30 seconds. 
 sugarbun run tool.ts --memory-mb=128 --cpu=1 --timeout-s=30
 ```
 
-On Linux the memory and CPU caps are a cgroup on the worker. On macOS they are `setrlimit` plus a process-group kill for the clock. The flag names are the current default in the plan ([question 14](decisions.md#open-questions)).
+On Linux the memory and CPU caps are a cgroup on the worker. On macOS they are `setrlimit` plus a process-group kill for the clock. (In this first version, macOS memory is a parent-side watchdog, because macOS rejects `RLIMIT_AS`. See [implementation](implementation.md).) The flag names are the current default in the plan ([question 14](decisions.md#open-questions)).
 
 ## Python
 

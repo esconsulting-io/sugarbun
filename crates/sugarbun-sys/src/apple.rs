@@ -7,7 +7,7 @@
 //! protected with [`JSValueProtect`]. Strings created or copied here are
 //! released with [`JSStringRelease`].
 //!
-//! UNTESTED: this backend compiles by design but has not been run in CI.
+//! Tested in CI on GitHub's `macos-14` runner only.
 
 use std::os::raw::{c_char, c_double, c_uint, c_void};
 
