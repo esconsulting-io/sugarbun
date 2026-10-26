@@ -181,6 +181,8 @@ pub fn execute(
 
     #[cfg(target_os = "linux")]
     let procs = leaf.procs.clone();
+    #[cfg(target_os = "linux")]
+    let parent_pid = unsafe { libc::getpid() };
     #[cfg(target_os = "macos")]
     let (mem_bytes, cpu_secs) = (limits.memory_mb.saturating_mul(1024 * 1024), limits.timeout.as_secs().max(1) + 1);
 
@@ -198,6 +200,11 @@ pub fn execute(
             libc::setrlimit(libc::RLIMIT_CORE, &zero);
             #[cfg(target_os = "linux")]
             {
+                // A supervisor that is killed (a cancelled Python run, say)
+                // takes the worker with it.
+                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 || libc::getppid() != parent_pid {
+                    return Err(io::Error::other("the supervisor exited during startup"));
+                }
                 let fd = libc::open(procs.as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC);
                 if fd < 0 {
                     return Err(io::Error::last_os_error());

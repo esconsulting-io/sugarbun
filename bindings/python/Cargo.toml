@@ -1,0 +1,26 @@
+[package]
+name = "sugarbun-python"
+description = "Python bindings for sugarbun (PyO3)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish = false
+
+[lib]
+name = "_sugarbun"
+crate-type = ["cdylib"]
+
+[features]
+default = []
+# The trusted in-process Context. Links JavaScriptCore into CPython, so it
+# is off in the default wheel (question 24).
+context = ["dep:sugarbun"]
+
+[dependencies]
+pyo3 = { version = "0.30", features = ["extension-module", "abi3-py39"] }
+serde_json = "1"
+sha2 = "0.10"
+libc = "0.2"
+sugarbun = { workspace = true, optional = true }

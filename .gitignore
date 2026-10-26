@@ -28,3 +28,4 @@ __pycache__/
 *.so
 .venv/
 bench/out/
+bindings/python/python/sugarbun/_bin/

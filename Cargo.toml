@@ -5,6 +5,7 @@ members = [
     "crates/sugarbun",
     "crates/sugarbun-cli",
     "crates/sugarbun-ffi",
+    "bindings/python",
 ]
 default-members = [
     "crates/sugarbun-sys",
@@ -25,4 +26,4 @@ sugarbun-sys = { path = "crates/sugarbun-sys", version = "0.0.0" }
 sugarbun = { path = "crates/sugarbun", version = "0.0.0" }
 
 [profile.release]
-debug = "line-tables-only"
+strip = true
