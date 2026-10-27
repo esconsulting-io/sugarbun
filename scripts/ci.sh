@@ -16,6 +16,15 @@ python3 -m venv "$VENV"
 (cd bindings/python && VIRTUAL_ENV="$VENV" PATH="$VENV/bin:$PATH" maturin develop -q)
 SUGARBUN_CLI="$PWD/target/debug/sugarbun" scripts/setup-cgroup.sh -- "$VENV/bin/pytest" -q bindings/python/tests
 
+# The pydantic-ai code-mode example. Offline: its network tests skip.
+if command -v uv >/dev/null; then
+  (cd examples/agents/pydantic-ai-codemode && uv sync --locked -q &&
+    SKIP_NETWORK_TESTS=1 SUGARBUN_CLI="$PWD/../../../target/debug/sugarbun" \
+      ../../../scripts/setup-cgroup.sh -- uv run --locked pytest -q)
+else
+  echo "skipping the pydantic-ai example tests (uv not installed)"
+fi
+
 if "$VENV/bin/pip" install -q ziglang 2>/dev/null; then
   PYTHON="$VENV/bin/python" scripts/check-macos.sh
 else
