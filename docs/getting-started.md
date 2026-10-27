@@ -189,7 +189,7 @@ sugarbun run tool.sugar --allow-net=api.example.com
 The caps we're planning for an agent tool are 128 MiB, one CPU, and 30 seconds. Change them per run:
 
 ```bash
-sugarbun run tool.ts --memory-mb=128 --cpu=1 --timeout-s=30
+sugarbun run tool.ts --memory-mb=128 --cpu=1 --timeout-s=30 --max-body-mb=1
 ```
 
 Output is capped too. A result over `--max-stdout-bytes` (1 MiB by default) fails the run with exit 4. At most `--max-stderr-bytes` (1 MiB by default) of the tool's logs are kept: the first half and the last half, with a `[sugarbun: N bytes of stderr truncated]` marker between them. Python takes the same caps as `max_stdout_bytes` and `max_stderr_bytes`.
@@ -197,6 +197,8 @@ Output is capped too. A result over `--max-stdout-bytes` (1 MiB by default) fail
 ```bash
 sugarbun run tool.ts --max-stdout-bytes=4194304 --max-stderr-bytes=65536
 ```
+
+`--max-body-mb` caps each `fetch` request body and each response body (default 1 MiB, at most 1024). Raise it for large uploads or long model responses.
 
 On Linux the memory and CPU caps are a cgroup on the worker. On macOS they are `setrlimit` plus a process-group kill for the clock. (In this first version, macOS memory is a parent-side watchdog, because macOS rejects `RLIMIT_AS`. See [implementation](implementation.md).) The flag names are the current default in the plan ([question 14](decisions.md#open-questions)).
 
