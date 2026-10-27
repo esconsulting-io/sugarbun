@@ -18,7 +18,8 @@ ITER=30
 HEAVY=10
 if [[ -n "${QUICK:-}" ]]; then ITER=5; HEAVY=3; fi
 
-cargo build --release -p sugarbun-cli -p sugarbun --example run_stats
+cargo build --release -p sugarbun-cli
+cargo build --release -p sugarbun --example run_stats
 
 python3 bench/https_server.py --cert "$CERTS" --port "$PORT" &
 SERVER=$!
