@@ -1400,14 +1400,28 @@
   }
 
   return {
-    start(argsJson) {
+    // Without `exportName`, call the default export with the one --args
+    // value. With it, `argsJson` is {"names": [...], "args": {...}}: named
+    // arguments go to positional parameters by name, and an omitted one is
+    // undefined so its default applies.
+    start(argsJson, exportName) {
       const entry = G.__sugarbun_entry;
       delete G.__sugarbun_entry;
       report((async () => {
         const mod = await entry;
-        const fn = mod && mod.default;
-        if (typeof fn !== "function") throw new TypeError("the module's default export is not a function");
-        return argsJson === undefined ? await fn() : await fn(JSON.parse(argsJson));
+        if (exportName === undefined) {
+          const fn = mod && mod.default;
+          if (typeof fn !== "function") throw new TypeError("the module's default export is not a function");
+          return argsJson === undefined ? await fn() : await fn(JSON.parse(argsJson));
+        }
+        const has = (o, k) => o !== null && typeof o === "object" && Object.prototype.hasOwnProperty.call(o, k);
+        const fn = has(mod, exportName) ? mod[exportName] : undefined;
+        if (typeof fn !== "function") {
+          throw new TypeError(`the module has no exported function ${JSON.stringify(exportName)}`);
+        }
+        const call = JSON.parse(argsJson);
+        const named = call.args || {};
+        return await fn(...call.names.map((n) => (has(named, n) ? named[n] : undefined)));
       })());
     },
     finishEval(value) {

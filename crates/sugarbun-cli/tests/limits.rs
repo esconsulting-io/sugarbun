@@ -176,6 +176,7 @@ fn worker_exits_when_its_parent_channel_closes() {
         source_url: "sugarbun:eval".into(),
         source_map: None,
         args: None,
+        export: None,
         env: vec![],
         read_prefixes: vec![],
         max_body: sugarbun::protocol::MAX_BODY,

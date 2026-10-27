@@ -51,6 +51,8 @@ pub fn wrap_esm(code: &str, display: &str) -> Result<String, Diagnostic> {
     // (start, end, replacement), applied back to front.
     let mut edits: Vec<(usize, usize, String)> = Vec::new();
     let mut default_local: Option<String> = None;
+    // (exported, local) for every named export.
+    let mut named: Vec<(String, String)> = Vec::new();
     let blank = |s: &str| s.chars().filter(|c| *c == '\n').collect::<String>();
 
     for item in &module.body {
@@ -65,6 +67,8 @@ pub fn wrap_esm(code: &str, display: &str) -> Result<String, Diagnostic> {
                         let name = export_name(exported);
                         if name == "default" {
                             default_local = Some(export_name(&s.orig));
+                        } else {
+                            named.push((name, export_name(&s.orig)));
                         }
                     }
                 }
@@ -114,6 +118,22 @@ pub fn wrap_esm(code: &str, display: &str) -> Result<String, Diagnostic> {
             }
             ModuleDecl::ExportDecl(d) => {
                 edits.push((off(d.span.lo), off(d.decl.span().lo), String::new()));
+                match &d.decl {
+                    swc_ecma_ast::Decl::Fn(f) => {
+                        named.push((f.ident.sym.to_string(), f.ident.sym.to_string()))
+                    }
+                    swc_ecma_ast::Decl::Class(c) => {
+                        named.push((c.ident.sym.to_string(), c.ident.sym.to_string()))
+                    }
+                    swc_ecma_ast::Decl::Var(v) => {
+                        for decl in &v.decls {
+                            if let swc_ecma_ast::Pat::Ident(i) = &decl.name {
+                                named.push((i.id.sym.to_string(), i.id.sym.to_string()));
+                            }
+                        }
+                    }
+                    _ => {}
+                }
             }
             other => {
                 let loc = cm.lookup_char_pos(other.span().lo);
@@ -134,9 +154,18 @@ pub fn wrap_esm(code: &str, display: &str) -> Result<String, Diagnostic> {
     for (a, b, r) in edits {
         body.replace_range(a..b, &r);
     }
-    let ret = match default_local {
-        Some(name) => format!("return {{ default: {name} }};"),
-        None => "return {};".to_string(),
+    let mut fields: Vec<String> = Vec::new();
+    if let Some(name) = default_local {
+        fields.push(format!("default: {name}"));
+    }
+    for (exported, local) in named {
+        let key = serde_json::to_string(&exported).expect("a string serializes");
+        fields.push(format!("{key}: {local}"));
+    }
+    let ret = if fields.is_empty() {
+        "return {};".to_string()
+    } else {
+        format!("return {{ {} }};", fields.join(", "))
     };
     Ok(format!("{WRAP_HEAD}{body}\n{ret}\n}})();\n"))
 }
@@ -827,8 +856,19 @@ mod tests {
         assert!(w.contains("return { default: named };"), "{w}");
         let w = wrap_esm("export const a = 1;\nexport function b() {}\n", "b.js").unwrap();
         assert!(
-            w.contains("const a = 1;") && w.contains("return {};"),
+            w.contains("const a = 1;") && w.contains(r#"return { "a": a, "b": b };"#),
             "{w}"
+        );
+        let w = wrap_esm(
+            "function f() {}\nexport { f as tool, f as default };\n",
+            "b.js",
+        )
+        .unwrap();
+        assert!(w.contains(r#"return { default: f, "tool": f };"#), "{w}");
+        assert!(
+            wrap_esm("const x = 1;\n", "b.js")
+                .unwrap()
+                .contains("return {};")
         );
         assert!(wrap_esm("import x from 'y';\nexport default x;\n", "b.js").is_err());
     }

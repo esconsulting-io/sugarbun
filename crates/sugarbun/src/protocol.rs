@@ -44,6 +44,10 @@ pub enum Mode {
     Module,
     /// `sugarbun eval`: the completion value of the script is the result.
     Eval,
+    /// A warm worker: no script in the init frame. [`ParentMsg::Load`] binds
+    /// it to one bundle, and each [`ParentMsg::Call`] runs in a fresh
+    /// global context.
+    Warm,
 }
 
 /// First frame, parent to worker.
@@ -53,8 +57,13 @@ pub struct Init {
     pub code: String,
     pub source_url: String,
     pub source_map: Option<String>,
-    /// The raw `--args` JSON, already validated by the parent.
+    /// The raw `--args` JSON, already validated by the parent. With
+    /// `export`, the `{"names": [...], "args": {...}}` call from
+    /// [`crate::toolkit::map_args`].
     pub args: Option<String>,
+    /// Call this named export instead of the default export.
+    #[serde(default)]
+    pub export: Option<String>,
     /// Granted names only. `None` means granted but unset.
     pub env: Vec<(String, Option<String>)>,
     /// Canonical absolute prefixes.
@@ -75,6 +84,27 @@ pub enum WorkerMsg {
         url: String,
         headers: Vec<(String, String)>,
     },
+    /// Answer to [`ParentMsg::Load`]. `error` is set when the worker refused.
+    Loaded { hash: String, error: Option<String> },
+    /// Answer to [`ParentMsg::Call`]. The body is `value_len` bytes of value
+    /// (the JSON result, or the formatted error for `guest` and `internal`)
+    /// followed by the call's captured stderr.
+    Result {
+        call: u64,
+        status: CallStatus,
+        value_len: usize,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CallStatus {
+    Ok,
+    /// The tool threw, returned a non-JSON value, or never settled.
+    Guest,
+    /// The result was over the call's `max_stdout`; no value is sent.
+    Over,
+    Internal,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -96,6 +126,26 @@ pub enum ParentMsg {
     /// rejected the promise; this only releases the worker's slot.
     Aborted {
         id: u32,
+    },
+    /// Warm worker: bind to this bundle (code in the body). A worker bound
+    /// to another hash refuses.
+    Load {
+        hash: String,
+        source_url: String,
+        source_map: Option<String>,
+    },
+    /// Warm worker: call one export of the loaded bundle in a new global
+    /// context, with this call's grants.
+    Call {
+        call: u64,
+        export: String,
+        /// From [`crate::toolkit::map_args`].
+        args: String,
+        env: Vec<(String, Option<String>)>,
+        read_prefixes: Vec<String>,
+        max_body: usize,
+        max_stdout: usize,
+        max_stderr: usize,
     },
 }
 

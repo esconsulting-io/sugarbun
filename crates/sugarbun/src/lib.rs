@@ -13,6 +13,8 @@ pub mod permissions;
 pub mod prepare;
 pub mod protocol;
 pub mod supervisor;
+pub mod toolkit;
+pub mod warm;
 pub mod worker;
 
 #[cfg(target_os = "linux")]
@@ -151,6 +153,89 @@ pub fn bundle_with(entry: &Path, report: &mut dyn FnMut(&Diagnostic)) -> Result<
     }
 }
 
+/// Bundle `entry`; as a toolkit when `toolkit` is set (inspect first, the
+/// toolkit import policy, and the tools recorded in the artifact).
+pub fn bundle_as(
+    entry: &Path,
+    toolkit: bool,
+    report: &mut dyn FnMut(&Diagnostic),
+) -> Result<BundleArtifact> {
+    match file_kind(entry)? {
+        FileKind::Source => prepare::prepare_source_as(entry, toolkit, report),
+        FileKind::Sugar => Err(Error::Usage(format!(
+            "{} is already a .sugar file",
+            entry.display()
+        ))),
+    }
+}
+
+/// Bundle one module given as a string (no `node_modules`). `filename`
+/// names it (`toolkit.ts`) and picks TypeScript or JavaScript.
+pub fn bundle_source(
+    source: &str,
+    filename: &str,
+    toolkit: bool,
+    report: &mut dyn FnMut(&Diagnostic),
+) -> Result<BundleArtifact> {
+    prepare::prepare_string(source, filename, toolkit, report)
+}
+
+/// Load a toolkit for `run --export` or a warm worker: a source file is
+/// bundled as a toolkit, a `.sugar` file must carry toolkit metadata.
+pub fn load_toolkit(path: &Path, report: &mut dyn FnMut(&Diagnostic)) -> Result<BundleArtifact> {
+    match file_kind(path)? {
+        FileKind::Source => prepare::prepare_source_as(path, true, report),
+        FileKind::Sugar => {
+            let a = artifact::read_sugar(path)?;
+            if a.tools.is_none() {
+                return Err(Error::Usage(format!(
+                    "{} has no toolkit metadata; bundle it with `sugarbun bundle --toolkit`",
+                    path.display()
+                )));
+            }
+            prepare::check_script(&a.code, a.source_map.as_deref(), report)?;
+            Ok(a)
+        }
+    }
+}
+
+/// Call one export of a toolkit in a worker. `args` is a JSON object of
+/// named arguments, mapped to positional parameters by the tool's
+/// `param_names`. The network grant is the tool's `@allowNet`, intersected
+/// with `grants.net` when that is not empty.
+pub fn run_export(
+    path: &Path,
+    export: &str,
+    args: &serde_json::Value,
+    grants: &Grants,
+    limits: &Limits,
+    config: &RunConfig,
+) -> Result<RunOutput> {
+    let a = load_toolkit(path, &mut |d| (config.on_diagnostic)(d))?;
+    let tools = a.tools.as_deref().unwrap_or_default();
+    let tool = tools
+        .iter()
+        .find(|t| t.export_name == export)
+        .ok_or_else(|| no_such_tool(export, tools))?;
+    let call = toolkit::map_args(tool, args)?;
+    let grants = toolkit::effective_grants(tool, grants);
+    let script = supervisor::Script {
+        mode: protocol::Mode::Module,
+        code: a.code,
+        source_url: prepare::BUNDLE_URL.into(),
+        source_map: a.source_map,
+        export: Some(export.to_string()),
+    };
+    supervisor::execute(script, &grants, limits, Some(&call), config)
+}
+
+pub(crate) fn no_such_tool(export: &str, tools: &[toolkit::ToolPreview]) -> Error {
+    let names: Vec<&str> = tools.iter().map(|t| t.export_name.as_str()).collect();
+    Error::Usage(format!(
+        "the toolkit has no tool export {export:?}; its exports are {names:?}"
+    ))
+}
+
 /// The same install and checks as `run`, writing nothing. On a `.sugar` file
 /// only the SWC pass runs on `code`.
 pub fn check(path: &Path, report: &mut dyn FnMut(&Diagnostic)) -> Result<()> {
@@ -192,6 +277,7 @@ pub fn eval(code: &str, grants: &Grants, limits: &Limits, config: &RunConfig) ->
         code: code.to_string(),
         source_url: "sugarbun:eval".into(),
         source_map: None,
+        export: None,
     };
     supervisor::execute(script, grants, limits, None, config)
 }

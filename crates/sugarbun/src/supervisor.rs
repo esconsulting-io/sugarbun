@@ -35,7 +35,7 @@ use crate::protocol::{
 use crate::{Error, LimitKind, Result, net, worker};
 
 /// Process groups of the workers this process is supervising right now.
-static ACTIVE: Mutex<Vec<libc::pid_t>> = Mutex::new(Vec::new());
+pub(crate) static ACTIVE: Mutex<Vec<libc::pid_t>> = Mutex::new(Vec::new());
 
 /// Kill every worker this process is supervising (`SIGKILL` to each process
 /// group). Each `execute` still reaps its worker and removes its cgroup
@@ -59,6 +59,8 @@ pub struct Script {
     pub code: String,
     pub source_url: String,
     pub source_map: Option<String>,
+    /// A toolkit call: the named export instead of the default export.
+    pub export: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -141,7 +143,7 @@ fn worker_exe(config: &RunConfig) -> Result<PathBuf> {
 
 /// Writes that never raise `SIGPIPE`: a killed worker must not take the
 /// parent with it.
-struct Channel(UnixStream);
+pub(crate) struct Channel(pub(crate) UnixStream);
 
 impl Write for Channel {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
@@ -161,7 +163,7 @@ impl Write for Channel {
     }
 }
 
-fn channel_pair() -> Result<(UnixStream, UnixStream)> {
+pub(crate) fn channel_pair() -> Result<(UnixStream, UnixStream)> {
     let (a, b) = UnixStream::pair().map_err(|e| Error::Sandbox(format!("socketpair: {e}")))?;
     #[cfg(target_os = "macos")]
     for s in [&a, &b] {
@@ -179,56 +181,20 @@ fn channel_pair() -> Result<(UnixStream, UnixStream)> {
     Ok((a, b))
 }
 
-pub fn execute(
-    script: Script,
-    grants: &Grants,
-    limits: &Limits,
-    args_json: Option<&str>,
-    config: &RunConfig,
-) -> Result<RunOutput> {
-    if let Some(a) = args_json {
-        serde_json::from_str::<serde::de::IgnoredAny>(a)
-            .map_err(|e| Error::Usage(format!("--args is not valid JSON: {e}")))?;
-    }
-    if limits.memory_mb == 0 || limits.cpus == 0 || limits.timeout.is_zero() {
-        return Err(Error::Usage("limits must be positive".into()));
-    }
-    if limits.max_body_mb == 0 || limits.max_body_mb > crate::permissions::MAX_BODY_MB_LIMIT {
-        return Err(Error::Usage(format!(
-            "the body cap must be between 1 and {} MiB",
-            crate::permissions::MAX_BODY_MB_LIMIT
-        )));
-    }
-    let max_body = limits.max_body_bytes();
-    let prefixes = grants.canonical_read_prefixes()?;
-    let env = grants
-        .env_names
-        .iter()
-        .map(|n| (n.clone(), std::env::var(n).ok()))
-        .collect();
-    let init = Init {
-        mode: script.mode,
-        code: script.code,
-        source_url: script.source_url,
-        source_map: script.source_map,
-        args: args_json.map(str::to_string),
-        env,
-        read_prefixes: prefixes
-            .iter()
-            .map(|p| p.to_string_lossy().into_owned())
-            .collect(),
-        max_body,
-    };
-    let client = net::Client::new(grants).map_err(Error::Usage)?;
-    let exe = worker_exe(config)?;
-
-    let (parent_sock, child_sock) = channel_pair()?;
-
-    #[cfg(target_os = "linux")]
-    let leaf = crate::cgroup::Leaf::create(limits)?;
-
-    let child_fd = child_sock.as_raw_fd();
-    let mut cmd = Command::new(&exe);
+/// The worker's command: `--worker`, an empty environment, null stdin,
+/// piped stdout and stderr, its own process group, the channel on
+/// [`WORKER_FD`], no core dumps, and (Linux) the cgroup leaf and
+/// `PR_SET_PDEATHSIG`, or (macOS) `RLIMIT_CPU` when `cpu_secs` is set.
+///
+/// `PR_SET_PDEATHSIG` fires when the thread that forks exits, so the thread
+/// that spawns this command must outlive the worker.
+pub(crate) fn worker_command(
+    exe: &std::path::Path,
+    child_fd: i32,
+    #[cfg(target_os = "linux")] procs: std::ffi::CString,
+    #[cfg(target_os = "macos")] cpu_secs: Option<u64>,
+) -> Command {
+    let mut cmd = Command::new(exe);
     cmd.arg("--worker")
         .env_clear()
         .stdin(Stdio::null())
@@ -237,14 +203,7 @@ pub fn execute(
         .process_group(0);
 
     #[cfg(target_os = "linux")]
-    let procs = leaf.procs.clone();
-    #[cfg(target_os = "linux")]
     let parent_pid = unsafe { libc::getpid() };
-    #[cfg(target_os = "macos")]
-    let (mem_bytes, cpu_secs) = (
-        limits.memory_mb.saturating_mul(1024 * 1024),
-        limits.timeout.as_secs().max(1) + 1,
-    );
 
     // SAFETY: only async-signal-safe calls between fork and exec. A failing
     // step reports `step * STEP + errno` so the parent can say which one.
@@ -291,7 +250,7 @@ pub fn execute(
             // maps far more address space than any useful cap; memory is
             // watched from the parent instead (see `watch_memory`).
             #[cfg(target_os = "macos")]
-            {
+            if let Some(cpu_secs) = cpu_secs {
                 let cpu = libc::rlimit {
                     rlim_cur: cpu_secs,
                     rlim_max: cpu_secs + 1,
@@ -303,33 +262,110 @@ pub fn execute(
             Ok(())
         });
     }
+    cmd
+}
+
+/// What a failed `spawn` of [`worker_command`] means.
+pub(crate) fn spawn_error(
+    e: io::Error,
+    #[cfg(target_os = "linux")] leaf_path: &std::path::Path,
+    exe: &std::path::Path,
+) -> Error {
+    let e = match e.raw_os_error() {
+        Some(code) if code >= STEP => {
+            let step = match code / STEP {
+                1 => "putting the channel on fd 3",
+                2 => "PR_SET_PDEATHSIG",
+                3 => "joining the cgroup leaf",
+                4 => "setrlimit(RLIMIT_CPU)",
+                _ => "worker setup",
+            };
+            let inner = io::Error::from_raw_os_error(code % STEP);
+            io::Error::new(inner.kind(), format!("{step}: {inner}"))
+        }
+        _ => e,
+    };
+    #[cfg(target_os = "linux")]
+    if e.kind() == io::ErrorKind::PermissionDenied {
+        return Error::Sandbox(format!(
+            "the worker could not join {}: {e}. The supervisor has to run inside the delegated \
+             cgroup tree, in a sibling of the worker leaves (see scripts/setup-cgroup.sh)",
+            leaf_path.display()
+        ));
+    }
+    Error::Sandbox(format!("starting the worker ({}): {e}", exe.display()))
+}
+
+pub fn execute(
+    script: Script,
+    grants: &Grants,
+    limits: &Limits,
+    args_json: Option<&str>,
+    config: &RunConfig,
+) -> Result<RunOutput> {
+    if let Some(a) = args_json {
+        serde_json::from_str::<serde::de::IgnoredAny>(a)
+            .map_err(|e| Error::Usage(format!("--args is not valid JSON: {e}")))?;
+    }
+    if limits.memory_mb == 0 || limits.cpus == 0 || limits.timeout.is_zero() {
+        return Err(Error::Usage("limits must be positive".into()));
+    }
+    if limits.max_body_mb == 0 || limits.max_body_mb > crate::permissions::MAX_BODY_MB_LIMIT {
+        return Err(Error::Usage(format!(
+            "the body cap must be between 1 and {} MiB",
+            crate::permissions::MAX_BODY_MB_LIMIT
+        )));
+    }
+    let max_body = limits.max_body_bytes();
+    let prefixes = grants.canonical_read_prefixes()?;
+    let env = grants
+        .env_names
+        .iter()
+        .map(|n| (n.clone(), std::env::var(n).ok()))
+        .collect();
+    let init = Init {
+        mode: script.mode,
+        code: script.code,
+        source_url: script.source_url,
+        source_map: script.source_map,
+        args: args_json.map(str::to_string),
+        export: script.export,
+        env,
+        read_prefixes: prefixes
+            .iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect(),
+        max_body,
+    };
+    let client = net::Client::new(grants).map_err(Error::Usage)?;
+    let exe = worker_exe(config)?;
+
+    let (parent_sock, child_sock) = channel_pair()?;
+
+    #[cfg(target_os = "linux")]
+    let leaf = crate::cgroup::Leaf::create(limits)?;
+
+    let child_fd = child_sock.as_raw_fd();
+    #[cfg(target_os = "macos")]
+    let mem_bytes = limits.memory_mb.saturating_mul(1024 * 1024);
+    let mut cmd = worker_command(
+        &exe,
+        child_fd,
+        #[cfg(target_os = "linux")]
+        leaf.procs.clone(),
+        #[cfg(target_os = "macos")]
+        Some(limits.timeout.as_secs().max(1) + 1),
+    );
 
     let started = Instant::now();
     let deadline = started + limits.timeout;
     let mut child = cmd.spawn().map_err(|e| {
-        let e = match e.raw_os_error() {
-            Some(code) if code >= STEP => {
-                let step = match code / STEP {
-                    1 => "putting the channel on fd 3",
-                    2 => "PR_SET_PDEATHSIG",
-                    3 => "joining the cgroup leaf",
-                    4 => "setrlimit(RLIMIT_CPU)",
-                    _ => "worker setup",
-                };
-                let inner = io::Error::from_raw_os_error(code % STEP);
-                io::Error::new(inner.kind(), format!("{step}: {inner}"))
-            }
-            _ => e,
-        };
-        #[cfg(target_os = "linux")]
-        if e.kind() == io::ErrorKind::PermissionDenied {
-            return Error::Sandbox(format!(
-                "the worker could not join {}: {e}. The supervisor has to run inside the delegated \
-                 cgroup tree, in a sibling of the worker leaves (see scripts/setup-cgroup.sh)",
-                leaf.path().display()
-            ));
-        }
-        Error::Sandbox(format!("starting the worker ({}): {e}", exe.display()))
+        spawn_error(
+            e,
+            #[cfg(target_os = "linux")]
+            leaf.path(),
+            &exe,
+        )
     })?;
     drop(child_sock);
     let pid = child.id() as libc::pid_t;
@@ -607,7 +643,7 @@ fn read_stderr(mut r: impl Read, cap: usize, forward: bool) -> Vec<u8> {
 /// process group when it passes the cap. Coarser than a cgroup: a fast
 /// allocation can overshoot between polls.
 #[cfg(target_os = "macos")]
-fn watch_memory(pid: libc::pid_t, cap: u64, exceeded: &AtomicBool, done: &AtomicBool) {
+pub(crate) fn watch_memory(pid: libc::pid_t, cap: u64, exceeded: &AtomicBool, done: &AtomicBool) {
     while !done.load(Ordering::SeqCst) {
         let mut info: libc::rusage_info_v2 = unsafe { std::mem::zeroed() };
         let r = unsafe {
@@ -714,14 +750,12 @@ fn serve(
     }
     drop(init);
     let mut reader = sock;
-    let inflight = Arc::new(Mutex::new(InFlight::default()));
-    let mut threads = Vec::new();
-    let grants = Arc::new(grants);
+    let mut server = FetchServer::new(writer, grants, client, deadline, max_body);
     loop {
         let frame: std::result::Result<Option<(WorkerMsg, Vec<u8>)>, FrameError> =
             protocol::read_frame(&mut reader, protocol::max_worker_frame(max_body));
         match frame {
-            Ok(Some((WorkerMsg::Abort { id }, _))) => inflight.lock().unwrap().abort(id),
+            Ok(Some((WorkerMsg::Abort { id }, _))) => server.abort(id),
             Ok(Some((
                 WorkerMsg::Fetch {
                     id,
@@ -731,94 +765,150 @@ fn serve(
                 },
                 body,
             ))) => {
-                let admitted = inflight.lock().unwrap().admit(id, &client);
-                let (agent, helpers) = match admitted {
-                    Admit::Start(a, h) => (a, h),
-                    Admit::Refuse(message) => {
-                        let msg = ParentMsg::Error { id, message };
-                        let _ = protocol::write_frame(&mut *writer.lock().unwrap(), &msg, &[]);
-                        continue;
-                    }
-                    Admit::Hostile => {
-                        let _ = reader.shutdown(std::net::Shutdown::Both);
-                        break;
-                    }
-                };
-                let (out, slots, grants) = (writer.clone(), inflight.clone(), grants.clone());
-                let spawned =
-                    thread::Builder::new()
-                        .name("sugarbun-fetch".into())
-                        .spawn(move || {
-                            let res = net::perform(
-                                &agent, &grants, &method, &url, &headers, body, deadline, max_body,
-                            );
-                            let aborted = slots
-                                .lock()
-                                .unwrap()
-                                .slots
-                                .get(&id)
-                                .is_none_or(|s| s.aborted);
-                            // Past the deadline the worker is about to be killed. An
-                            // answer now would only let it finish a run that is over.
-                            if Instant::now() < deadline {
-                                let mut w = out.lock().unwrap();
-                                let _ = match (aborted, res) {
-                                    (true, _) => protocol::write_frame(
-                                        &mut *w,
-                                        &ParentMsg::Aborted { id },
-                                        &[],
-                                    ),
-                                    (false, Ok(r)) => protocol::write_frame(
-                                        &mut *w,
-                                        &ParentMsg::Response {
-                                            id,
-                                            status: r.status,
-                                            status_text: r.status_text,
-                                            url: r.url,
-                                            redirected: r.redirected,
-                                            headers: r.headers,
-                                        },
-                                        &r.body,
-                                    ),
-                                    (false, Err(message)) => protocol::write_frame(
-                                        &mut *w,
-                                        &ParentMsg::Error { id, message },
-                                        &[],
-                                    ),
-                                };
-                            }
-                            // A DNS lookup that timed out is still running on its
-                            // helper thread; the slot stays taken until it is gone.
-                            while helpers.load(std::sync::atomic::Ordering::SeqCst) > 0 {
-                                thread::sleep(Duration::from_millis(10));
-                            }
-                            slots.lock().unwrap().slots.remove(&id);
-                        });
-                match spawned {
-                    Ok(t) => threads.push(t),
-                    Err(e) => {
-                        inflight.lock().unwrap().slots.remove(&id);
-                        let message = format!("could not start the request: {e}");
-                        let msg = ParentMsg::Error { id, message };
-                        let _ = protocol::write_frame(&mut *writer.lock().unwrap(), &msg, &[]);
-                    }
+                if !server.fetch(id, method, url, headers, body) {
+                    let _ = reader.shutdown(std::net::Shutdown::Both);
+                    break;
                 }
-                // Reap finished threads so the list stays short on long runs.
-                threads.retain(|t: &thread::JoinHandle<()>| !t.is_finished());
             }
             Ok(None) | Err(FrameError::Io(_)) => break,
-            Err(FrameError::TooLarge(_) | FrameError::Malformed(_)) => {
-                // Hostile or broken input. Stop serving this worker.
+            // Hostile or broken input (a warm-worker frame here is too).
+            // Stop serving this worker.
+            Ok(Some(_)) | Err(FrameError::TooLarge(_) | FrameError::Malformed(_)) => {
                 let _ = reader.shutdown(std::net::Shutdown::Both);
                 break;
             }
         }
     }
-    // The worker is gone (or hostile): stop every request, then wait for the
-    // threads. Shutdown interrupts a connected socket at once; a connect or
-    // DNS lookup in progress ends within CONNECT_TIMEOUT.
-    inflight.lock().unwrap().abort_all();
-    for t in threads {
-        let _ = t.join();
+    server.finish();
+}
+
+/// The parent side of `fetch` for one run or one warm call: admits each
+/// request, performs it on its own thread under `grants`, and writes the
+/// answer on the channel.
+pub(crate) struct FetchServer {
+    writer: Arc<Mutex<Channel>>,
+    inflight: Arc<Mutex<InFlight>>,
+    threads: Vec<thread::JoinHandle<()>>,
+    grants: Arc<Grants>,
+    client: net::Client,
+    deadline: Instant,
+    max_body: usize,
+}
+
+impl FetchServer {
+    pub(crate) fn new(
+        writer: Arc<Mutex<Channel>>,
+        grants: Grants,
+        client: net::Client,
+        deadline: Instant,
+        max_body: usize,
+    ) -> Self {
+        FetchServer {
+            writer,
+            inflight: Arc::new(Mutex::new(InFlight::default())),
+            threads: Vec::new(),
+            grants: Arc::new(grants),
+            client,
+            deadline,
+            max_body,
+        }
+    }
+
+    pub(crate) fn abort(&mut self, id: u32) {
+        self.inflight.lock().unwrap().abort(id);
+    }
+
+    /// Start one request. False when the worker reused a live id, which a
+    /// well-behaved worker never does: the caller stops serving it.
+    pub(crate) fn fetch(
+        &mut self,
+        id: u32,
+        method: String,
+        url: String,
+        headers: Vec<(String, String)>,
+        body: Vec<u8>,
+    ) -> bool {
+        let admitted = self.inflight.lock().unwrap().admit(id, &self.client);
+        let (agent, helpers) = match admitted {
+            Admit::Start(a, h) => (a, h),
+            Admit::Refuse(message) => {
+                let msg = ParentMsg::Error { id, message };
+                let _ = protocol::write_frame(&mut *self.writer.lock().unwrap(), &msg, &[]);
+                return true;
+            }
+            Admit::Hostile => return false,
+        };
+        let (out, slots, grants) = (
+            self.writer.clone(),
+            self.inflight.clone(),
+            self.grants.clone(),
+        );
+        let (deadline, max_body) = (self.deadline, self.max_body);
+        let spawned = thread::Builder::new()
+            .name("sugarbun-fetch".into())
+            .spawn(move || {
+                let res = net::perform(
+                    &agent, &grants, &method, &url, &headers, body, deadline, max_body,
+                );
+                let aborted = slots
+                    .lock()
+                    .unwrap()
+                    .slots
+                    .get(&id)
+                    .is_none_or(|s| s.aborted);
+                // Past the deadline the worker is about to be killed. An
+                // answer now would only let it finish a run that is over.
+                if Instant::now() < deadline {
+                    let mut w = out.lock().unwrap();
+                    let _ = match (aborted, res) {
+                        (true, _) => {
+                            protocol::write_frame(&mut *w, &ParentMsg::Aborted { id }, &[])
+                        }
+                        (false, Ok(r)) => protocol::write_frame(
+                            &mut *w,
+                            &ParentMsg::Response {
+                                id,
+                                status: r.status,
+                                status_text: r.status_text,
+                                url: r.url,
+                                redirected: r.redirected,
+                                headers: r.headers,
+                            },
+                            &r.body,
+                        ),
+                        (false, Err(message)) => {
+                            protocol::write_frame(&mut *w, &ParentMsg::Error { id, message }, &[])
+                        }
+                    };
+                }
+                // A DNS lookup that timed out is still running on its
+                // helper thread; the slot stays taken until it is gone.
+                while helpers.load(std::sync::atomic::Ordering::SeqCst) > 0 {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                slots.lock().unwrap().slots.remove(&id);
+            });
+        match spawned {
+            Ok(t) => self.threads.push(t),
+            Err(e) => {
+                self.inflight.lock().unwrap().slots.remove(&id);
+                let message = format!("could not start the request: {e}");
+                let msg = ParentMsg::Error { id, message };
+                let _ = protocol::write_frame(&mut *self.writer.lock().unwrap(), &msg, &[]);
+            }
+        }
+        // Reap finished threads so the list stays short on long runs.
+        self.threads.retain(|t| !t.is_finished());
+        true
+    }
+
+    /// Stop every request, then wait for the threads. Shutdown interrupts a
+    /// connected socket at once; a connect or DNS lookup in progress ends
+    /// within CONNECT_TIMEOUT.
+    pub(crate) fn finish(self) {
+        self.inflight.lock().unwrap().abort_all();
+        for t in self.threads {
+            let _ = t.join();
+        }
     }
 }

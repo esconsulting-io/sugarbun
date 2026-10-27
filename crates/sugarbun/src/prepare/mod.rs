@@ -118,6 +118,7 @@ pub fn load(path: &Path, report: &mut dyn FnMut(&Diagnostic)) -> Result<Script> 
                 code: a.code,
                 source_url: BUNDLE_URL.into(),
                 source_map: a.source_map,
+                export: None,
             })
         }
         FileKind::Sugar => {
@@ -128,6 +129,7 @@ pub fn load(path: &Path, report: &mut dyn FnMut(&Diagnostic)) -> Result<Script> 
                 code: a.code,
                 source_url: BUNDLE_URL.into(),
                 source_map: a.source_map,
+                export: None,
             })
         }
     }
@@ -317,6 +319,8 @@ fn confinement(root: &Path, resolved: &str) -> Result<PathBuf, String> {
 struct NodeBuiltinHook {
     root: PathBuf,
     found: Arc<Mutex<Vec<Diagnostic>>>,
+    /// Toolkit import policy: only relative imports and the sandbox module.
+    toolkit: bool,
 }
 
 impl NodeBuiltinHook {
@@ -418,7 +422,16 @@ impl Plugin for NodeBuiltinHook {
     ) -> HookResolveIdReturn {
         let spec = args.specifier;
         let importer = args.importer.unwrap_or("");
-        let message = if let Some(why) = builtins::forbidden_specifier(spec) {
+        let message = if self.toolkit
+            && args.importer.is_some()
+            && !crate::toolkit::import_allowed(spec)
+        {
+            Some(format!(
+                "{} imports {spec:?}; a toolkit may only import relative paths (./ or ../) or {:?}",
+                self.display(importer),
+                crate::toolkit::SANDBOX_MODULE
+            ))
+        } else if let Some(why) = builtins::forbidden_specifier(spec) {
             Some(format!("{why}: {spec}"))
         } else if spec.starts_with("node:") {
             Some(format!(
@@ -517,8 +530,37 @@ fn project_root(
 /// entry, never `$HOME` or `/` (see `project_root`). The bundler may read
 /// nothing outside it.
 pub fn prepare_source(entry: &Path, report: &mut dyn FnMut(&Diagnostic)) -> Result<BundleArtifact> {
+    prepare_source_as(entry, false, report)
+}
+
+/// [`prepare_source`], as a toolkit when `toolkit` is set: the entry is
+/// inspected first (its errors fail the bundle), every import must pass the
+/// toolkit import policy, and the artifact records the tools.
+pub fn prepare_source_as(
+    entry: &Path,
+    toolkit: bool,
+    report: &mut dyn FnMut(&Diagnostic),
+) -> Result<BundleArtifact> {
     let entry = std::fs::canonicalize(entry)
         .map_err(|e| Error::Usage(format!("{}: {e}", entry.display())))?;
+    let inspection = if toolkit {
+        let i = crate::toolkit::inspect_path(&entry)?;
+        let shown = entry
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let diags = i.prepare_diagnostics(&shown);
+        if i.has_errors() {
+            finish(diags, report)?;
+        } else {
+            for d in &diags {
+                report(d);
+            }
+        }
+        Some(i)
+    } else {
+        None
+    };
     let dir = entry.parent().unwrap_or(Path::new("/"));
     let home = std::env::var_os("HOME").and_then(|h| std::fs::canonicalize(h).ok());
     let root = project_root(dir, home.as_deref(), |d| d.join("package.json").is_file());
@@ -537,6 +579,7 @@ pub fn prepare_source(entry: &Path, report: &mut dyn FnMut(&Diagnostic)) -> Resu
     let hook = NodeBuiltinHook {
         root: root.clone(),
         found: found.clone(),
+        toolkit,
     };
     let options = BundlerOptions {
         input: Some(vec![InputItem {
@@ -647,7 +690,58 @@ pub fn prepare_source(entry: &Path, report: &mut dyn FnMut(&Diagnostic)) -> Resu
     diags.extend(swc::check_script(&code, map.as_deref(), BUNDLE_URL));
     let warnings: Vec<Diagnostic> = diags.iter().filter(|d| !d.is_error()).cloned().collect();
     finish(diags, report)?;
-    Ok(BundleArtifact::new(code, map, warnings))
+    Ok(match inspection {
+        Some(i) => BundleArtifact::toolkit(code, map, i.tools, warnings),
+        None => BundleArtifact::new(code, map, warnings),
+    })
+}
+
+/// Bundle a single module given as a string, with no `node_modules`: it is
+/// written as `filename` into a fresh private directory (with an empty
+/// `package.json`, so that directory is the project root), bundled, and the
+/// directory removed. Relative imports therefore resolve to nothing.
+pub fn prepare_string(
+    source: &str,
+    filename: &str,
+    toolkit: bool,
+    report: &mut dyn FnMut(&Diagnostic),
+) -> Result<BundleArtifact> {
+    if filename.is_empty()
+        || filename.contains('/')
+        || filename.starts_with('.')
+        || file_kind(Path::new(filename))? != FileKind::Source
+    {
+        return Err(Error::Usage(format!(
+            "{filename:?}: the source name must be a plain file name ending in .ts, .js, .mjs, or .cjs"
+        )));
+    }
+    let dir = private_dir()?;
+    let result = (|| {
+        std::fs::write(dir.join("package.json"), "{}\n")?;
+        std::fs::write(dir.join(filename), source)?;
+        prepare_source_as(&dir.join(filename), toolkit, report)
+    })();
+    let _ = std::fs::remove_dir_all(&dir);
+    result
+}
+
+fn private_dir() -> Result<PathBuf> {
+    use std::os::unix::fs::DirBuilderExt;
+    let base = std::fs::canonicalize(std::env::temp_dir())?;
+    for _ in 0..16 {
+        let mut r = [0u8; 8];
+        getrandom::fill(&mut r).map_err(|e| Error::Sandbox(format!("getrandom: {e}")))?;
+        let name: String = r.iter().map(|b| format!("{b:02x}")).collect();
+        let dir = base.join(format!("sugarbun-src-{name}"));
+        match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
+            Ok(()) => return Ok(dir),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Err(Error::Sandbox(
+        "could not create a private temporary directory".into(),
+    ))
 }
 
 fn take_hook_diags(found: &Mutex<Vec<Diagnostic>>) -> Vec<Diagnostic> {
