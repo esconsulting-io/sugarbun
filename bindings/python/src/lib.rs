@@ -56,23 +56,34 @@ fn read_capped(mut r: impl Read, cap: usize) -> (Vec<u8>, bool) {
 /// signals every 50 ms. Both pipes are read continuously and neither is kept
 /// past its cap. Returns (exit_code, stdout, stderr, stdout_over_cap).
 #[pyfunction]
-#[pyo3(signature = (cli, argv, max_stdout_bytes = 1024 * 1024, max_stderr_bytes = 1024 * 1024))]
+#[pyo3(signature = (cli, argv, max_stdout_bytes = 1024 * 1024, max_stderr_bytes = 1024 * 1024, stdin = None))]
 fn spawn(
     py: Python<'_>,
     cli: &str,
     argv: Vec<String>,
     max_stdout_bytes: usize,
     max_stderr_bytes: usize,
+    stdin: Option<Vec<u8>>,
 ) -> PyResult<(i32, Vec<u8>, String, bool)> {
     let mut child = Command::new(cli)
         .args(&argv)
-        .stdin(Stdio::null())
+        .stdin(if stdin.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| {
             PyFileNotFoundError::new_err(format!("could not start the sugarbun CLI {cli:?}: {e}"))
         })?;
+    if let (Some(input), Some(mut pipe)) = (stdin, child.stdin.take()) {
+        std::thread::spawn(move || {
+            use std::io::Write;
+            let _ = pipe.write_all(&input);
+        });
+    }
     let out = child.stdout.take().unwrap();
     let err = child.stderr.take().unwrap();
     let t_out = std::thread::spawn(move || read_capped(out, max_stdout_bytes));
@@ -116,7 +127,7 @@ fn spawn(
 
 /// The CLI argv for `run` (target is a path) or `eval` (target is code).
 #[pyfunction]
-#[pyo3(signature = (command, target, allow_net, allow_env, allow_read, allow_private_net, ca_certs, args_json, timeout_s, memory_mb, cpu, max_stdout_bytes, max_stderr_bytes, max_body_mb=1))]
+#[pyo3(signature = (command, target, allow_net, allow_env, allow_read, allow_private_net, ca_certs, args_json, timeout_s, memory_mb, cpu, max_stdout_bytes, max_stderr_bytes, max_body_mb=1, export=None))]
 #[allow(clippy::too_many_arguments)]
 fn argv(
     command: &str,
@@ -133,6 +144,7 @@ fn argv(
     max_stdout_bytes: usize,
     max_stderr_bytes: usize,
     max_body_mb: u64,
+    export: Option<String>,
 ) -> PyResult<Vec<String>> {
     if command != "run" && command != "eval" {
         return Err(pyo3::exceptions::PyValueError::new_err(
@@ -154,6 +166,14 @@ fn argv(
     }
     if allow_private_net {
         argv.push("--allow-private-net".into());
+    }
+    if let Some(e) = export {
+        if command != "run" {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "export applies to run only",
+            ));
+        }
+        argv.push(format!("--export={e}"));
     }
     if let Some(a) = args_json {
         argv.push(format!("--args={a}"));
@@ -183,18 +203,31 @@ fn artifact<'py>(py: Python<'py>, out: Vec<u8>) -> PyResult<Bound<'py, PyDict>> 
     d.set_item("code", v["code"].as_str())?;
     d.set_item("source_map", v["source_map"].to_string())?;
     d.set_item("bytes", pyo3::types::PyBytes::new(py, &out))?;
+    d.set_item(
+        "tools_json",
+        v.get("toolkit").map(|t| t["tools"].to_string()),
+    )?;
     Ok(d)
 }
 
-/// The CLI argv for `bundle` to stdout.
+/// The CLI argv for `bundle` to stdout. `entry` "-" reads the source from
+/// stdin, named `name`.
 #[pyfunction]
-fn bundle_argv(entry: PathBuf) -> Vec<String> {
-    vec![
+#[pyo3(signature = (entry, toolkit = false, name = None))]
+fn bundle_argv(entry: PathBuf, toolkit: bool, name: Option<String>) -> Vec<String> {
+    let mut argv = vec![
         "bundle".into(),
         entry.to_string_lossy().into_owned(),
         "-o".into(),
         "-".into(),
-    ]
+    ];
+    if toolkit {
+        argv.push("--toolkit".into());
+    }
+    if let Some(n) = name {
+        argv.push(format!("--name={n}"));
+    }
+    argv
 }
 
 #[pymodule]

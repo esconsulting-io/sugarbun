@@ -20,6 +20,17 @@ concurrency cap. Cancelling the task kills the worker's process group:
 
 ``bundle`` returns the artifact, including a SHA-256 for you to store if you
 want one. sugarbun does not store or check it.
+
+Toolkits are modules whose exported functions are tools (AgentFlow's JSDoc
+format). ``inspect`` reads them without running anything; ``run(...,
+export=...)`` calls one; a ``Worker`` keeps one sandboxed worker process
+warm for one bundle, and every call runs in a fresh JavaScript context:
+
+    preview = sugarbun.inspect("tools.ts")      # tools and diagnostics
+    kit = sugarbun.bundle("tools.ts", toolkit=True)
+    with sugarbun.Worker.spawn(memory_mb=128) as w:
+        w.load(kit)
+        w.call("get_forecast", {"latitude": 59.9, "longitude": 10.7}, timeout_s=10).value
 """
 
 from __future__ import annotations
@@ -29,6 +40,8 @@ import json
 import os
 import shutil
 import signal
+import subprocess
+import threading
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterable, Optional, Union
@@ -40,6 +53,17 @@ __all__ = [
     "run_async",
     "bundle",
     "bundle_async",
+    "bundle_source",
+    "bundle_source_async",
+    "inspect",
+    "inspect_async",
+    "inspect_source",
+    "inspect_source_async",
+    "Inspection",
+    "Diagnostic",
+    "Worker",
+    "AsyncWorker",
+    "CallResult",
     "Context",
     "AsyncContext",
     "RunResult",
@@ -116,9 +140,48 @@ class Artifact:
     source_map: str
     bytes: bytes
     """The canonical .sugar file. Write it wherever you keep artifacts."""
+    tools: Optional[list] = None
+    """A toolkit bundle's tool previews (dicts, as ``inspect`` reports them), else ``None``."""
 
     def write(self, path: PathLike) -> None:
         Path(path).write_bytes(self.bytes)
+
+
+def _artifact(out: bytes) -> Artifact:
+    d = _sugarbun.artifact(out)
+    tools = d.pop("tools_json")
+    return Artifact(**d, tools=None if tools is None else json.loads(tools))
+
+
+@dataclass(frozen=True)
+class Diagnostic:
+    severity: str
+    """``error`` or ``warning``."""
+    message: str
+    line: int
+    """1-based; 0 means the whole file."""
+    column: int
+
+
+@dataclass(frozen=True)
+class Inspection:
+    tools: list
+    """Tool previews as dicts: export_name, name, description, args_schema,
+    param_names, integration_dependencies, network_allowlist, tags, category,
+    icon, timeline_source, require_approval, line."""
+    diagnostics: list
+    """:class:`Diagnostic` items."""
+
+    @property
+    def ok(self) -> bool:
+        return not any(d.severity == "error" for d in self.diagnostics)
+
+
+def _inspection(code: int, out: bytes, stderr: str) -> Inspection:
+    if code not in (0, 3) or not out.strip():
+        _raise(code, stderr)
+    v = json.loads(out)
+    return Inspection(tools=v["tools"], diagnostics=[Diagnostic(**d) for d in v["diagnostics"]])
 
 
 def _cli(cli: Optional[PathLike]) -> str:
@@ -209,12 +272,12 @@ class _Options:
             int(max_body_mb),
         )
 
-    def argv(self, command: str, target: str, args: Any = None) -> tuple[str, list[str]]:
+    def argv(self, command: str, target: str, args: Any = None, export: Optional[str] = None) -> tuple[str, list[str]]:
         args_json = None if args is None else json.dumps(args)
         argv = _sugarbun.argv(
             command, target, self.allow_net, self.allow_env, self.allow_read, self.allow_private_net,
             self.ca_certs, args_json, self.timeout_s, self.memory_mb, self.cpu,
-            self.max_stdout_bytes, self.max_stderr_bytes, self.max_body_mb,
+            self.max_stdout_bytes, self.max_stderr_bytes, self.max_body_mb, export,
         )
         return _cli(self.cli), argv
 
@@ -242,21 +305,34 @@ async def _read_capped(stream: asyncio.StreamReader, cap: int) -> tuple[bytes, b
         over = over or len(chunk) > room
 
 
+async def _feed(proc, data: bytes) -> None:
+    try:
+        proc.stdin.write(data)
+        await proc.stdin.drain()
+    except (BrokenPipeError, ConnectionResetError):
+        pass
+    finally:
+        proc.stdin.close()
+
+
 async def _spawn_async(cli: str, argv: list[str], max_stdout: int = DEFAULT_MAX_STDOUT,
-                       max_stderr: int = DEFAULT_MAX_STDERR) -> tuple[int, bytes, str, bool]:
+                       max_stderr: int = DEFAULT_MAX_STDERR, stdin: Optional[bytes] = None) -> tuple[int, bytes, str, bool]:
     try:
         proc = await asyncio.create_subprocess_exec(
-            cli, *argv, stdin=asyncio.subprocess.DEVNULL,
+            cli, *argv, stdin=asyncio.subprocess.DEVNULL if stdin is None else asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
         )
     except FileNotFoundError as e:
         raise CliNotFoundError(f"could not start the sugarbun CLI {cli!r}: {e}") from e
+    feeder = None if stdin is None else asyncio.ensure_future(_feed(proc, stdin))
     try:
         (out, over), (err, _) = await asyncio.gather(
             _read_capped(proc.stdout, max_stdout),
             _read_capped(proc.stderr, max_stderr + _sugarbun.SLACK),
         )
         await proc.wait()
+        if feeder is not None:
+            await feeder
     except asyncio.CancelledError:
         # The CLI kills the worker's process group on SIGTERM and removes its
         # cgroup leaf. SIGKILL is the fallback; the worker still dies with it.
@@ -294,18 +370,23 @@ def run(
     max_stdout_bytes: int = DEFAULT_MAX_STDOUT,
     max_stderr_bytes: int = DEFAULT_MAX_STDERR,
     max_body_mb: int = 1,
+    export: Optional[str] = None,
 ) -> RunResult:
     """Run a source file or a ``.sugar`` file in the sandbox and return its JSON result.
 
     ``args`` (any JSON-serializable value) is the single argument to the
-    default export. ``None`` calls it with no argument. ``ca_certs`` are PEM
+    default export. ``None`` calls it with no argument. With ``export``, the
+    file is a toolkit (a source file, or a ``.sugar`` from
+    ``bundle(..., toolkit=True)``), that export is called, ``args`` is a dict
+    of named arguments, and the tool's ``@allowNet`` is the network grant
+    (narrowed to ``allow_net`` when you pass hosts). ``ca_certs`` are PEM
     files added to the built-in Mozilla roots for ``fetch``. ``max_body_mb``
     caps each ``fetch`` request and response body (1 to 1024 MiB). Raises a
     :class:`SugarbunError` subclass on failure. Ctrl-C kills the run.
     """
     o = _options(allow_net, allow_env, allow_read, allow_private_net, ca_certs, timeout_s, memory_mb, cpu, cli,
                  max_stdout_bytes, max_stderr_bytes, max_body_mb)
-    cli_path, argv = o.argv("run", os.fspath(path), args)
+    cli_path, argv = o.argv("run", os.fspath(path), args, export)
     return o.spawn(cli_path, argv)
 
 
@@ -325,28 +406,77 @@ async def run_async(
     max_stdout_bytes: int = DEFAULT_MAX_STDOUT,
     max_stderr_bytes: int = DEFAULT_MAX_STDERR,
     max_body_mb: int = 1,
+    export: Optional[str] = None,
 ) -> RunResult:
     """Async :func:`run`. Cancelling the task kills the worker's process group."""
     o = _options(allow_net, allow_env, allow_read, allow_private_net, ca_certs, timeout_s, memory_mb, cpu, cli,
                  max_stdout_bytes, max_stderr_bytes, max_body_mb)
-    cli_path, argv = o.argv("run", os.fspath(path), args)
+    cli_path, argv = o.argv("run", os.fspath(path), args, export)
     return await o.spawn_async(cli_path, argv)
 
 
-def bundle(entry: PathLike, *, cli: Optional[PathLike] = None) -> Artifact:
+def bundle(entry: PathLike, *, toolkit: bool = False, cli: Optional[PathLike] = None) -> Artifact:
     """Bundle from the installed ``node_modules`` and run both Node built-in
-    checks. Returns the artifact. Runs no package manager and no sandbox."""
-    code, out, stderr, _ = _sugarbun.spawn(_cli(cli), _sugarbun.bundle_argv(Path(entry)), _MAX_BUNDLE)
+    checks. Returns the artifact. Runs no package manager and no sandbox.
+    ``toolkit=True`` inspects the entry first (its errors fail the bundle),
+    applies the toolkit import policy, and records the tools."""
+    code, out, stderr, _ = _sugarbun.spawn(_cli(cli), _sugarbun.bundle_argv(Path(entry), toolkit), _MAX_BUNDLE)
     if code != 0:
         _raise(code, stderr)
-    return Artifact(**_sugarbun.artifact(out))
+    return _artifact(out)
 
 
-async def bundle_async(entry: PathLike, *, cli: Optional[PathLike] = None) -> Artifact:
-    code, out, stderr, _ = await _spawn_async(_cli(cli), _sugarbun.bundle_argv(Path(entry)), _MAX_BUNDLE)
+async def bundle_async(entry: PathLike, *, toolkit: bool = False, cli: Optional[PathLike] = None) -> Artifact:
+    code, out, stderr, _ = await _spawn_async(_cli(cli), _sugarbun.bundle_argv(Path(entry), toolkit), _MAX_BUNDLE)
     if code != 0:
         _raise(code, stderr)
-    return Artifact(**_sugarbun.artifact(out))
+    return _artifact(out)
+
+
+def bundle_source(source: str, *, name: str = "toolkit.ts", toolkit: bool = True,
+                  cli: Optional[PathLike] = None) -> Artifact:
+    """Bundle one module given as a string, with no ``node_modules``. ``name``
+    picks TypeScript or JavaScript. A toolkit by default."""
+    argv = _sugarbun.bundle_argv(Path("-"), toolkit, name)
+    code, out, stderr, _ = _sugarbun.spawn(_cli(cli), argv, _MAX_BUNDLE, DEFAULT_MAX_STDERR, source.encode())
+    if code != 0:
+        _raise(code, stderr)
+    return _artifact(out)
+
+
+async def bundle_source_async(source: str, *, name: str = "toolkit.ts", toolkit: bool = True,
+                              cli: Optional[PathLike] = None) -> Artifact:
+    argv = _sugarbun.bundle_argv(Path("-"), toolkit, name)
+    code, out, stderr, _ = await _spawn_async(_cli(cli), argv, _MAX_BUNDLE, stdin=source.encode())
+    if code != 0:
+        _raise(code, stderr)
+    return _artifact(out)
+
+
+def inspect(path: PathLike, *, cli: Optional[PathLike] = None) -> Inspection:
+    """A toolkit's tools and diagnostics, from a source file or a toolkit
+    ``.sugar``, without running it. Errors in the toolkit are diagnostics,
+    not exceptions; check :attr:`Inspection.ok`."""
+    code, out, stderr, _ = _sugarbun.spawn(_cli(cli), ["inspect", os.fspath(path)], _MAX_BUNDLE)
+    return _inspection(code, out, stderr)
+
+
+async def inspect_async(path: PathLike, *, cli: Optional[PathLike] = None) -> Inspection:
+    code, out, stderr, _ = await _spawn_async(_cli(cli), ["inspect", os.fspath(path)], _MAX_BUNDLE)
+    return _inspection(code, out, stderr)
+
+
+def inspect_source(source: str, *, name: str = "toolkit.ts", cli: Optional[PathLike] = None) -> Inspection:
+    """:func:`inspect` on source text."""
+    argv = ["inspect", "-", f"--name={name}"]
+    code, out, stderr, _ = _sugarbun.spawn(_cli(cli), argv, _MAX_BUNDLE, DEFAULT_MAX_STDERR, source.encode())
+    return _inspection(code, out, stderr)
+
+
+async def inspect_source_async(source: str, *, name: str = "toolkit.ts", cli: Optional[PathLike] = None) -> Inspection:
+    argv = ["inspect", "-", f"--name={name}"]
+    code, out, stderr, _ = await _spawn_async(_cli(cli), argv, _MAX_BUNDLE, stdin=source.encode())
+    return _inspection(code, out, stderr)
 
 
 class Context:
@@ -394,3 +524,253 @@ class AsyncContext(Context):
     async def run(self, path: PathLike, args: Any = None) -> RunResult:  # type: ignore[override]
         cli, argv = self._o.argv("run", os.fspath(path), args)
         return await self._o.spawn_async(cli, argv)
+
+
+@dataclass(frozen=True)
+class CallResult:
+    value: Any
+    """The parsed JSON return value."""
+    stderr: str
+    """This call's console output."""
+    wall_ms: float
+    """From sending the call to its result, timed by the supervisor."""
+
+
+def _serve_argv(memory_mb, cpu, max_stdout_bytes, max_stderr_bytes, max_body_mb) -> list[str]:
+    for name, v in (("max_stdout_bytes", max_stdout_bytes), ("max_stderr_bytes", max_stderr_bytes)):
+        if int(v) < 16:
+            raise ValueError(f"{name} must be at least 16")
+    return ["serve", f"--memory-mb={int(memory_mb)}", f"--cpu={int(cpu)}",
+            f"--max-stdout-bytes={int(max_stdout_bytes)}", f"--max-stderr-bytes={int(max_stderr_bytes)}",
+            f"--max-body-mb={int(max_body_mb)}"]
+
+
+def _load_request(bundle: Union[PathLike, Artifact, bytes]) -> dict:
+    if isinstance(bundle, Artifact):
+        return {"op": "load", "sugar": bundle.bytes.decode()}
+    if isinstance(bundle, (bytes, bytearray)):
+        return {"op": "load", "sugar": bytes(bundle).decode()}
+    return {"op": "load", "path": os.path.abspath(os.fspath(bundle))}
+
+
+def _call_request(export, args, allow_net, allow_env, allow_read, allow_private_net, ca_certs, timeout_s) -> dict:
+    return {
+        "op": "call", "export": export, "args": {} if args is None else args,
+        "allow_net": _list("allow_net", allow_net), "allow_env": _list("allow_env", allow_env),
+        "allow_read": _list("allow_read", allow_read), "allow_private_net": bool(allow_private_net),
+        "ca_certs": _list("ca_certs", ca_certs), "timeout_s": float(timeout_s),
+    }
+
+
+class _Answers:
+    """Turns `sugarbun serve` answer lines into results or exceptions."""
+
+    def _reset(self) -> None:
+        self.hash: Optional[str] = None
+        """The bound bundle's hash, once loaded."""
+        self.tools: list = []
+        """The bound bundle's tool previews."""
+        self.alive = True
+        """False once the worker was killed or died."""
+
+    def _check(self, line: Union[str, bytes]) -> dict:
+        if not line:
+            self.alive = False
+            raise SandboxError("error: the sugarbun serve process exited", 5, "")
+        r = json.loads(line)
+        if not r.get("ok"):
+            if not r.get("alive", True):
+                self.alive = False
+            err = _ERRORS.get(r.get("exit_code"), SandboxError)(r.get("error", ""), r.get("exit_code", 5),
+                                                                 r.get("stderr", ""))
+            err.worker_alive = r.get("alive", True)
+            raise err
+        return r
+
+    def _loaded(self, line) -> str:
+        r = self._check(line)
+        self.hash, self.tools = r["hash"], r["tools"]
+        return r["hash"]
+
+    def _called(self, line) -> CallResult:
+        r = self._check(line)
+        return CallResult(value=r["value"], stderr=r["stderr"], wall_ms=r["wall_ms"])
+
+
+class Worker(_Answers):
+    """One warm sandboxed worker process, bound to one toolkit bundle.
+
+    ``Worker.spawn`` starts ``sugarbun serve``, which starts the worker under
+    the memory and CPU caps. ``load`` binds it to one bundle (by hash); loading
+    another bundle raises :class:`UsageError`. Every ``call`` runs in a brand-new
+    JavaScript global context with that call's grants and timeout, so no
+    globals or module state carry over. A timeout, a crash, or the memory cap
+    kills the worker: the call raises with ``worker_alive = False`` and
+    :attr:`alive` turns false, so spawn a new one. One call at a time per
+    worker; pooling and routing are the caller's.
+    """
+
+    def __init__(self, proc: "subprocess.Popen[bytes]", pid: int):
+        self._reset()
+        self._proc = proc
+        self.pid = pid
+        """The worker process id."""
+        self._lock = threading.Lock()
+
+    @classmethod
+    def spawn(cls, *, memory_mb: int = 128, cpu: int = 1, max_stdout_bytes: int = DEFAULT_MAX_STDOUT,
+              max_stderr_bytes: int = DEFAULT_MAX_STDERR, max_body_mb: int = 1,
+              cli: Optional[PathLike] = None) -> "Worker":
+        argv = _serve_argv(memory_mb, cpu, max_stdout_bytes, max_stderr_bytes, max_body_mb)
+        exe = _cli(cli)
+        try:
+            proc = subprocess.Popen([exe, *argv], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                    stderr=subprocess.PIPE)
+        except FileNotFoundError as e:
+            raise CliNotFoundError(f"could not start the sugarbun CLI {exe!r}: {e}") from e
+        first = proc.stdout.readline()
+        if not first.startswith(b'{"ready"'):
+            stderr = proc.communicate()[1].decode(errors="replace")
+            _raise(proc.returncode or 5, stderr)
+        # serve writes nothing on stderr after it is ready; drain it anyway.
+        threading.Thread(target=proc.stderr.read, daemon=True).start()
+        return cls(proc, json.loads(first)["worker_pid"])
+
+    def _ask(self, req: dict) -> bytes:
+        if not self.alive:
+            raise SandboxError("error: the worker is gone; spawn a new one", 5, "")
+        with self._lock:
+            try:
+                self._proc.stdin.write((json.dumps(req) + "\n").encode())
+                self._proc.stdin.flush()
+                return self._proc.stdout.readline()
+            except BaseException:
+                self._kill()
+                raise
+
+    def load(self, bundle: Union[PathLike, Artifact, bytes]) -> str:
+        """Bind to a toolkit: a path (source or toolkit ``.sugar``), an
+        :class:`Artifact`, or ``.sugar`` bytes. Returns the bundle hash."""
+        return self._loaded(self._ask(_load_request(bundle)))
+
+    def load_source(self, source: str, *, name: str = "toolkit.ts") -> str:
+        """Bundle source text as a toolkit (no ``node_modules``) and bind to it."""
+        return self._loaded(self._ask({"op": "load", "source": source, "name": name}))
+
+    def call(self, export: str, args: Optional[dict] = None, *, allow_net: Optional[Iterable[str]] = None,
+             allow_env: Optional[Iterable[str]] = None, allow_read: Optional[Iterable[PathLike]] = None,
+             allow_private_net: bool = False, ca_certs: Optional[Iterable[PathLike]] = None,
+             timeout_s: float = 30) -> CallResult:
+        """Call one export with named ``args``. The network grant is the tool's
+        ``@allowNet``, narrowed to ``allow_net`` when you pass hosts."""
+        req = _call_request(export, args, allow_net, allow_env, allow_read, allow_private_net, ca_certs, timeout_s)
+        return self._called(self._ask(req))
+
+    def _kill(self) -> None:
+        self.alive = False
+        if self._proc.poll() is None:
+            self._proc.kill()
+        self._proc.wait()
+
+    def close(self) -> None:
+        """Close the worker: it exits when its pipe closes."""
+        self.alive = False
+        if self._proc.poll() is None:
+            try:
+                self._proc.stdin.close()
+                self._proc.wait(5)
+            except (OSError, subprocess.TimeoutExpired):
+                self._kill()
+
+    def __enter__(self) -> "Worker":
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.close()
+
+    def __del__(self) -> None:
+        proc = getattr(self, "_proc", None)
+        if proc is not None and proc.poll() is None:
+            proc.kill()
+
+
+class AsyncWorker(_Answers):
+    """:class:`Worker` on asyncio. ``await AsyncWorker.spawn(...)``, then
+    ``await w.load(...)`` and ``await w.call(...)``. Cancelling a call kills
+    the worker."""
+
+    def __init__(self, proc, pid: int):
+        self._reset()
+        self._proc = proc
+        self.pid = pid
+        self._lock = asyncio.Lock()
+
+    @classmethod
+    async def spawn(cls, *, memory_mb: int = 128, cpu: int = 1, max_stdout_bytes: int = DEFAULT_MAX_STDOUT,
+                    max_stderr_bytes: int = DEFAULT_MAX_STDERR, max_body_mb: int = 1,
+                    cli: Optional[PathLike] = None) -> "AsyncWorker":
+        argv = _serve_argv(memory_mb, cpu, max_stdout_bytes, max_stderr_bytes, max_body_mb)
+        exe = _cli(cli)
+        # One answer line carries a result and its stderr, JSON-escaped.
+        limit = 8 * (int(max_stdout_bytes) + int(max_stderr_bytes)) + (1 << 20)
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                exe, *argv, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE, limit=limit,
+            )
+        except FileNotFoundError as e:
+            raise CliNotFoundError(f"could not start the sugarbun CLI {exe!r}: {e}") from e
+        first = await proc.stdout.readline()
+        if not first.startswith(b'{"ready"'):
+            stderr = (await proc.stderr.read()).decode(errors="replace")
+            await proc.wait()
+            _raise(proc.returncode or 5, stderr)
+        w = cls(proc, json.loads(first)["worker_pid"])
+        w._drain = asyncio.ensure_future(proc.stderr.read())
+        return w
+
+    async def _ask(self, req: dict) -> bytes:
+        if not self.alive:
+            raise SandboxError("error: the worker is gone; spawn a new one", 5, "")
+        async with self._lock:
+            try:
+                self._proc.stdin.write((json.dumps(req) + "\n").encode())
+                await self._proc.stdin.drain()
+                return await self._proc.stdout.readline()
+            except BaseException:
+                await self._kill()
+                raise
+
+    async def load(self, bundle: Union[PathLike, Artifact, bytes]) -> str:
+        return self._loaded(await self._ask(_load_request(bundle)))
+
+    async def load_source(self, source: str, *, name: str = "toolkit.ts") -> str:
+        return self._loaded(await self._ask({"op": "load", "source": source, "name": name}))
+
+    async def call(self, export: str, args: Optional[dict] = None, *, allow_net: Optional[Iterable[str]] = None,
+                   allow_env: Optional[Iterable[str]] = None, allow_read: Optional[Iterable[PathLike]] = None,
+                   allow_private_net: bool = False, ca_certs: Optional[Iterable[PathLike]] = None,
+                   timeout_s: float = 30) -> CallResult:
+        req = _call_request(export, args, allow_net, allow_env, allow_read, allow_private_net, ca_certs, timeout_s)
+        return self._called(await self._ask(req))
+
+    async def _kill(self) -> None:
+        self.alive = False
+        if self._proc.returncode is None:
+            self._proc.kill()
+        await self._proc.wait()
+
+    async def close(self) -> None:
+        self.alive = False
+        if self._proc.returncode is None:
+            self._proc.stdin.close()
+            try:
+                await asyncio.wait_for(self._proc.wait(), 5)
+            except asyncio.TimeoutError:
+                await self._kill()
+
+    async def __aenter__(self) -> "AsyncWorker":
+        return self
+
+    async def __aexit__(self, *exc) -> None:
+        await self.close()
