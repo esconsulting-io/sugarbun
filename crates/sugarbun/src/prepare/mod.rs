@@ -492,16 +492,34 @@ impl Plugin for NodeBuiltinHook {
     }
 }
 
+/// The project root for an entry in `dir`: the nearest directory from `dir`
+/// upward that holds a `package.json`. The walk stops before `$HOME` and `/`,
+/// which are never the root. With no `package.json` below them the root is
+/// `dir` itself.
+fn project_root(
+    dir: &Path,
+    home: Option<&Path>,
+    has_package_json: impl Fn(&Path) -> bool,
+) -> PathBuf {
+    dir.ancestors()
+        .take_while(|d| d.parent().is_some() && Some(*d) != home)
+        .find(|d| has_package_json(d))
+        .unwrap_or(dir)
+        .to_path_buf()
+}
+
 /// Bundle and run both checks. Returns the artifact. Writes nothing and runs
 /// no package manager.
 ///
-/// The project root is the entry file's own directory. sugarbun never walks
-/// above it (to `$HOME` or `/`), and the bundler may read nothing outside it.
+/// The project root is the nearest `package.json` directory at or above the
+/// entry, never `$HOME` or `/` (see `project_root`). The bundler may read
+/// nothing outside it.
 pub fn prepare_source(entry: &Path, report: &mut dyn FnMut(&Diagnostic)) -> Result<BundleArtifact> {
     let entry = std::fs::canonicalize(entry)
         .map_err(|e| Error::Usage(format!("{}: {e}", entry.display())))?;
-    let root = entry.parent().unwrap_or(Path::new("/")).to_path_buf();
+    let dir = entry.parent().unwrap_or(Path::new("/"));
     let home = std::env::var_os("HOME").and_then(|h| std::fs::canonicalize(h).ok());
+    let root = project_root(dir, home.as_deref(), |d| d.join("package.json").is_file());
     if root.parent().is_none() || home.as_deref() == Some(root.as_path()) {
         return Err(Error::Usage(format!(
             "{}: the entry's directory {} would be the project root, and / or $HOME cannot be one; \
@@ -634,4 +652,43 @@ fn rolldown_errors<'a>(
         })
         .collect(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::project_root;
+    use std::path::{Path, PathBuf};
+
+    fn root(dir: &str, home: Option<&str>, packages: &[&str]) -> PathBuf {
+        project_root(Path::new(dir), home.map(Path::new), |d| {
+            packages.iter().any(|p| Path::new(p) == d)
+        })
+    }
+
+    #[test]
+    fn nearest_package_json_wins() {
+        let pk = ["/w/proj", "/w/proj/pkg"];
+        assert_eq!(root("/w/proj/src", None, &pk), Path::new("/w/proj"));
+        assert_eq!(root("/w/proj/pkg/src", None, &pk), Path::new("/w/proj/pkg"));
+        assert_eq!(root("/w/proj", None, &pk), Path::new("/w/proj"));
+    }
+
+    #[test]
+    fn the_walk_stops_before_home_and_slash() {
+        let home = Some("/home/me");
+        assert_eq!(
+            root("/home/me/tool/src", home, &["/home/me", "/home", "/"]),
+            Path::new("/home/me/tool/src")
+        );
+        assert_eq!(
+            root("/opt/tool/src", None, &["/"]),
+            Path::new("/opt/tool/src")
+        );
+        assert_eq!(
+            root("/home/me/a/b", home, &["/home/me/a"]),
+            Path::new("/home/me/a")
+        );
+        // An entry directly in $HOME falls back to $HOME, which the caller refuses.
+        assert_eq!(root("/home/me", home, &["/home/me"]), Path::new("/home/me"));
+    }
 }
