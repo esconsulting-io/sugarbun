@@ -5,7 +5,7 @@ use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Once};
+use std::sync::{Arc, Mutex, Once};
 use std::time::{Duration, Instant};
 
 pub const BIN: &str = env!("CARGO_BIN_EXE_sugarbun");
@@ -145,7 +145,37 @@ pub struct TlsServer {
     pub ca_file: PathBuf,
     /// Connections on `/trickle` whose client went away mid-body.
     pub broken: Arc<AtomicUsize>,
+    /// The mock Cursor Cloud Agents API under `/v1/agents`.
+    pub cursor: Arc<Mutex<CursorMock>>,
     _dir: tempfile::TempDir,
+}
+
+/// A stand-in for the few Cloud Agents API routes the reviewer example
+/// uses. One agent, `bc-mock`, with one run, `run-mock`. The run reports
+/// RUNNING until it has been polled `finish_after_polls` times, then
+/// `final_status` with `result`.
+pub struct CursorMock {
+    pub finish_after_polls: usize,
+    pub final_status: String,
+    pub result: String,
+    pub created: Vec<serde_json::Value>,
+    pub polls: usize,
+    pub cancelled: usize,
+    pub archived: usize,
+}
+
+impl Default for CursorMock {
+    fn default() -> Self {
+        CursorMock {
+            finish_after_polls: 2,
+            final_status: "FINISHED".into(),
+            result: String::new(),
+            created: vec![],
+            polls: 0,
+            cancelled: 0,
+            archived: 0,
+        }
+    }
 }
 
 impl TlsServer {
@@ -200,15 +230,18 @@ pub fn tls_server() -> TlsServer {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let broken = Arc::new(AtomicUsize::new(0));
+    let cursor = Arc::new(Mutex::new(CursorMock::default()));
     let b = broken.clone();
+    let c = cursor.clone();
     std::thread::spawn(move || {
         for stream in listener.incoming().flatten() {
             let config = config.clone();
             let b = b.clone();
+            let c = c.clone();
             std::thread::spawn(move || {
                 let conn = rustls::ServerConnection::new(config).unwrap();
                 let mut tls = rustls::StreamOwned::new(conn, stream);
-                let _ = serve_one(&mut tls, port, &b);
+                let _ = serve_one(&mut tls, port, &b, &c);
             });
         }
     });
@@ -216,11 +249,17 @@ pub fn tls_server() -> TlsServer {
         port,
         ca_file,
         broken,
+        cursor,
         _dir: dir,
     }
 }
 
-fn serve_one<S: Read + Write>(s: &mut S, port: u16, broken: &AtomicUsize) -> std::io::Result<()> {
+fn serve_one<S: Read + Write>(
+    s: &mut S,
+    port: u16,
+    broken: &AtomicUsize,
+    cursor: &Mutex<CursorMock>,
+) -> std::io::Result<()> {
     let mut reader = BufReader::new(&mut *s);
     let mut line = String::new();
     reader.read_line(&mut line)?;
@@ -298,6 +337,7 @@ fn serve_one<S: Read + Write>(s: &mut S, port: u16, broken: &AtomicUsize) -> std
             (200, vec![], b"\"slow\"".to_vec())
         }
         "/v1/chat/completions" => chat_completion(&body, &headers),
+        p if p.starts_with("/v1/agents") => cursor_api(&method, p, &body, &headers, cursor),
         _ => (404, vec![], b"{}".to_vec()),
     };
     let mut resp = format!(
@@ -314,6 +354,64 @@ fn serve_one<S: Read + Write>(s: &mut S, port: u16, broken: &AtomicUsize) -> std
     s.write_all(resp.as_bytes())?;
     s.write_all(&payload)?;
     s.flush()
+}
+
+fn cursor_api(
+    method: &str,
+    path: &str,
+    body: &[u8],
+    headers: &[(String, String)],
+    cursor: &Mutex<CursorMock>,
+) -> (u16, Vec<(String, String)>, Vec<u8>) {
+    use serde_json::json;
+    let auth = headers
+        .iter()
+        .find(|(k, _)| k == "authorization")
+        .map(|(_, v)| v.as_str());
+    if auth != Some("Bearer test-key") {
+        let e = json!({"error": {"code": "unauthorized", "message": "Invalid API key"}});
+        return (401, vec![], e.to_string().into_bytes());
+    }
+    let mut m = cursor.lock().unwrap();
+    let run = |status: &str, m: &CursorMock| {
+        let mut r = json!({"id": "run-mock", "agentId": "bc-mock", "status": status,
+                           "createdAt": "2026-10-27T00:00:00.000Z", "updatedAt": "2026-10-27T00:00:00.000Z"});
+        if status == m.final_status {
+            r["durationMs"] = json!(1234);
+            r["result"] = json!(m.result);
+        }
+        r
+    };
+    let v = match (method, path) {
+        ("POST", "/v1/agents") => {
+            m.created
+                .push(serde_json::from_slice(body).unwrap_or_default());
+            json!({"agent": {"id": "bc-mock", "status": "ACTIVE", "url": "https://cursor.com/agents/bc-mock",
+                             "latestRunId": "run-mock"},
+                   "run": run("CREATING", &m)})
+        }
+        ("GET", "/v1/agents/bc-mock/runs/run-mock") => {
+            m.polls += 1;
+            if m.polls >= m.finish_after_polls {
+                run(&m.final_status.clone(), &m)
+            } else {
+                run("RUNNING", &m)
+            }
+        }
+        ("POST", "/v1/agents/bc-mock/runs/run-mock/cancel") => {
+            m.cancelled += 1;
+            json!({"id": "run-mock"})
+        }
+        ("POST", "/v1/agents/bc-mock/archive") => {
+            m.archived += 1;
+            json!({"id": "bc-mock"})
+        }
+        _ => {
+            let e = json!({"error": {"code": "not_found", "message": "no such route"}});
+            return (404, vec![], e.to_string().into_bytes());
+        }
+    };
+    (200, vec![], v.to_string().into_bytes())
 }
 
 /// A tiny OpenAI-compatible chat completions endpoint for the AI SDK tests.
