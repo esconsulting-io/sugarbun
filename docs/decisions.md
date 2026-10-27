@@ -274,6 +274,8 @@ The host globals:
 | `queueMicrotask`, `atob`, `btoa`, `structuredClone` | Yes |
 | `AbortController`, `AbortSignal` | Yes. Aborting a `fetch` rejects it and makes the parent stop that HTTP request |
 | `Headers`, `Request`, `Response`, `TextEncoder`, `TextDecoder`, `URL`, `URLSearchParams`, `DOMException` | Yes, because the bare engine has none of them |
+| `ReadableStream`, `WritableStream`, `TransformStream`, `TextEncoderStream`, `TextDecoderStream` | Yes. Web Streams from the vendored web-streams-polyfill, loaded on first use. `Response.body` and `Request.body` are streams, but a body crosses the proxy whole |
+| `Blob`, `File`, `FormData` | Yes. `fetch` sends `FormData` as `multipart/form-data` |
 | `Deno.*`, `process`, `require`, `fs`, `net`, Node's `crypto` | No. `require("crypto")` and `node:crypto` fail the bundle |
 | `Buffer` | No. A tool that needs it installs the `buffer` npm package and imports it (question 40, decided: no polyfill) |
 
@@ -405,7 +407,7 @@ The dictation says to document `allow` and `allow-env`, and to show a file read 
 
 The parent enforces this. The worker forwards the method, the URL, the headers, and the body, and does not resolve or connect.
 
-**Decided:** `https` only, no wildcards. An entry is a host and a port: a bare `host` means port 443, and `host:port` grants that port. An IP literal (`93.184.215.14`, `[2606:4700::1111]:8443`) is allowed when that exact address is listed, in the grant and in the URL. Parse the URL, compare the host and the port, and run the same check on every redirect (cap five). Reject loopback, link-local, private, CGNAT, and cloud metadata addresses, both as IP literals and as resolved addresses, unless `--allow-private-net` is set. Trust roots are the built-in Mozilla set; `--ca-cert=PATH` (repeatable; `ca_certs` in Python, `ca_cert_paths` in the C ABI) adds PEM certificates to it. Cap request and response bodies at 1 MiB each. Methods: GET, POST, PUT, PATCH, DELETE. No cookies. The script can set headers itself, including `Authorization`. A frame bigger than the cap is rejected before the parent reads the rest of it (question 51).
+**Decided:** `https` only, no wildcards. An entry is a host and a port: a bare `host` means port 443, and `host:port` grants that port. An IP literal (`93.184.215.14`, `[2606:4700::1111]:8443`) is allowed when that exact address is listed, in the grant and in the URL. Parse the URL, compare the host and the port, and run the same check on every redirect (cap five). Reject loopback, link-local, private, CGNAT, and cloud metadata addresses, both as IP literals and as resolved addresses, unless `--allow-private-net` is set. Trust roots are the built-in Mozilla set; `--ca-cert=PATH` (repeatable; `ca_certs` in Python, `ca_cert_paths` in the C ABI) adds PEM certificates to it. Cap request and response bodies at 1 MiB each by default (`--max-body-mb` raises both). Methods: GET, POST, PUT, PATCH, DELETE. No cookies. The script can set headers itself, including `Authorization`. A frame bigger than the cap is rejected before the parent reads the rest of it (question 51).
 
 **13. What can file access do?**
 
@@ -463,7 +465,7 @@ Linux wheel shape is decided: manylinux, CLI included, `libjavascriptcoregtk` no
 
 **25. A stable C ABI via cbindgen?**
 
-**Default:** yes. `sugarbun-ffi` exports a small C API: `sugarbun_bundle`, `sugarbun_run`, and `sugarbun_eval`, plus free and last-error. Integer error codes, caller-owned buffers, a version field on every struct. cbindgen writes the header. The ABI is unstable until 1.0 and carries its version so we can see a mismatch. `sugarbun_run` takes a path, source or `.sugar`, and forks a worker. `sugarbun_eval` evaluates one expression in a sandboxed worker (decided with question 21). The ABI version is 1.
+**Default:** yes. `sugarbun-ffi` exports a small C API: `sugarbun_bundle`, `sugarbun_run`, and `sugarbun_eval`, plus free and last-error. Integer error codes, caller-owned buffers, a version field on every struct. cbindgen writes the header. The ABI is unstable until 1.0 and carries its version so we can see a mismatch. `sugarbun_run` takes a path, source or `.sugar`, and forks a worker. `sugarbun_eval` evaluates one expression in a sandboxed worker (decided with question 21). The ABI version is 3.
 
 **26. Node-API bindings?**
 
