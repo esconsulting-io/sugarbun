@@ -9,7 +9,7 @@ Planning notes for the sugarbun Rust core. The short introduction is the [README
 - The first binary is a macOS CLI. The Linux binary is glibc and dynamically links the distro `libjavascriptcoregtk`. No musl build, no WebKit source build, no static GLib or ICU.
 - A microVM guest comes after those two CLIs. The image installs `libjavascriptcoregtk`. sugarbun does not implement the VMM.
 - `sugarbun-sys` is ours. Hand-trimmed, checked-in bindings for both backends. JavaScriptCore moves slowly enough that those files are not regenerated on every build.
-- `sugarbun run <file>` runs a source entry or a `.sugar` artifact. The extension decides. A source run bundles on the fly (from the installed `node_modules`, confined to the entry's directory, both Node checks) and then evaluates. sugarbun never runs npm. A `.sugar` run does not re-bundle. Grants and limits apply to the worker either way.
+- `sugarbun run <file>` runs a source entry or a `.sugar` artifact. The extension decides. A source run bundles on the fly (from the installed `node_modules`, confined to the project root, both Node checks) and then evaluates. sugarbun never runs npm. A `.sugar` run does not re-bundle. Grants and limits apply to the worker either way.
 - Guest `fetch` is a message to the parent over an inherited pipe or socketpair. The worker does not do HTTP and does not link an HTTP client. The parent enforces the allowlist, redirects, private and metadata addresses, body caps, and the deadline, then performs the request. The worker has no need for network access. A later seccomp filter or an empty network namespace is enabled by that, and neither is decided.
 - The `.sugar` file is JSON format 1: `format`, `sugarbun`, `engine_target`, `code`, `source_map`. `bundle` may return a SHA-256 of those bytes. `run` does not check it. An unknown `format` is refused.
 - Hash locking, storage, submitter auth, signing, and trust between two machines belong to the host. sugarbun does not do them.
@@ -18,7 +18,7 @@ Planning notes for the sugarbun Rust core. The short introduction is the [README
 - Python has to be able to call the API. Other languages follow from a C ABI and from the CLI.
 - Deno compatibility is the CLI shape only: `sugarbun run` and `--allow-*`. There is no `Deno` namespace. Granted environment names are read with `sugarbun.env.get`.
 - A tool's default export is a function. Its return value is JSON on stdout. `console.log` and `console.error` go to stderr.
-- sugarbun installs nothing. The developer installs dependencies, and sugarbun bundles from the `node_modules` next to the entry. A lockfile, when present, may only list `https` registry tarballs with an `integrity` hash. No URL imports, no `jsr:`, no `npm:` specifiers, no curated set. sugarbun has no registry allowlist.
+- sugarbun installs nothing. The developer installs dependencies, and sugarbun bundles from the `node_modules` at the project root. A lockfile, when present, may only list `https` registry tarballs with an `integrity` hash. No URL imports, no `jsr:`, no `npm:` specifiers, no curated set. sugarbun has no registry allowlist.
 - sugarbun itself is MIT, copyright 2026 esconsulting-io. `libjavascriptcoregtk` (LGPL-2.1 and BSD) and GLib (LGPL-2.1) stay dynamic shared libraries. This repo does not vendor them. macOS uses the system framework, which this repo does not distribute.
 - The guest gets WebCrypto: `crypto.subtle`, `crypto.getRandomValues`, `crypto.randomUUID`. Node's `crypto` module is still rejected. A bare JavaScriptCore context does not provide the API. WebCore is where WebKit implements it, and we do not link WebCore.
 - This plan has no performance numbers. Benchmarks come from sugarbun itself, once it runs: cold start, a `.ts` run against a `.sugar` run, per-run process and cgroup overhead, `fetch`, and memory, each compared with Deno.
@@ -235,7 +235,7 @@ On Linux the wheel is manylinux. It ships the CLI and does not vendor `libjavasc
 
 ## Bundling
 
-npm packages are in. The developer installs them. `bundle` and `run` of a source file bundle from that `node_modules`, read only inside the entry's own directory, and read only `.ts`, `.tsx`, `.js`, `.mjs`, `.cjs`, and `.json`. `run` of a `.sugar` file reads none of it.
+npm packages are in. The developer installs them. `bundle` and `run` of a source file bundle from that `node_modules`, read only inside the project root (the nearest `package.json` directory at or above the entry, never `$HOME` or `/`), and read only `.ts`, `.tsx`, `.js`, `.mjs`, `.cjs`, and `.json`. `run` of a `.sugar` file reads none of it.
 
 1. The tool is a normal package: `package.json` and a lockfile, with its dependencies already installed by the developer. sugarbun never runs `npm`. No URL imports, no `jsr:`, no `npm:` specifiers.
 2. Bare specifiers resolve from that `node_modules`. A resolve hook rejects Node core modules.

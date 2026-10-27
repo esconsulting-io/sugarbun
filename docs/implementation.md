@@ -38,8 +38,8 @@ Luke answered every call this page used to list as open (2026-10-26). Those answ
   - Timers: `setTimeout`, `clearTimeout`, `setInterval`, `clearInterval`, bounded by the run deadline.
   - `queueMicrotask`, `atob`, `btoa`, `structuredClone`.
   - `TextEncoder`, `TextDecoder`, `URL`, `URLSearchParams`, `DOMException`, `crypto`, `CryptoKey`, `SubtleCrypto`, `sugarbun`.
-- The npm path. sugarbun runs no package manager. rolldown bundles from the `node_modules` the developer installed next to the entry. A lockfile, when present, must list only `https` registry tarballs with an `integrity` hash. A `package.json` that declares dependencies without a `node_modules` fails and says to install.
-- Bundler confinement. The project root is the entry's own directory, never an ancestor, `/`, or `$HOME`. Every resolved path is canonicalized and must stay under it, and only `.ts`/`.tsx`/`.js`/`.mjs`/`.cjs`/`.json` are read. This is checked in the resolve hook (the error names the import, the importer, and the resolved path) and again for every file the bundler loads.
+- The npm path. sugarbun runs no package manager. rolldown bundles from the `node_modules` the developer installed at the project root. A lockfile, when present, must list only `https` registry tarballs with an `integrity` hash. A `package.json` that declares dependencies without a `node_modules` fails and says to install.
+- Bundler confinement. The project root is the nearest `package.json` directory at or above the entry, stopping before `$HOME` and `/` (neither can be the root), or the entry's own directory when there is none below them. Every resolved path is canonicalized and must stay under it, and only `.ts`/`.tsx`/`.js`/`.mjs`/`.cjs`/`.json` are read. This is checked in the resolve hook (the error names the import, the importer, and the resolved path) and again for every file the bundler loads.
 - Output caps: `--max-stdout-bytes` and `--max-stderr-bytes` (1 MiB each), in the CLI, the library's capture mode, the C ABI, and Python sync and async. Both pipes are drained continuously.
 - Both Node built-in layers:
   - Layer 1 is a rolldown resolve hook. It refuses every `node:*` specifier, URL imports, `jsr:`, `npm:`, and bare builtin names with no package of that name installed. Each error names the package, the file, the line, and the import. An installed package named after a builtin (`events`, `buffer`, ...) is bundled.
@@ -139,9 +139,9 @@ A security review of this PR (commit `6e2074b`) found two critical and two high 
 
 | # | Finding | Fix | Tests |
 | --- | --- | --- | --- |
-| C1 | The bundler inlined any host file a tool imported (absolute, `../`, `.json`, `.txt`, symlinks), bypassing `--allow-read` | Root = the entry's directory. Every resolved path is canonicalized and must stay under it. Source extensions only. Checked at resolve and at load. | `tests/confinement.rs` |
+| C1 | The bundler inlined any host file a tool imported (absolute, `../`, `.json`, `.txt`, symlinks), bypassing `--allow-read` | Root = the nearest `package.json` directory at or above the entry, stopping before `$HOME` and `/`; else the entry's directory. Every resolved path is canonicalized and must stay under it. Source extensions only. Checked at resolve and at load. | `tests/confinement.rs` |
 | C2 | `npm ci --ignore-scripts` still ran host binaries via the project's `.npmrc` and lockfile | sugarbun runs no package manager. Bundles from the installed `node_modules`. The lockfile may only list `https` registry tarballs with an `integrity` hash. | `tests/npm.rs` |
-| M2 | The package root walked up to `$HOME` or `/` | Covered by C1: no walking up, and `/` and `$HOME` are refused as roots | `tests/confinement.rs` |
+| M2 | The package root walked up to `$HOME` or `/` | The walk stops before `$HOME` and `/`, which are never the root | `tests/confinement.rs` |
 | H1 | Fetch-and-abort churn grew parent threads without bound (~2000 against a cap of 8) | Slot held until the parent thread exits. 5 s DNS and connect+TLS timeouts. 1024 requests per run. Duplicate ids are hostile. Threads joined before `run` returns. | `tests/fetch_churn.rs`, `sugarbun-ffi/tests/threads.rs` |
 | H2 | Guest stdout and stderr were buffered in the host without a cap (1.1 GiB of stderr, 2.3 GiB host RSS in 5 s) | Caps on stdout (over = exit 4) and stderr (head, marker, tail), with pipes drained continuously. In the CLI, capture mode, the C ABI (ABI 2), and Python sync and async. | `tests/output_caps.rs`, `abi.rs`, Python tests |
 
@@ -169,6 +169,6 @@ The review's medium and low items are not fixed in this PR, apart from M2 (cover
 - **A supervisor killed with SIGKILL leaves its cgroup leaf** until the next run sweeps it. SIGTERM, SIGINT, and SIGHUP clean up properly, and that is what Python cancellation sends first.
 - **A finished result does not wait for pending timers.** Once the default export settles, the worker writes the result and exits, even if a `setInterval` is still scheduled. That differs from Deno, which waits for the event loop to drain.
 - **A run can return up to about 5 s late if a fetch is mid-connect when it ends.** A TCP connect or TLS handshake cannot be interrupted, and `run` joins every fetch thread before it returns. A DNS lookup that timed out keeps its slot until `getaddrinfo` returns, which is bounded by the system resolver's timeout.
-- **The project root is the entry's own directory.** An entry in `src/` next to a `package.json` one level up cannot import from the parent or its `node_modules`. Put the entry next to `package.json`.
+- **Everything under the project root is bundleable source.** A `package.json` high in a tree (a monorepo root, or one left in a parent directory) makes every `.ts`/`.js`/`.json` below it importable by a tool there. `$HOME` and `/` are never the root.
 - **The binary is 22 MB stripped.** rolldown, oxc, SWC, and rustls are all linked, because a source `run` needs the bundler.
 - **`memory.peak` is lower than the worker's RSS.** The cgroup does not charge shared library pages that were already in the page cache, while RSS counts them. Both numbers are in `bench/RESULTS.md`.
