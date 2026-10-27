@@ -7,6 +7,7 @@ mod common;
 use common::*;
 
 /// The review's PoC, verbatim apart from the port.
+#[cfg(target_os = "linux")]
 fn churn_tool(port: u16, rounds: usize) -> String {
     format!(
         r#"export default async function () {{
