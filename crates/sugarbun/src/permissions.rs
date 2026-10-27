@@ -46,16 +46,28 @@ pub struct Limits {
     pub memory_mb: u64,
     pub cpus: u32,
     pub timeout: Duration,
+    /// Cap on each `fetch` request body and each response body, in MiB.
+    pub max_body_mb: u64,
 }
 
+/// The largest `--max-body-mb`. A body travels in one frame with a u32 length.
+pub const MAX_BODY_MB_LIMIT: u64 = 1024;
+
 impl Default for Limits {
-    /// 128 MiB, one CPU, 30 seconds.
+    /// 128 MiB, one CPU, 30 seconds, 1 MiB bodies.
     fn default() -> Self {
         Limits {
             memory_mb: 128,
             cpus: 1,
             timeout: Duration::from_secs(30),
+            max_body_mb: 1,
         }
+    }
+}
+
+impl Limits {
+    pub fn max_body_bytes(&self) -> usize {
+        (self.max_body_mb.min(MAX_BODY_MB_LIMIT) as usize) * 1024 * 1024
     }
 }
 

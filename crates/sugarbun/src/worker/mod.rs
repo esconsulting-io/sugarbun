@@ -30,7 +30,7 @@ use base64::Engine as _;
 
 use crate::engine::{Context, HostResult, Throw, Value};
 use crate::permissions::{ReadDenied, check_read};
-use crate::protocol::{self, Init, MAX_BODY, MAX_IN_FLIGHT, Mode, ParentMsg, WORKER_FD, WorkerMsg};
+use crate::protocol::{self, Init, MAX_IN_FLIGHT, Mode, ParentMsg, WORKER_FD, WorkerMsg};
 use crypto::{CryptoError, Hash};
 
 const PRELUDE: &str = include_str!("prelude.js");
@@ -82,6 +82,7 @@ struct State {
     outcome: Option<Outcome>,
     env: HashMap<String, Option<String>>,
     read_prefixes: Vec<PathBuf>,
+    max_body: usize,
 }
 
 fn worker(mut chan: UnixStream) -> Result<i32, String> {
@@ -117,6 +118,7 @@ fn worker(mut chan: UnixStream) -> Result<i32, String> {
         outcome: None,
         env: init.env.iter().cloned().collect(),
         read_prefixes: init.read_prefixes.iter().map(PathBuf::from).collect(),
+        max_body: init.max_body,
     }));
 
     let ctx = Context::new()?;
@@ -695,13 +697,14 @@ fn install_host(ctx: &Context, host: &Value<'_>, state: &Rc<RefCell<State>>) {
         let meta: Meta = serde_json::from_str(&str_arg(args, 0, "request")?)
             .map_err(|e| Throw::type_error(format!("bad request: {e}")))?;
         let body = bytes_arg(args, 1, "body")?;
-        if body.len() > MAX_BODY {
+        let mut s = st.borrow_mut();
+        if body.len() > s.max_body {
             return Err(Throw::type_error(format!(
-                "request body is {} bytes; the cap is {MAX_BODY}",
-                body.len()
+                "request body is {} bytes; the cap is {} (--max-body-mb)",
+                body.len(),
+                s.max_body
             )));
         }
-        let mut s = st.borrow_mut();
         if s.pending.len() >= MAX_IN_FLIGHT {
             return Err(Throw::type_error(format!(
                 "at most {MAX_IN_FLIGHT} fetch calls may be in flight"
@@ -720,6 +723,11 @@ fn install_host(ctx: &Context, host: &Value<'_>, state: &Rc<RefCell<State>>) {
         })?;
         s.pending.insert(id);
         Ok(ctx.number(id as f64))
+    });
+
+    let st = state.clone();
+    ctx.set_function(host, "maxBody", move |ctx, _| {
+        Ok(ctx.number(st.borrow().max_body as f64))
     });
 
     let st = state.clone();

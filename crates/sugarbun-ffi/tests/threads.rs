@@ -91,6 +91,7 @@ fn no_fetch_thread_outlives_the_run() {
         worker_path: worker.as_ptr(),
         max_stdout_bytes: 0,
         max_stderr_bytes: 0,
+        max_body_mb: 0,
     };
     let path = CString::new(tool.to_str().unwrap()).unwrap();
     let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
