@@ -368,7 +368,7 @@ fn the_weather_example_inspects_and_runs_offline() {
         &[],
     );
     assert_eq!(r.json(), json!({"value": 212, "unit": "F"}));
-    let daily = json!({"daily": {"time": ["d1"], "temperature_2m_max": [3.14], "temperature_2m_min": [1], "precipitation_sum": [0]}});
+    let daily = json!({"daily": {"time": ["d1"], "temperature_2m_max": [5.12], "temperature_2m_min": [1], "precipitation_sum": [0]}});
     let r = sugarbun(
         &[
             "run",
@@ -381,5 +381,5 @@ fn the_weather_example_inspects_and_runs_offline() {
         &dir,
         &[],
     );
-    assert_eq!(r.json(), json!(["d1: 1 to 3.1 °C, 0 mm"]));
+    assert_eq!(r.json(), json!(["d1: 1 to 5.1 °C, 0 mm"]));
 }
