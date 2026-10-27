@@ -1,0 +1,10 @@
+{
+  "name": "sugarbun-fixture-ai-sdk",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@ai-sdk/openai": "3.0.132",
+    "ai": "6.0.316",
+    "zod": "4.6.7"
+  }
+}

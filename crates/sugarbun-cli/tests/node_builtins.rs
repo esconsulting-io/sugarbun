@@ -368,3 +368,75 @@ fn guarded_lodash_style_global_is_a_warning() {
     );
     assert!(!r.stderr.contains("error"), "{}", r.stderr);
 }
+
+#[test]
+fn early_exit_guards_and_global_this_warn_and_run() {
+    let t = Tool::new();
+    t.file(
+        "e.ts",
+        r#"function loadKey(name: string) {
+  if (typeof process === "undefined") {
+    throw new Error("Environment variables are not supported in this environment.");
+  }
+  return process.env[name];
+}
+export default () => {
+  let msg = "";
+  try { loadKey("X"); } catch (e) { msg = (e as Error).message; }
+  const p = (globalThis as any).process?.versions;
+  const prod = ((globalThis as any).Buffer == null ? void 0 : 1);
+  return [msg, p ?? null, prod ?? null];
+};
+"#,
+    );
+    let r = t.run(&["run", "e.ts"]);
+    assert_eq!(
+        r.ok(),
+        r#"["Environment variables are not supported in this environment.",null,null]"#
+    );
+    assert!(
+        r.stderr.contains("guarded use of \"process\""),
+        "{}",
+        r.stderr
+    );
+    assert!(
+        r.stderr.contains("guarded use `globalThis.process`"),
+        "{}",
+        r.stderr
+    );
+}
+
+#[test]
+fn bare_buffer_warns_in_a_dependency_and_fails_in_the_tool() {
+    let t = Tool::new();
+    t.file(
+        "node_modules/buf-dep/package.json",
+        r#"{ "name": "buf-dep", "version": "1.0.0", "main": "index.js" }"#,
+    );
+    t.file(
+        "node_modules/buf-dep/index.js",
+        "export function encode(u8) {\n  return Buffer.from(u8).toString('base64');\n}\nexport const answer = 42;\n",
+    );
+    t.file(
+        "tool.ts",
+        "import { answer, encode } from 'buf-dep';\nexport default () => [answer, typeof encode];\n",
+    );
+    let r = t.run(&["run", "tool.ts"]);
+    assert_eq!(r.ok(), r#"[42,"function"]"#);
+    assert!(
+        r.stderr.contains("node_modules/buf-dep/index.js:2")
+            && r.stderr
+                .contains("warning  unbound Node global \"Buffer\" in a dependency"),
+        "{}",
+        r.stderr
+    );
+    // Calling into it fails at run time, as a bare Buffer would.
+    t.file(
+        "call.ts",
+        "import { encode } from 'buf-dep';\nexport default () => encode(new Uint8Array([1]));\n",
+    );
+    t.run(&["run", "call.ts"]).fails_with(1, "ReferenceError");
+    // The same use in the tool itself is still an error.
+    t.file("own.ts", "export default () => Buffer.from('x').length;\n");
+    fails_check(&t, "own.ts", "unbound Node global \"Buffer\"");
+}

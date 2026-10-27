@@ -32,3 +32,7 @@ bindings/python/python/sugarbun/_bin/
 
 # Test fixtures ship the node_modules a developer would have installed.
 !crates/sugarbun-cli/tests/fixtures/*/node_modules/
+# The ai-sdk fixture uses real registry packages: its test runs `npm ci --ignore-scripts`.
+crates/sugarbun-cli/tests/fixtures/ai-sdk/node_modules/
+# npm writes this inside node_modules on every install.
+.package-lock.json

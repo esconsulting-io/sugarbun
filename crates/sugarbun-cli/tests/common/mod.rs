@@ -297,12 +297,16 @@ fn serve_one<S: Read + Write>(s: &mut S, port: u16, broken: &AtomicUsize) -> std
             std::thread::sleep(Duration::from_millis(ms));
             (200, vec![], b"\"slow\"".to_vec())
         }
+        "/v1/chat/completions" => chat_completion(&body, &headers),
         _ => (404, vec![], b"{}".to_vec()),
     };
     let mut resp = format!(
-        "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n",
+        "HTTP/1.1 {status} X\r\ncontent-length: {}\r\nconnection: close\r\n",
         payload.len()
     );
+    if !extra.iter().any(|(k, _)| k == "content-type") {
+        resp.push_str("content-type: application/json\r\n");
+    }
     for (k, v) in extra {
         resp.push_str(&format!("{k}: {v}\r\n"));
     }
@@ -310,4 +314,72 @@ fn serve_one<S: Read + Write>(s: &mut S, port: u16, broken: &AtomicUsize) -> std
     s.write_all(resp.as_bytes())?;
     s.write_all(&payload)?;
     s.flush()
+}
+
+/// A tiny OpenAI-compatible chat completions endpoint for the AI SDK tests.
+/// It calls the `add` tool when tools are offered and no tool result is in
+/// the conversation yet, answers JSON when a response format is requested,
+/// and streams server-sent events when asked to.
+fn chat_completion(
+    body: &[u8],
+    headers: &[(String, String)],
+) -> (u16, Vec<(String, String)>, Vec<u8>) {
+    use serde_json::json;
+    let req: serde_json::Value = serde_json::from_slice(body).unwrap_or_default();
+    let auth = headers
+        .iter()
+        .find(|(k, _)| k == "authorization")
+        .map(|(_, v)| v.as_str());
+    if auth != Some("Bearer test-key") {
+        return (401, vec![], br#"{"error":{"message":"bad key"}}"#.to_vec());
+    }
+    let usage = json!({"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5});
+    if req["stream"] == true {
+        let chunk = |delta: serde_json::Value, finish: serde_json::Value| {
+            json!({"id": "c1", "object": "chat.completion.chunk", "created": 0, "model": "mock",
+                   "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]})
+        };
+        let mut events = vec![chunk(
+            json!({"role": "assistant", "content": ""}),
+            json!(null),
+        )];
+        for piece in ["one, ", "two, ", "three"] {
+            events.push(chunk(json!({"content": piece}), json!(null)));
+        }
+        let mut last = chunk(json!({}), json!("stop"));
+        last["usage"] = usage;
+        events.push(last);
+        let mut sse = String::new();
+        for e in events {
+            sse.push_str(&format!("data: {e}\n\n"));
+        }
+        sse.push_str("data: [DONE]\n\n");
+        return (
+            200,
+            vec![("content-type".into(), "text/event-stream".into())],
+            sse.into_bytes(),
+        );
+    }
+    let has_tool_result = req["messages"]
+        .as_array()
+        .is_some_and(|m| m.iter().any(|m| m["role"] == "tool"));
+    let (message, finish) = if req.get("response_format").is_some() {
+        (
+            json!({"role": "assistant", "content": r#"{"city":"Tokyo","country":"Japan","population":37000000}"#}),
+            "stop",
+        )
+    } else if req.get("tools").is_some() && !has_tool_result {
+        (
+            json!({"role": "assistant", "content": null, "tool_calls": [{
+                "id": "call_1", "type": "function",
+                "function": {"name": "add", "arguments": r#"{"a":1234,"b":5678}"#}}]}),
+            "tool_calls",
+        )
+    } else {
+        (json!({"role": "assistant", "content": "6912"}), "stop")
+    };
+    let v = json!({"id": "c1", "object": "chat.completion", "created": 0, "model": "mock",
+                   "choices": [{"index": 0, "message": message, "finish_reason": finish}],
+                   "usage": usage});
+    (200, vec![], v.to_string().into_bytes())
 }
