@@ -14,15 +14,16 @@ fn timers_order_args_and_clear() {
     let v = value(
         r#"export default () => new Promise((resolve) => {
   const log: string[] = [];
-  setTimeout((a, b) => log.push(`t30:${a}${b}`), 30, "x", "y");
+  let pending = 2;
+  const done = () => { if (--pending === 0) resolve(log); };
+  setTimeout((a, b) => { log.push(`t30:${a}${b}`); done(); }, 30, "x", "y");
   setTimeout(() => log.push("t0"), 0);
   setTimeout(() => log.push("t10"), 10);
   const gone = setTimeout(() => log.push("cleared"), 5);
   clearTimeout(gone);
   queueMicrotask(() => log.push("micro"));
   let n = 0;
-  const iv = setInterval(() => { log.push(`i${++n}`); if (n === 3) clearInterval(iv); }, 5);
-  setTimeout(() => resolve(log), 80);
+  const iv = setInterval(() => { log.push(`i${++n}`); if (n === 3) { clearInterval(iv); done(); } }, 5);
 })"#,
     );
     let log: Vec<String> = serde_json::from_value(v).unwrap();
