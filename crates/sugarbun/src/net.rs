@@ -80,13 +80,19 @@ fn lookup(host: &str, port: u16, helpers: &Arc<AtomicUsize>) -> io::Result<Vec<S
     let name = bare.to_string();
     helpers.fetch_add(1, Ordering::SeqCst);
     let h = helpers.clone();
-    std::thread::spawn(move || {
-        let r = (name.as_str(), port)
-            .to_socket_addrs()
-            .map(|a| a.collect::<Vec<_>>());
-        let _ = tx.send(r);
-        h.fetch_sub(1, Ordering::SeqCst);
-    });
+    let spawned = std::thread::Builder::new()
+        .name("sugarbun-dns".into())
+        .spawn(move || {
+            let r = (name.as_str(), port)
+                .to_socket_addrs()
+                .map(|a| a.collect::<Vec<_>>());
+            let _ = tx.send(r);
+            h.fetch_sub(1, Ordering::SeqCst);
+        });
+    if let Err(e) = spawned {
+        helpers.fetch_sub(1, Ordering::SeqCst);
+        return Err(e);
+    }
     match rx.recv_timeout(CONNECT_TIMEOUT) {
         Ok(r) => r,
         Err(_) => Err(io::Error::new(
