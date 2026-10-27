@@ -503,7 +503,7 @@ fn toolkits_and_warm_workers_through_the_abi() {
     );
     let v: serde_json::Value = serde_json::from_str(&take(json)).unwrap();
     assert_eq!(v["tools"][0]["description"], "Counts.");
-    let bad = CString::new("export const f = () => 1;").unwrap();
+    let bad = CString::new("export const f = 1;").unwrap();
     assert_eq!(
         unsafe { sugarbun_inspect_source(bad.as_ptr(), name.as_ptr(), &mut json, &mut err) },
         SUGARBUN_ERR_PREPARE

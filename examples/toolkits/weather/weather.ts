@@ -1,5 +1,6 @@
-// A toolkit in AgentFlow's format: every exported function is a tool, its
-// JSDoc is the tool's metadata, and its TypeScript parameter types become
+// A toolkit in AgentFlow's format: every exported function (a declaration,
+// or a const arrow or function expression) is a tool, its JSDoc is the
+// tool's metadata, and its TypeScript parameter types become
 // the tool's args_schema. No npm packages; one relative import.
 //
 //   sugarbun inspect examples/toolkits/weather/weather.ts
@@ -20,11 +21,11 @@ import { round, summarizeDay } from "./format.ts";
  * @category Weather
  * @icon thermometer
  */
-export function convert_temperature(value: number, to: string = "F") {
+export const convert_temperature = (value: number, to: string = "F") => {
   if (to !== "F" && to !== "C") throw new TypeError(`unknown unit ${JSON.stringify(to)}`);
   const converted = to === "F" ? value * 9 / 5 + 32 : (value - 32) * 5 / 9;
   return { value: round(converted, 1), unit: to };
-}
+};
 
 /**
  * @name get_forecast

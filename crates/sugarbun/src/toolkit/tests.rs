@@ -55,21 +55,73 @@ fn export_list_of_local_functions() {
 }
 
 #[test]
-fn arrow_function_exports_are_not_tools() {
-    let i = inspect("export const f = (a: string) => a;\nexport const g = function () {};\n");
-    assert!(i.tools.is_empty());
-    let warnings: Vec<_> = i
-        .diagnostics
-        .iter()
-        .filter(|d| d.severity == Severity::Warning)
-        .collect();
-    assert_eq!(warnings.len(), 2, "{:#?}", i.diagnostics);
-    assert!(warnings[0].message.contains("export const f is not a tool"));
-    assert_eq!((warnings[0].line, warnings[0].column), (1, 14));
-    has_error(
-        "export const f = () => 1;",
-        "No exported functions found in source",
+fn const_arrow_and_function_expressions_are_tools() {
+    let i = inspect(
+        "/**\n * Adds.\n * @param a First\n * @tags math\n */\nexport const add = (a: number, b = 2) => a + b;\n\
+         /** @name sub_numbers */\nexport const sub = async function (a: number, b?: number) { return a - (b ?? 0); };\n\
+         export const noDoc = (x: string[]) => x;\n\
+         export const notAFunction = 1, alsoAdd = (q: boolean) => q;\n\
+         export let mutable = () => 1;\n\
+         export var legacy = function () {};\n",
     );
+    assert!(!i.has_errors(), "{:#?}", i.diagnostics);
+    assert!(i.diagnostics.is_empty(), "{:#?}", i.diagnostics);
+    let names: Vec<_> = i.tools.iter().map(|t| t.name.as_str()).collect();
+    assert_eq!(names, ["add", "sub_numbers", "noDoc", "alsoAdd"]);
+    let add = &i.tools[0];
+    assert_eq!(add.export_name, "add");
+    assert_eq!(add.description, "Adds.");
+    assert_eq!(add.tags, ["math"]);
+    assert_eq!(add.param_names, ["a", "b"]);
+    assert_eq!(add.args_schema["required"], json!(["a"]));
+    assert_eq!(
+        add.args_schema["properties"]["a"],
+        json!({"type": "number", "description": "First"})
+    );
+    assert_eq!(add.line, 6);
+    assert_eq!(i.tools[1].export_name, "sub");
+    assert_eq!(i.tools[1].args_schema["required"], json!(["a"]));
+    assert_eq!(i.tools[2].description, "noDoc");
+    assert_eq!(
+        i.tools[2].args_schema["properties"]["x"],
+        json!({"type": "array", "items": {"type": "string"}})
+    );
+    assert_eq!(i.tools[3].param_names, ["q"]);
+}
+
+#[test]
+fn const_function_rules_match_declarations() {
+    has_error(
+        "export const f = ({ a }: { a: string }) => a;",
+        "destructured",
+    );
+    has_error(
+        "export const f = (...xs: string[]) => xs;",
+        "rest parameter",
+    );
+    has_error(
+        "/** @name same */\nexport function a() {}\n/** @name same */\nexport const b = () => 1;",
+        "duplicate tool name",
+    );
+    has_error(
+        "/** @sourceType x */\nexport const f = () => 1;",
+        "@sourceType",
+    );
+    let t = one("/** @allowNet api.example.com */\nexport const f = async () => 1;");
+    assert_eq!(t.network_allowlist, ["api.example.com"]);
+    // A JSDoc block attaches to the const statement, not to a declarator in it.
+    let t = one("export const /** Not attached. */ get_x = () => 1;");
+    assert_eq!(t.description, "get x");
+}
+
+#[test]
+fn export_list_of_local_const_functions() {
+    let i =
+        inspect("/** Local. */\nconst local = (n: number) => n;\nexport { local as renamed };\n");
+    assert!(!i.has_errors(), "{:#?}", i.diagnostics);
+    assert_eq!(i.tools[0].export_name, "renamed");
+    assert_eq!(i.tools[0].description, "Local.");
+    assert_eq!(i.tools[0].param_names, ["n"]);
 }
 
 #[test]

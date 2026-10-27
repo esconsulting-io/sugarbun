@@ -21,9 +21,7 @@ export function bump() {
   return { calls, leaked: globalThis.leaked };
 }
 
-export function peek() {
-  return { calls, leaked: globalThis.leaked ?? null, timers: typeof globalThis.pendingTimer };
-}
+export const peek = () => ({ calls, leaked: globalThis.leaked ?? null, timers: typeof globalThis.pendingTimer });
 
 export function arm() {
   globalThis.pendingTimer = setTimeout(() => { globalThis.fired = true; }, 10);
@@ -44,9 +42,9 @@ export function fail(message: string) {
   throw new RangeError(message);
 }
 
-export function env(name: string) {
+export const env = function (name: string) {
   return sugarbun.env.get(name);
-}
+};
 
 export function big(n: number) {
   return "x".repeat(n);

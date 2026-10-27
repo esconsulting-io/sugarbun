@@ -24,9 +24,9 @@ KIT = textwrap.dedent("""
       return { n, seen: globalThis.seen };
     }
 
-    export function spin() { for (;;) {} }
+    export const spin = () => { for (;;) {} };
 
-    export function boom(message: string) { throw new Error(message); }
+    export const boom = function (message: string) { throw new Error(message); };
 
     /** @allowNet api.sugarbun-test.example */
     export async function probe(host: string) {
@@ -66,7 +66,7 @@ def test_inspect_file_and_source(kit):
     assert i.tools[0]["description"] == "Counts from zero."
     assert i.tools[0]["args_schema"]["properties"]["step"] == {"type": "number", "description": "How much to add"}
     assert i.tools[3]["network_allowlist"] == ["api.sugarbun-test.example"]
-    bad = sugarbun.inspect_source("import x from 'lodash';\nexport const f = () => 1;\n")
+    bad = sugarbun.inspect_source("import x from 'lodash';\nexport * from './y.ts';\nexport const f = 1;\n")
     assert not bad.ok
     assert {d.severity for d in bad.diagnostics} == {"error", "warning"}
     assert any(d.message == "No exported functions found in source" for d in bad.diagnostics)

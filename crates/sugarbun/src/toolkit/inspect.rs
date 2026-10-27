@@ -5,8 +5,9 @@ use std::net::IpAddr;
 
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
-    BindingPattern, Declaration, Expression, FormalParameter, Function, ModuleDeclaration,
-    PropertyKey, Statement, TSModuleReference, TSSignature, TSType, TSTypeName,
+    BindingPattern, Declaration, Expression, FormalParameter, FormalParameters, Function,
+    ModuleDeclaration, PropertyKey, Statement, TSModuleReference, TSSignature, TSType, TSTypeName,
+    VariableDeclaration, VariableDeclarationKind,
 };
 use oxc_ast_visit::{Visit, walk};
 use oxc_parser::Parser;
@@ -122,12 +123,43 @@ impl<'a> Visit<'a> for ImportFinder<'_, '_> {
 }
 
 /// A function that may become a tool: where its JSDoc is looked for, and
-/// the function itself.
+/// its parameters.
 struct Candidate<'f, 'a> {
     export_name: String,
     /// The statement the JSDoc sits above.
     doc_anchor: u32,
-    func: &'f Function<'a>,
+    /// Where the function itself starts, for diagnostics.
+    at: u32,
+    params: &'f FormalParameters<'a>,
+}
+
+/// The parameters of a function declaration with a body.
+fn declared<'f, 'a>(f: &'f Function<'a>) -> Option<(u32, &'f FormalParameters<'a>)> {
+    f.body.as_ref().map(|_| (f.span.start, &*f.params))
+}
+
+/// `const name = (...) => ...` and `const name = function (...) {...}`: the
+/// binding name, where the function starts, and its parameters.
+fn const_functions<'f, 'a>(
+    v: &'f VariableDeclaration<'a>,
+) -> Vec<(String, u32, &'f FormalParameters<'a>)> {
+    if v.kind != VariableDeclarationKind::Const {
+        return vec![];
+    }
+    v.declarations
+        .iter()
+        .filter_map(|d| {
+            let BindingPattern::BindingIdentifier(id) = &d.id else {
+                return None;
+            };
+            let (at, params) = match d.init.as_ref()? {
+                Expression::ArrowFunctionExpression(a) => (a.span.start, &*a.params),
+                Expression::FunctionExpression(f) => declared(f)?,
+                _ => return None,
+            };
+            Some((id.name.as_str().to_string(), at, params))
+        })
+        .collect()
 }
 
 /// Read the tools out of `source` without running it. `filename` picks
@@ -162,13 +194,22 @@ pub fn inspect_source(source: &str, filename: &str) -> Inspection {
         .map(|c| c.span)
         .collect();
 
-    let mut local_fns: HashMap<String, (u32, &Function)> = HashMap::new();
+    // Top-level functions an `export { name }` list may refer to:
+    // name -> (statement start, function start, parameters).
+    let mut local_fns: HashMap<String, (u32, u32, &FormalParameters)> = HashMap::new();
     for stmt in &program.body {
-        if let Statement::FunctionDeclaration(f) = stmt
-            && f.body.is_some()
-            && let Some(name) = f.name()
-        {
-            local_fns.insert(name.as_str().to_string(), (stmt.span().start, f));
+        match stmt {
+            Statement::FunctionDeclaration(f) => {
+                if let (Some(name), Some((at, params))) = (f.name(), declared(f)) {
+                    local_fns.insert(name.as_str().to_string(), (stmt.span().start, at, params));
+                }
+            }
+            Statement::VariableDeclaration(v) => {
+                for (name, at, params) in const_functions(v) {
+                    local_fns.insert(name, (stmt.span().start, at, params));
+                }
+            }
+            _ => {}
         }
     }
 
@@ -198,34 +239,24 @@ pub fn inspect_source(source: &str, filename: &str) -> Inspection {
                 );
             }
             ModuleDeclaration::ExportDeclaration(d) => match &d.declaration {
-                Declaration::FunctionDeclaration(f) if f.body.is_some() => {
-                    if let Some(name) = f.name() {
+                Declaration::FunctionDeclaration(f) => {
+                    if let (Some(name), Some((at, params))) = (f.name(), declared(f)) {
                         candidates.push(Candidate {
                             export_name: name.as_str().to_string(),
                             doc_anchor: d.span.start,
-                            func: f,
+                            at,
+                            params,
                         });
                     }
                 }
                 Declaration::VariableDeclaration(v) => {
-                    for decl in &v.declarations {
-                        let is_fn = matches!(
-                            &decl.init,
-                            Some(
-                                Expression::ArrowFunctionExpression(_)
-                                    | Expression::FunctionExpression(_)
-                            )
-                        );
-                        if is_fn {
-                            let name = decl.id.get_identifier_name();
-                            ins.warning(
-                                decl.span.start,
-                                format!(
-                                    "export const {} is not a tool; only `export function` declarations are discovered",
-                                    name.map(|n| n.as_str().to_string()).unwrap_or_default()
-                                ),
-                            );
-                        }
+                    for (name, at, params) in const_functions(v) {
+                        candidates.push(Candidate {
+                            export_name: name,
+                            doc_anchor: d.span.start,
+                            at,
+                            params,
+                        });
                     }
                 }
                 Declaration::TSImportEqualsDeclaration(i) => {
@@ -238,11 +269,12 @@ pub fn inspect_source(source: &str, filename: &str) -> Inspection {
             ModuleDeclaration::ExportNamedDeclaration(d) => {
                 for s in &d.specifiers {
                     let local = s.local.name();
-                    if let Some((anchor, f)) = local_fns.get(local.as_str()) {
+                    if let Some((anchor, at, params)) = local_fns.get(local.as_str()) {
                         candidates.push(Candidate {
                             export_name: s.exported.name().as_str().to_string(),
                             doc_anchor: *anchor,
-                            func: f,
+                            at: *at,
+                            params,
                         });
                     }
                 }
@@ -276,10 +308,7 @@ pub fn inspect_source(source: &str, filename: &str) -> Inspection {
             continue;
         };
         if !names.insert(tool.name.clone()) {
-            ins.error(
-                c.func.span.start,
-                format!("duplicate tool name {:?}", tool.name),
-            );
+            ins.error(c.at, format!("duplicate tool name {:?}", tool.name));
             continue;
         }
         tools.push(tool);
@@ -327,7 +356,7 @@ fn build_tool(
     doc: &JsDoc,
     doc_line: u32,
 ) -> Option<ToolPreview> {
-    let at = c.func.span.start;
+    let at = c.at;
     let mut ok = true;
     let mut name: Option<String> = None;
     let mut description: Option<String> = None;
@@ -435,7 +464,7 @@ fn build_tool(
     let mut param_names = Vec::new();
     let mut properties = Map::new();
     let mut required = Vec::new();
-    for (i, p) in c.func.params.items.iter().enumerate() {
+    for (i, p) in c.params.items.iter().enumerate() {
         let Some((pname, has_default)) = param_name(p) else {
             ins.error(
                 p.span.start,
@@ -463,7 +492,7 @@ fn build_tool(
         properties.insert(pname.clone(), schema);
         param_names.push(pname);
     }
-    if let Some(rest) = &c.func.params.rest {
+    if let Some(rest) = &c.params.rest {
         ins.error(
             rest.span.start,
             format!(

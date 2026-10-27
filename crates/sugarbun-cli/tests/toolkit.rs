@@ -26,6 +26,13 @@ export function echo(first: string, second: unknown, third?: boolean) {
   return { first, second, third: third === undefined ? "undefined" : third };
 }
 
+/** Joins words. */
+export const join = (words: string[], sep: string = " ") => words.join(sep);
+
+export const shout = async function (text: string) {
+  return text.toUpperCase();
+};
+
 export default function () {
   return "the default export is not a tool";
 }
@@ -74,7 +81,7 @@ fn inspect_prints_previews() {
         .iter()
         .map(|t| t["name"].as_str().unwrap())
         .collect();
-    assert_eq!(names, ["greet", "add_numbers", "echo"]);
+    assert_eq!(names, ["greet", "add_numbers", "echo", "join", "shout"]);
     assert_eq!(v["tools"][0]["description"], "Greets someone.");
     assert_eq!(v["tools"][0]["param_names"], json!(["who", "punctuation"]));
     assert_eq!(v["tools"][1]["export_name"], "add");
@@ -198,7 +205,7 @@ fn bundle_toolkit_fails_on_inspect_errors() {
     t.file("t.ts", "/** @sourceType x */\nexport function f() {}\n");
     t.run(&["bundle", "t.ts", "--toolkit", "-o", "-"])
         .fails_with(3, "@sourceType is not allowed");
-    t.file("none.ts", "export const f = () => 1;\n");
+    t.file("none.ts", "export const f = 1;\n");
     t.run(&["bundle", "none.ts", "--toolkit", "-o", "-"])
         .fails_with(3, "No exported functions found in source");
 }
@@ -226,6 +233,33 @@ fn export_maps_named_args_to_positional_params() {
         r.json(),
         json!({"first": "f", "second": {"k": [1]}, "third": "undefined"})
     );
+    let r = t.run(&[
+        "run",
+        "tools.ts",
+        "--export",
+        "join",
+        "--args",
+        r#"{"words":["a","b"]}"#,
+    ]);
+    assert_eq!(r.json(), json!("a b"));
+    let r = t.run(&[
+        "run",
+        "tools.ts",
+        "--export",
+        "join",
+        "--args",
+        r#"{"sep":"-","words":["a","b"]}"#,
+    ]);
+    assert_eq!(r.json(), json!("a-b"));
+    let r = t.run(&[
+        "run",
+        "tools.ts",
+        "--export",
+        "shout",
+        "--args",
+        r#"{"text":"hi"}"#,
+    ]);
+    assert_eq!(r.json(), json!("HI"));
     // The default export still runs without --export.
     assert_eq!(
         t.run(&["run", "tools.ts"]).json(),
@@ -350,6 +384,8 @@ fn the_weather_example_inspects_and_runs_offline() {
     let v = sugarbun(&["inspect", "weather.ts"], &dir, &[]).json();
     let tools = v["tools"].as_array().unwrap();
     assert_eq!(tools.len(), 3);
+    assert_eq!(tools[0]["export_name"], "convert_temperature");
+    assert_eq!(tools[0]["args_schema"]["required"], json!(["value"]));
     assert_eq!(tools[1]["network_allowlist"], json!(["api.open-meteo.com"]));
     assert_eq!(
         tools[1]["args_schema"]["properties"]["days"]["type"],
