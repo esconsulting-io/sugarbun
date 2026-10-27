@@ -3,8 +3,8 @@
 //! * `sugarbun_run` takes a path (source or `.sugar`), prepares it in the
 //!   caller, and forks a worker under the grants and limits. Sandboxed.
 //! * `sugarbun_bundle` prepares a `.sugar` artifact. No sandbox.
-//! * `sugarbun_eval` evaluates in the caller's process. Trusted code only:
-//!   no cgroup, no rlimits, no kill, no `fetch`.
+//! * `sugarbun_eval` evaluates one expression in a sandboxed worker, with
+//!   the engine's grants and limits. There is no in-process execution path.
 //!
 //! Strings returned through `char **` out-parameters are owned by the
 //! caller and released with `sugarbun_string_free`. Every struct starts
@@ -22,7 +22,7 @@ use std::time::Duration;
 use sugarbun::{Error, Grants, Limits, RunConfig, StderrMode};
 
 /// Bumped on any incompatible change to the structs or functions below.
-pub const SUGARBUN_ABI_VERSION: u32 = 0;
+pub const SUGARBUN_ABI_VERSION: u32 = 1;
 
 pub const SUGARBUN_OK: i32 = 0;
 /// The guest threw, returned a non-JSON value, or never settled.
@@ -52,6 +52,9 @@ pub struct sugarbun_config {
     pub read_prefix_count: usize,
     /// Lab only: let fetch reach loopback, private, and metadata addresses.
     pub allow_private_net: bool,
+    /// PEM files of extra CA certificates for fetch, added to the Mozilla roots.
+    pub ca_cert_paths: *const *const c_char,
+    pub ca_cert_count: usize,
 }
 
 /// Caps for `sugarbun_run`. Zero means the default (128 MiB, 1 CPU, 30 s).
@@ -83,9 +86,12 @@ pub struct sugarbun_artifact {
     pub bytes_len: usize,
 }
 
-/// A trusted in-process engine. One thread only.
+/// Grants, limits, and the worker binary for `sugarbun_eval`. Each eval
+/// runs in a fresh sandboxed worker; nothing is shared between evals.
 pub struct sugarbun_engine {
-    inner: sugarbun::worker::Embedded,
+    grants: Grants,
+    limits: Limits,
+    worker: PathBuf,
 }
 
 thread_local! {
@@ -150,6 +156,9 @@ unsafe fn grants_from(config: *const sugarbun_config) -> Result<Grants, (i32, St
     for p in unsafe { list(c.read_prefixes, c.read_prefix_count) }.map_err(inv)? {
         g.add_read_prefix(p).map_err(usage)?;
     }
+    for p in unsafe { list(c.ca_cert_paths, c.ca_cert_count) }.map_err(inv)? {
+        g.add_ca_cert(p).map_err(usage)?;
+    }
     g.allow_private_net = c.allow_private_net;
     Ok(g)
 }
@@ -190,6 +199,34 @@ fn find_worker(explicit: *const c_char) -> Result<PathBuf, (i32, String)> {
         SUGARBUN_ERR_SANDBOX,
         "the sugarbun CLI was not found; set worker_path or SUGARBUN_CLI".into(),
     ))
+}
+
+unsafe fn limits_from(limits: *const sugarbun_limits) -> Result<(Limits, PathBuf), (i32, String)> {
+    let mut l = Limits::default();
+    let mut worker = ptr::null();
+    if !limits.is_null() {
+        let lim = unsafe { &*limits };
+        if lim.version != SUGARBUN_ABI_VERSION {
+            return Err((
+                SUGARBUN_ERR_INVALID,
+                format!(
+                    "sugarbun_limits.version {} != {SUGARBUN_ABI_VERSION}",
+                    lim.version
+                ),
+            ));
+        }
+        if lim.memory_mb > 0 {
+            l.memory_mb = lim.memory_mb;
+        }
+        if lim.cpus > 0 {
+            l.cpus = lim.cpus;
+        }
+        if lim.timeout_ms > 0 {
+            l.timeout = Duration::from_millis(lim.timeout_ms);
+        }
+        worker = lim.worker_path;
+    }
+    Ok((l, find_worker(worker)?))
 }
 
 /// The ABI version this library was built with.
@@ -241,37 +278,14 @@ pub unsafe extern "C" fn sugarbun_run(
         unsafe { *json_out = ptr::null_mut() };
         let path = unsafe { str_arg(path) }.map_err(|e| (SUGARBUN_ERR_INVALID, e))?;
         let g = unsafe { grants_from(grants) }?;
-        let mut l = Limits::default();
-        let mut worker = ptr::null();
-        if !limits.is_null() {
-            let lim = unsafe { &*limits };
-            if lim.version != SUGARBUN_ABI_VERSION {
-                return Err((
-                    SUGARBUN_ERR_INVALID,
-                    format!(
-                        "sugarbun_limits.version {} != {SUGARBUN_ABI_VERSION}",
-                        lim.version
-                    ),
-                ));
-            }
-            if lim.memory_mb > 0 {
-                l.memory_mb = lim.memory_mb;
-            }
-            if lim.cpus > 0 {
-                l.cpus = lim.cpus;
-            }
-            if lim.timeout_ms > 0 {
-                l.timeout = Duration::from_millis(lim.timeout_ms);
-            }
-            worker = lim.worker_path;
-        }
+        let (l, worker) = unsafe { limits_from(limits) }?;
         let args = if args_json.is_null() {
             None
         } else {
             Some(unsafe { str_arg(args_json) }.map_err(|e| (SUGARBUN_ERR_INVALID, e))?)
         };
         let config = RunConfig {
-            worker_exe: Some(find_worker(worker)?),
+            worker_exe: Some(worker),
             stderr: StderrMode::Capture,
             on_diagnostic: std::sync::Arc::new(|d| eprintln!("{d}")),
         };
@@ -349,17 +363,22 @@ pub unsafe extern "C" fn sugarbun_string_free(s: *mut c_char) {
     }
 }
 
-/// A trusted in-process engine with these grants. NULL on failure (see
-/// `sugarbun_last_error`).
+/// An engine with these grants and limits for `sugarbun_eval`. NULL on
+/// failure (see `sugarbun_last_error`).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sugarbun_engine_new(
     config: *const sugarbun_config,
+    limits: *const sugarbun_limits,
 ) -> *mut sugarbun_engine {
     let mut result = ptr::null_mut();
     guard(ptr::null_mut(), || {
-        let g = unsafe { grants_from(config) }?;
-        let inner = sugarbun::worker::Embedded::new(&g).map_err(|e| (SUGARBUN_ERR_SANDBOX, e))?;
-        result = Box::into_raw(Box::new(sugarbun_engine { inner }));
+        let grants = unsafe { grants_from(config) }?;
+        let (limits, worker) = unsafe { limits_from(limits) }?;
+        result = Box::into_raw(Box::new(sugarbun_engine {
+            grants,
+            limits,
+            worker,
+        }));
         Ok(())
     });
     result
@@ -372,10 +391,12 @@ pub unsafe extern "C" fn sugarbun_engine_free(engine: *mut sugarbun_engine) {
     }
 }
 
-/// Evaluate `source` in the caller's process. Trusted code only.
+/// Evaluate one expression in a sandboxed worker under the engine's grants
+/// and limits. The value (awaited if it is a promise) comes back as JSON.
+/// Blocks until the worker exits; safe to call from several threads.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sugarbun_eval(
-    engine: *mut sugarbun_engine,
+    engine: *const sugarbun_engine,
     source: *const c_char,
     json_out: *mut *mut c_char,
     error_out: *mut *mut c_char,
@@ -386,11 +407,15 @@ pub unsafe extern "C" fn sugarbun_eval(
         }
         unsafe { *json_out = ptr::null_mut() };
         let src = unsafe { str_arg(source) }.map_err(|e| (SUGARBUN_ERR_INVALID, e))?;
-        let json = unsafe { &*engine }
-            .inner
-            .eval(src)
-            .map_err(|e| (SUGARBUN_ERR_GUEST, e))?;
-        unsafe { *json_out = cstring(&json) };
+        let e = unsafe { &*engine };
+        let config = RunConfig {
+            worker_exe: Some(e.worker.clone()),
+            stderr: StderrMode::Capture,
+            on_diagnostic: std::sync::Arc::new(|d| eprintln!("{d}")),
+        };
+        let out = sugarbun::eval(src, &e.grants, &e.limits, &config)
+            .map_err(|err| (err.exit_code(), err.to_string()))?;
+        unsafe { *json_out = cstring(&out.value_json) };
         Ok(())
     })
 }

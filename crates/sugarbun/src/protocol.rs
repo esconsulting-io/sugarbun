@@ -54,6 +54,9 @@ pub struct Init {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "t", rename_all = "lowercase")]
 pub enum WorkerMsg {
+    /// The guest aborted this request (`AbortSignal`). The parent stops the
+    /// HTTP call and sends no answer for it.
+    Abort { id: u32 },
     Fetch {
         id: u32,
         method: String,
@@ -166,7 +169,9 @@ mod tests {
         let (back, body): (WorkerMsg, Vec<u8>) = read_frame(&mut &bytes[..], MAX_WORKER_FRAME)
             .unwrap()
             .unwrap();
-        let WorkerMsg::Fetch { id, method, .. } = back;
+        let WorkerMsg::Fetch { id, method, .. } = back else {
+            panic!("not a fetch")
+        };
         assert_eq!(
             (id, method.as_str(), body.as_slice()),
             (7, "POST", &b"hello"[..])

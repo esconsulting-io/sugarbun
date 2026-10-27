@@ -66,17 +66,76 @@ fn versions() {
     );
 }
 
+fn empty_config() -> sugarbun_config {
+    sugarbun_config {
+        version: SUGARBUN_ABI_VERSION,
+        net_hosts: ptr::null(),
+        net_host_count: 0,
+        env_names: ptr::null(),
+        env_name_count: 0,
+        read_prefixes: ptr::null(),
+        read_prefix_count: 0,
+        allow_private_net: false,
+        ca_cert_paths: ptr::null(),
+        ca_cert_count: 0,
+    }
+}
+
 #[test]
-fn eval_in_process() {
-    let engine = unsafe { sugarbun_engine_new(ptr::null()) };
+fn eval_runs_in_a_sandboxed_worker() {
+    if cfg!(target_os = "linux") && std::env::var_os("SUGARBUN_CGROUP").is_none() {
+        panic!(
+            "SUGARBUN_CGROUP is not set. Run the tests with: scripts/setup-cgroup.sh -- cargo test"
+        );
+    }
+    let name = CString::new("FFI_EVAL_TOKEN").unwrap();
+    let names = [name.as_ptr()];
+    let cfg = sugarbun_config {
+        env_names: names.as_ptr(),
+        env_name_count: 1,
+        ..empty_config()
+    };
+    let worker = CString::new(cli().to_str().unwrap()).unwrap();
+    let limits = sugarbun_limits {
+        version: SUGARBUN_ABI_VERSION,
+        memory_mb: 0,
+        cpus: 0,
+        timeout_ms: 500,
+        worker_path: worker.as_ptr(),
+    };
+    unsafe { std::env::set_var("FFI_EVAL_TOKEN", "tok") };
+    let engine = unsafe { sugarbun_engine_new(&cfg, &limits) };
     assert!(!engine.is_null());
-    let src = CString::new("[1, 2].map(x => x * 21)").unwrap();
     let (mut json, mut err) = (ptr::null_mut(), ptr::null_mut());
+    let src = CString::new(
+        "Promise.resolve([1, 2].map(x => x * 21).concat(sugarbun.env.get('FFI_EVAL_TOKEN')))",
+    )
+    .unwrap();
     assert_eq!(
         unsafe { sugarbun_eval(engine, src.as_ptr(), &mut json, &mut err) },
         SUGARBUN_OK
     );
-    assert_eq!(take(json), "[21,42]");
+    assert_eq!(take(json), r#"[21,42,"tok"]"#);
+    // A fresh worker each time.
+    let set = CString::new("globalThis.k = 1; 1").unwrap();
+    assert_eq!(
+        unsafe { sugarbun_eval(engine, set.as_ptr(), &mut json, &mut err) },
+        SUGARBUN_OK
+    );
+    take(json);
+    let get = CString::new("typeof k").unwrap();
+    assert_eq!(
+        unsafe { sugarbun_eval(engine, get.as_ptr(), &mut json, &mut err) },
+        SUGARBUN_OK
+    );
+    assert_eq!(take(json), r#""undefined""#);
+    // The caps apply.
+    let spin = CString::new("for (;;) {}").unwrap();
+    assert_eq!(
+        unsafe { sugarbun_eval(engine, spin.as_ptr(), &mut json, &mut err) },
+        SUGARBUN_ERR_LIMIT
+    );
+    assert!(take(err).contains("wall-clock"));
     let bad = CString::new("throw new Error('nope')").unwrap();
     assert_eq!(
         unsafe { sugarbun_eval(engine, bad.as_ptr(), &mut json, &mut err) },
@@ -90,6 +149,13 @@ fn eval_in_process() {
             .unwrap()
             .contains("nope")
     );
+    // fetch goes to the parent and is refused there: no grant.
+    let f = CString::new("fetch('https://example.com/').then(() => 'fetched')").unwrap();
+    assert_eq!(
+        unsafe { sugarbun_eval(engine, f.as_ptr(), &mut json, &mut err) },
+        SUGARBUN_ERR_GUEST
+    );
+    assert!(take(err).contains("not in --allow-net"));
     unsafe { sugarbun_engine_free(engine) };
 }
 
@@ -112,13 +178,7 @@ fn bad_arguments_are_errors_not_crashes() {
     take(err);
     let cfg = sugarbun_config {
         version: 99,
-        net_hosts: ptr::null(),
-        net_host_count: 0,
-        env_names: ptr::null(),
-        env_name_count: 0,
-        read_prefixes: ptr::null(),
-        read_prefix_count: 0,
-        allow_private_net: false,
+        ..empty_config()
     };
     let p = CString::new("x.js").unwrap();
     assert_eq!(
@@ -138,7 +198,7 @@ fn bad_arguments_are_errors_not_crashes() {
     let host = CString::new("*.example.com").unwrap();
     let hosts = [host.as_ptr()];
     let cfg = sugarbun_config {
-        version: 0,
+        version: SUGARBUN_ABI_VERSION,
         net_hosts: hosts.as_ptr(),
         net_host_count: 1,
         ..cfg
@@ -173,18 +233,13 @@ fn run_and_bundle_through_the_abi() {
     let name = CString::new("FFI_TEST_TOKEN").unwrap();
     let names = [name.as_ptr()];
     let cfg = sugarbun_config {
-        version: 0,
-        net_hosts: ptr::null(),
-        net_host_count: 0,
         env_names: names.as_ptr(),
         env_name_count: 1,
-        read_prefixes: ptr::null(),
-        read_prefix_count: 0,
-        allow_private_net: false,
+        ..empty_config()
     };
     let worker = CString::new(cli().to_str().unwrap()).unwrap();
     let limits = sugarbun_limits {
-        version: 0,
+        version: SUGARBUN_ABI_VERSION,
         memory_mb: 0,
         cpus: 0,
         timeout_ms: 5000,
@@ -313,6 +368,7 @@ fn c_program_links_against_the_header() {
         .expect("cc");
     assert!(status.success());
     let out = std::process::Command::new(&exe)
+        .env("SUGARBUN_CLI", cli())
         .env(
             if cfg!(target_os = "macos") {
                 "DYLD_LIBRARY_PATH"
@@ -328,5 +384,5 @@ fn c_program_links_against_the_header() {
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
-    assert_eq!(String::from_utf8_lossy(&out.stdout), "abi 0\n42\nerr 1\n");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "abi 1\n42\nerr 1\n");
 }

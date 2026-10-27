@@ -139,7 +139,12 @@ fn sweep_stale(root: &Path) {
             continue;
         }
         let _ = fs::write(e.path().join("cgroup.kill"), "1");
-        let _ = fs::remove_dir(e.path());
+        for _ in 0..50 {
+            if fs::remove_dir(e.path()).is_ok() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
     }
 }
 

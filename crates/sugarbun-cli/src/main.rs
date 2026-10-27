@@ -6,6 +6,7 @@
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicI32, Ordering};
 use std::time::Duration;
 
 use sugarbun::{Error, Grants, Limits, RunConfig};
@@ -24,6 +25,9 @@ Grants (default deny; values are exact; flags may go before or after the file):
   --allow-env=NAME[,NAME...]     names sugarbun.env.get may read
   --allow-read=PATH[,PATH...]    path prefixes sugarbun.readText/readBytes may read
   --allow-private-net            lab only: let fetch reach loopback/private/metadata addresses
+  --ca-cert=PATH                 extra CA certificates (PEM) for fetch, added to the Mozilla roots
+
+HOST is a hostname or an IP literal; a bare HOST means port 443, HOST:PORT that port.
 
 Limits:
   --memory-mb=N   (default 128)   --cpu=N (default 1)   --timeout-s=SECONDS (default 30)
@@ -34,12 +38,46 @@ Other:
   -h, --help      -V, --version
 ";
 
+static CANCELLED: AtomicI32 = AtomicI32::new(0);
+
+/// SIGTERM, SIGINT, and SIGHUP are handled on a thread of their own: the
+/// worker's process group gets SIGKILL, and the supervisor then reaps it
+/// and removes its cgroup leaf before this process exits.
+fn handle_signals() {
+    unsafe {
+        let mut set: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut set);
+        for sig in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
+            libc::sigaddset(&mut set, sig);
+        }
+        libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
+        std::thread::spawn(move || {
+            let mut sig: libc::c_int = 0;
+            if libc::sigwait(&set, &mut sig) != 0 {
+                return;
+            }
+            CANCELLED.store(sig, Ordering::SeqCst);
+            if sugarbun::supervisor::kill_active_workers() == 0 {
+                eprintln!("error: cancelled");
+                std::process::exit(128 + sig);
+            }
+        });
+    }
+}
+
 fn main() -> ExitCode {
     let argv: Vec<String> = std::env::args().skip(1).collect();
     if argv.first().map(String::as_str) == Some("--worker") {
         sugarbun::worker::main();
     }
-    match real_main(argv) {
+    handle_signals();
+    let result = real_main(argv);
+    let sig = CANCELLED.load(Ordering::SeqCst);
+    if sig != 0 {
+        eprintln!("error: cancelled");
+        return ExitCode::from((128 + sig) as u8);
+    }
+    match result {
         Ok(code) => code,
         Err(e) => {
             match &e {
@@ -116,6 +154,10 @@ fn parse(argv: &[String], allow_grants: bool) -> Result<Parsed, Error> {
                         _ => p.grants.add_read_prefix(item)?,
                     }
                 }
+            }
+            "--ca-cert" if allow_grants => {
+                let v = value("--ca-cert")?;
+                p.grants.add_ca_cert(&v)?
             }
             "--allow-private-net" if allow_grants && inline.is_none() => {
                 p.grants.allow_private_net = true

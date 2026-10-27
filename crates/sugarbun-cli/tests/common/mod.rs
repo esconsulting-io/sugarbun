@@ -4,6 +4,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Once};
 use std::time::{Duration, Instant};
 
@@ -117,12 +118,29 @@ pub fn fixture(name: &str) -> PathBuf {
 pub struct TlsServer {
     pub port: u16,
     pub ca_file: PathBuf,
+    /// Connections on `/trickle` whose client went away mid-body.
+    pub broken: Arc<AtomicUsize>,
     _dir: tempfile::TempDir,
 }
 
 impl TlsServer {
     pub fn url(&self, path: &str) -> String {
         format!("https://localhost:{}{path}", self.port)
+    }
+
+    /// `--ca-cert` for this server's CA.
+    pub fn ca_flag(&self) -> String {
+        format!("--ca-cert={}", self.ca_file.display())
+    }
+
+    /// Grants for a run against this server: the exact port, the lab flag
+    /// (it is on loopback), and its CA.
+    pub fn lab(&self) -> Vec<String> {
+        vec![
+            format!("--allow-net=localhost:{}", self.port),
+            "--allow-private-net".into(),
+            self.ca_flag(),
+        ]
     }
 }
 
@@ -156,24 +174,28 @@ pub fn tls_server() -> TlsServer {
     let config = Arc::new(config);
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
+    let broken = Arc::new(AtomicUsize::new(0));
+    let b = broken.clone();
     std::thread::spawn(move || {
         for stream in listener.incoming().flatten() {
             let config = config.clone();
+            let b = b.clone();
             std::thread::spawn(move || {
                 let conn = rustls::ServerConnection::new(config).unwrap();
                 let mut tls = rustls::StreamOwned::new(conn, stream);
-                let _ = serve_one(&mut tls, port);
+                let _ = serve_one(&mut tls, port, &b);
             });
         }
     });
     TlsServer {
         port,
         ca_file,
+        broken,
         _dir: dir,
     }
 }
 
-fn serve_one<S: Read + Write>(s: &mut S, port: u16) -> std::io::Result<()> {
+fn serve_one<S: Read + Write>(s: &mut S, port: u16, broken: &AtomicUsize) -> std::io::Result<()> {
     let mut reader = BufReader::new(&mut *s);
     let mut line = String::new();
     reader.read_line(&mut line)?;
@@ -226,6 +248,25 @@ fn serve_one<S: Read + Write>(s: &mut S, port: u16) -> std::io::Result<()> {
         }
         "/loop" => (302, vec![("location".into(), "/loop".into())], vec![]),
         "/big" => (200, vec![], vec![b'x'; 2 * 1024 * 1024]),
+        "/stats" => (
+            200,
+            vec![],
+            format!("{{\"broken\":{}}}", broken.load(Ordering::SeqCst)).into_bytes(),
+        ),
+        "/trickle" => {
+            // 100 KB at 100 bytes per 20 ms: about 20 s unless the client leaves.
+            let head = "HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ncontent-length: 100000\r\nconnection: close\r\n\r\n";
+            s.write_all(head.as_bytes())?;
+            s.flush()?;
+            for _ in 0..1000 {
+                std::thread::sleep(Duration::from_millis(20));
+                if s.write_all(&[b'x'; 100]).and_then(|_| s.flush()).is_err() {
+                    broken.fetch_add(1, Ordering::SeqCst);
+                    return Ok(());
+                }
+            }
+            return Ok(());
+        }
         "/slow" => {
             let ms: u64 = q("ms").and_then(|m| m.parse().ok()).unwrap_or(1000);
             std::thread::sleep(Duration::from_millis(ms));

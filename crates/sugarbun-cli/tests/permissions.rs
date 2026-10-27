@@ -16,11 +16,20 @@ fn bare_grants_grant_nothing_and_are_refused() {
     t.run(&["run", "x.js", "--allow-net="])
         .fails_with(2, "grants nothing");
     t.run(&["run", "x.js", "--allow-net=*.example.com"])
-        .fails_with(2, "exact hostnames");
+        .fails_with(2, "exact hosts only");
     t.run(&["run", "x.js", "--allow-net=https://api.example.com"])
-        .fails_with(2, "exact hostnames");
-    t.run(&["run", "x.js", "--allow-net=10.0.0.1"])
-        .fails_with(2, "not IP addresses");
+        .fails_with(2, "exact hosts only");
+    t.run(&["run", "x.js", "--allow-net=api.example.com:0"])
+        .fails_with(2, "invalid port");
+    t.run(&["run", "x.js", "--ca-cert"])
+        .fails_with(2, "--ca-cert needs a value");
+    // Host:port and IP literals are valid grants.
+    t.run(&[
+        "run",
+        "x.js",
+        "--allow-net=api.example.com:8443,10.0.0.1,[::1]:8443",
+    ])
+    .ok();
 }
 
 #[test]
@@ -63,12 +72,18 @@ fn no_deno_or_node_namespaces() {
     let t = Tool::new();
     t.file(
         "g.js",
-        "export default () => [typeof Deno, typeof globalThis.process, typeof globalThis.require, typeof globalThis.Buffer, typeof setTimeout, typeof globalThis.__sugarbun_entry]",
+        "export default () => [typeof Deno, typeof globalThis.process, typeof globalThis.require, typeof globalThis.Buffer, typeof globalThis.global, typeof globalThis.__sugarbun_entry]",
     );
     assert_eq!(
         t.run(&["run", "g.js"]).ok(),
         r#"["undefined","undefined","undefined","undefined","undefined","undefined"]"#
     );
+    // No throwing getter: a computed lookup is a plain undefined.
+    t.file(
+        "c.js",
+        "export default () => [globalThis['process'], 'process' in globalThis]",
+    );
+    assert_eq!(t.run(&["run", "c.js"]).ok(), "[null,false]");
 }
 
 #[test]

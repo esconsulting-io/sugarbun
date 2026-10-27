@@ -12,8 +12,8 @@ use crate::Error;
 /// What the guest may touch. Empty means nothing.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Grants {
-    /// Exact hostnames for `fetch`. Lowercase, no scheme, no port, no wildcard.
-    pub net_hosts: Vec<String>,
+    /// Exact hosts and ports for `fetch`. No scheme, no path, no wildcard.
+    pub net: Vec<NetGrant>,
     /// Exact environment variable names for `sugarbun.env.get`.
     pub env_names: Vec<String>,
     /// Path prefixes for `sugarbun.readText` / `sugarbun.readBytes`.
@@ -21,6 +21,23 @@ pub struct Grants {
     /// Lab opt-in: let the parent connect to loopback, private, link-local,
     /// and metadata addresses. Off by default.
     pub allow_private_net: bool,
+    /// PEM files of CA certificates the parent trusts for `fetch`, in
+    /// addition to the built-in Mozilla roots. Not a guest grant.
+    pub ca_certs: Vec<PathBuf>,
+}
+
+/// One `--allow-net` entry: a hostname or an IP literal, and one port.
+/// A bare host means port 443.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NetGrant {
+    pub host: url::Host<String>,
+    pub port: u16,
+}
+
+impl std::fmt::Display for NetGrant {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}:{}", self.host, self.port)
+    }
 }
 
 /// Caps on the worker.
@@ -43,34 +60,21 @@ impl Default for Limits {
 }
 
 impl Grants {
-    /// Validate and normalize one `--allow-net` entry.
+    /// Validate and normalize one `--allow-net` entry: `host`, `host:port`,
+    /// `1.2.3.4`, `1.2.3.4:port`, `[::1]`, or `[::1]:port`.
     pub fn add_net_host(&mut self, raw: &str) -> Result<(), Error> {
-        let host = raw.trim();
-        if host.is_empty() {
-            return Err(Error::Usage("--allow-net needs a hostname".into()));
+        let g = parse_net_grant(raw)?;
+        if !self.net.contains(&g) {
+            self.net.push(g);
         }
-        if host.contains("://") || host.contains('/') || host.contains('*') || host.contains(':') {
-            return Err(Error::Usage(format!(
-                "--allow-net takes exact hostnames only (no scheme, port, path, or wildcard): {raw:?}"
-            )));
+        Ok(())
+    }
+
+    pub fn add_ca_cert(&mut self, raw: &str) -> Result<(), Error> {
+        if raw.trim().is_empty() {
+            return Err(Error::Usage("--ca-cert needs a path to a PEM file".into()));
         }
-        if host.parse::<IpAddr>().is_ok()
-            || host.trim_matches(['[', ']']).parse::<Ipv6Addr>().is_ok()
-        {
-            return Err(Error::Usage(format!(
-                "--allow-net takes hostnames, not IP addresses: {raw:?}"
-            )));
-        }
-        let parsed = url::Host::parse(host)
-            .map_err(|e| Error::Usage(format!("--allow-net: invalid hostname {raw:?}: {e}")))?;
-        let url::Host::Domain(d) = parsed else {
-            return Err(Error::Usage(format!(
-                "--allow-net takes hostnames, not IP addresses: {raw:?}"
-            )));
-        };
-        if !self.net_hosts.contains(&d) {
-            self.net_hosts.push(d);
-        }
+        self.ca_certs.push(PathBuf::from(raw));
         Ok(())
     }
 
@@ -95,12 +99,19 @@ impl Grants {
         Ok(())
     }
 
-    /// Exact, case-insensitive hostname match.
-    pub fn host_allowed(&self, host: &str) -> bool {
-        let host = host.trim_end_matches('.').to_ascii_lowercase();
-        self.net_hosts
-            .iter()
-            .any(|h| h.trim_end_matches('.') == host)
+    /// Exact match on the host (case-insensitive for names) and the port.
+    pub fn net_allowed(&self, host: &url::Host<&str>, port: u16) -> bool {
+        self.net.iter().any(|g| {
+            g.port == port
+                && match (&g.host, host) {
+                    (url::Host::Domain(a), url::Host::Domain(b)) => {
+                        a.trim_end_matches('.') == b.trim_end_matches('.').to_ascii_lowercase()
+                    }
+                    (url::Host::Ipv4(a), url::Host::Ipv4(b)) => a == b,
+                    (url::Host::Ipv6(a), url::Host::Ipv6(b)) => a == b,
+                    _ => false,
+                }
+        })
     }
 
     /// Canonical absolute read prefixes. A prefix that does not exist is an error.
@@ -113,6 +124,46 @@ impl Grants {
             })
             .collect()
     }
+}
+
+fn parse_net_grant(raw: &str) -> Result<NetGrant, Error> {
+    let s = raw.trim();
+    let bad = |why: &str| Error::Usage(format!("--allow-net {raw:?}: {why}"));
+    if s.is_empty() {
+        return Err(Error::Usage("--allow-net needs a host".into()));
+    }
+    if s.contains("://") || s.contains('/') || s.contains('*') || s.contains('@') {
+        return Err(bad(
+            "exact hosts only (host or host:port; no scheme, path, or wildcard)",
+        ));
+    }
+    let (host, port) = if let Some(rest) = s.strip_prefix('[') {
+        let (addr, after) = rest.split_once(']').ok_or_else(|| bad("unclosed ["))?;
+        let port = match after {
+            "" => None,
+            p => Some(
+                p.strip_prefix(':')
+                    .ok_or_else(|| bad("expected :port after ]"))?,
+            ),
+        };
+        (format!("[{addr}]"), port)
+    } else if s.matches(':').count() > 1 {
+        (format!("[{s}]"), None)
+    } else if let Some((h, p)) = s.split_once(':') {
+        (h.to_string(), Some(p))
+    } else {
+        (s.to_string(), None)
+    };
+    let port = match port {
+        None => 443,
+        Some(p) => p
+            .parse::<u16>()
+            .ok()
+            .filter(|p| *p > 0)
+            .ok_or_else(|| bad("invalid port"))?,
+    };
+    let host = url::Host::parse(&host).map_err(|e| bad(&format!("invalid host: {e}")))?;
+    Ok(NetGrant { host, port })
 }
 
 /// Resolve `path` (relative to the current directory) through every symlink
@@ -220,25 +271,40 @@ fn is_forbidden_v6(ip: Ipv6Addr) -> bool {
 mod tests {
     use super::*;
 
+    fn host(h: &str) -> url::Host<String> {
+        url::Host::parse(h).unwrap()
+    }
+
     #[test]
-    fn net_hosts_are_exact_hostnames() {
+    fn net_grants_are_exact_hosts_and_ports() {
         let mut g = Grants::default();
         g.add_net_host("API.Example.com").unwrap();
-        assert!(g.host_allowed("api.example.com"));
-        assert!(g.host_allowed("API.EXAMPLE.COM"));
-        assert!(g.host_allowed("api.example.com."));
-        assert!(!g.host_allowed("other.example.com"));
-        assert!(!g.host_allowed("example.com"));
-        assert!(!g.host_allowed("evil-api.example.com"));
-        assert!(!g.host_allowed("api.example.com.evil.net"));
+        fn d(h: &str) -> url::Host<&str> {
+            url::Host::Domain(h)
+        }
+        assert!(g.net_allowed(&d("api.example.com"), 443));
+        assert!(g.net_allowed(&d("API.EXAMPLE.COM"), 443));
+        assert!(g.net_allowed(&d("api.example.com."), 443));
+        assert!(
+            !g.net_allowed(&d("api.example.com"), 8443),
+            "a bare host is port 443 only"
+        );
+        assert!(!g.net_allowed(&d("other.example.com"), 443));
+        assert!(!g.net_allowed(&d("evil-api.example.com"), 443));
+        assert!(!g.net_allowed(&d("api.example.com.evil.net"), 443));
+        g.add_net_host("localhost:8443").unwrap();
+        assert!(g.net_allowed(&d("localhost"), 8443));
+        assert!(!g.net_allowed(&d("localhost"), 443));
         for bad in [
             "",
             "https://api.example.com",
             "*.example.com",
-            "api.example.com:443",
-            "1.2.3.4",
-            "[::1]",
             "a/b",
+            "host:0",
+            "host:99999",
+            "host:x",
+            "u@host",
+            "[::1",
         ] {
             assert!(
                 g.clone().add_net_host(bad).is_err(),
@@ -248,9 +314,56 @@ mod tests {
     }
 
     #[test]
+    fn ip_literal_grants() {
+        let mut g = Grants::default();
+        for ok in [
+            "93.184.215.14",
+            "10.0.0.1:8080",
+            "[2606:4700::1111]",
+            "[::1]:8443",
+            "2606:4700::1",
+        ] {
+            g.add_net_host(ok).unwrap();
+        }
+        assert_eq!(
+            g.net[0],
+            NetGrant {
+                host: host("93.184.215.14"),
+                port: 443
+            }
+        );
+        assert_eq!(
+            g.net[1],
+            NetGrant {
+                host: host("10.0.0.1"),
+                port: 8080
+            }
+        );
+        assert_eq!(
+            g.net[3],
+            NetGrant {
+                host: host("[::1]"),
+                port: 8443
+            }
+        );
+        assert_eq!(
+            g.net[4],
+            NetGrant {
+                host: host("[2606:4700::1]"),
+                port: 443
+            }
+        );
+        assert!(g.net_allowed(&url::Host::Ipv4("93.184.215.14".parse().unwrap()), 443));
+        assert!(!g.net_allowed(&url::Host::Ipv4("93.184.215.15".parse().unwrap()), 443));
+        assert!(g.net_allowed(&url::Host::Ipv6("::1".parse().unwrap()), 8443));
+        // An IP grant does not cover a name that resolves to it.
+        assert!(!g.net_allowed(&url::Host::Domain("localhost"), 8443));
+    }
+
+    #[test]
     fn empty_grants_deny_everything() {
         let g = Grants::default();
-        assert!(!g.host_allowed("localhost"));
+        assert!(!g.net_allowed(&url::Host::Domain("localhost"), 443));
         assert!(g.env_names.is_empty());
         assert_eq!(
             check_read("/etc/hostname", &[]),

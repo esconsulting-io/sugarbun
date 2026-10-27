@@ -1,24 +1,41 @@
 //! Native half of the `sugarbun` Python package.
 //!
-//! `run` and `bundle` spawn the sugarbun CLI. The untrusted script never
-//! runs in the Python process: the CLI is the supervisor, and it forks the
-//! worker. The GIL is released while the CLI runs, and a pending Python
-//! signal (Ctrl-C) kills the run.
+//! Every call spawns the sugarbun CLI. The untrusted script never runs in
+//! the Python process: the CLI is the supervisor, and it forks the worker.
+//! The GIL is released while the CLI runs. A pending Python signal (Ctrl-C)
+//! cancels the run: the CLI gets SIGTERM, kills the worker's process group,
+//! and cleans up. The async API in `__init__.py` uses the same argv.
 
 use std::io::Read;
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
-use std::time::Duration;
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
 
 use pyo3::exceptions::PyFileNotFoundError;
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 use sha2::{Digest, Sha256};
 
-/// Spawn the CLI and wait, checking for Python signals every 50 ms.
-fn spawn_and_wait(py: Python<'_>, cli: &str, argv: &[String]) -> PyResult<(i32, Vec<u8>, Vec<u8>)> {
+/// SIGTERM, then SIGKILL if the CLI has not exited after `grace`.
+fn cancel(child: &mut Child, grace: Duration) {
+    unsafe { libc::kill(child.id() as i32, libc::SIGTERM) };
+    let deadline = Instant::now() + grace;
+    while Instant::now() < deadline {
+        if let Ok(Some(_)) = child.try_wait() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// Spawn the CLI and wait with the GIL released, checking for Python
+/// signals every 50 ms. Returns (exit_code, stdout, stderr).
+#[pyfunction]
+fn spawn(py: Python<'_>, cli: &str, argv: Vec<String>) -> PyResult<(i32, Vec<u8>, String)> {
     let mut child = Command::new(cli)
-        .args(argv)
+        .args(&argv)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -40,11 +57,11 @@ fn spawn_and_wait(py: Python<'_>, cli: &str, argv: &[String]) -> PyResult<(i32, 
     });
     let status = loop {
         let polled = py.detach(|| {
-            let deadline = std::time::Instant::now() + Duration::from_millis(50);
+            let deadline = Instant::now() + Duration::from_millis(50);
             loop {
                 match child.try_wait() {
                     Ok(Some(s)) => return Ok(Some(s)),
-                    Ok(None) if std::time::Instant::now() < deadline => {
+                    Ok(None) if Instant::now() < deadline => {
                         std::thread::sleep(Duration::from_millis(1))
                     }
                     Ok(None) => return Ok(None),
@@ -56,9 +73,7 @@ fn spawn_and_wait(py: Python<'_>, cli: &str, argv: &[String]) -> PyResult<(i32, 
             break s;
         }
         if let Err(e) = py.check_signals() {
-            // Killing the supervisor kills the worker (PR_SET_PDEATHSIG).
-            let _ = child.kill();
-            let _ = child.wait();
+            py.detach(|| cancel(&mut child, Duration::from_secs(5)));
             return Err(e);
         }
     };
@@ -68,27 +83,32 @@ fn spawn_and_wait(py: Python<'_>, cli: &str, argv: &[String]) -> PyResult<(i32, 
     let code = status
         .code()
         .unwrap_or_else(|| 128 + status.signal().unwrap_or(0));
-    Ok((code, stdout, stderr))
+    Ok((code, stdout, String::from_utf8_lossy(&stderr).into_owned()))
 }
 
-/// Run the CLI's `run` command. Returns (exit_code, stdout, stderr).
+/// The CLI argv for `run` (target is a path) or `eval` (target is code).
 #[pyfunction]
-#[pyo3(signature = (cli, path, allow_net, allow_env, allow_read, allow_private_net, args_json, timeout_s, memory_mb, cpu))]
+#[pyo3(signature = (command, target, allow_net, allow_env, allow_read, allow_private_net, ca_certs, args_json, timeout_s, memory_mb, cpu))]
 #[allow(clippy::too_many_arguments)]
-fn run(
-    py: Python<'_>,
-    cli: &str,
-    path: PathBuf,
+fn argv(
+    command: &str,
+    target: String,
     allow_net: Vec<String>,
     allow_env: Vec<String>,
     allow_read: Vec<String>,
     allow_private_net: bool,
+    ca_certs: Vec<String>,
     args_json: Option<String>,
     timeout_s: f64,
     memory_mb: u64,
     cpu: u32,
-) -> PyResult<(i32, String, String)> {
-    let mut argv = vec!["run".to_string(), path.to_string_lossy().into_owned()];
+) -> PyResult<Vec<String>> {
+    if command != "run" && command != "eval" {
+        return Err(pyo3::exceptions::PyValueError::new_err(
+            "command must be run or eval",
+        ));
+    }
+    let mut argv = vec![command.to_string(), target];
     for (flag, items) in [
         ("--allow-net", &allow_net),
         ("--allow-env", &allow_env),
@@ -97,6 +117,9 @@ fn run(
         if !items.is_empty() {
             argv.push(format!("{flag}={}", items.join(",")));
         }
+    }
+    for ca in &ca_certs {
+        argv.push(format!("--ca-cert={ca}"));
     }
     if allow_private_net {
         argv.push("--allow-private-net".into());
@@ -107,32 +130,12 @@ fn run(
     argv.push(format!("--timeout-s={timeout_s}"));
     argv.push(format!("--memory-mb={memory_mb}"));
     argv.push(format!("--cpu={cpu}"));
-    let (code, out, err) = spawn_and_wait(py, cli, &argv)?;
-    Ok((
-        code,
-        String::from_utf8_lossy(&out).into_owned(),
-        String::from_utf8_lossy(&err).into_owned(),
-    ))
+    Ok(argv)
 }
 
-/// Run the CLI's `bundle` command. Returns (exit_code, artifact dict or None, stderr).
+/// The artifact dict for the bytes `sugarbun bundle -o -` printed.
 #[pyfunction]
-fn bundle<'py>(
-    py: Python<'py>,
-    cli: &str,
-    entry: PathBuf,
-) -> PyResult<(i32, Option<Bound<'py, PyDict>>, String)> {
-    let argv = vec![
-        "bundle".to_string(),
-        entry.to_string_lossy().into_owned(),
-        "-o".into(),
-        "-".into(),
-    ];
-    let (code, out, err) = spawn_and_wait(py, cli, &argv)?;
-    let stderr = String::from_utf8_lossy(&err).into_owned();
-    if code != 0 {
-        return Ok((code, None, stderr));
-    }
+fn artifact<'py>(py: Python<'py>, out: Vec<u8>) -> PyResult<Bound<'py, PyDict>> {
     let v: serde_json::Value = serde_json::from_slice(&out).map_err(|e| {
         pyo3::exceptions::PyRuntimeError::new_err(format!(
             "bundle output is not a .sugar file: {e}"
@@ -146,60 +149,26 @@ fn bundle<'py>(
     d.set_item("code", v["code"].as_str())?;
     d.set_item("source_map", v["source_map"].to_string())?;
     d.set_item("bytes", pyo3::types::PyBytes::new(py, &out))?;
-    Ok((code, Some(d), stderr))
+    Ok(d)
 }
 
-/// Whether this build includes the in-process Context.
+/// The CLI argv for `bundle` to stdout.
 #[pyfunction]
-fn has_context() -> bool {
-    cfg!(feature = "context")
-}
-
-#[cfg(feature = "context")]
-mod context {
-    use pyo3::exceptions::PyRuntimeError;
-    use pyo3::prelude::*;
-
-    /// Trusted, in-process JavaScriptCore. Shares the Python process: no
-    /// cgroup, no kill, no fetch. One thread.
-    #[pyclass(unsendable, name = "_Context")]
-    pub struct Context {
-        inner: sugarbun::worker::Embedded,
-    }
-
-    #[pymethods]
-    impl Context {
-        #[new]
-        #[pyo3(signature = (allow_env = Vec::new(), allow_read = Vec::new()))]
-        fn new(allow_env: Vec<String>, allow_read: Vec<String>) -> PyResult<Self> {
-            let mut g = sugarbun::Grants::default();
-            for n in &allow_env {
-                g.add_env_name(n)
-                    .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
-            }
-            for p in &allow_read {
-                g.add_read_prefix(p)
-                    .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
-            }
-            let inner = sugarbun::worker::Embedded::new(&g).map_err(PyRuntimeError::new_err)?;
-            Ok(Context { inner })
-        }
-
-        /// Returns the JSON text of the value. Holds the GIL (the context is
-        /// tied to this thread).
-        fn eval_json(&self, code: &str) -> PyResult<String> {
-            self.inner.eval(code).map_err(PyRuntimeError::new_err)
-        }
-    }
+fn bundle_argv(entry: PathBuf) -> Vec<String> {
+    vec![
+        "bundle".into(),
+        entry.to_string_lossy().into_owned(),
+        "-o".into(),
+        "-".into(),
+    ]
 }
 
 #[pymodule]
 fn _sugarbun(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add_function(wrap_pyfunction!(run, m)?)?;
-    m.add_function(wrap_pyfunction!(bundle, m)?)?;
-    m.add_function(wrap_pyfunction!(has_context, m)?)?;
-    #[cfg(feature = "context")]
-    m.add_class::<context::Context>()?;
+    m.add_function(wrap_pyfunction!(spawn, m)?)?;
+    m.add_function(wrap_pyfunction!(argv, m)?)?;
+    m.add_function(wrap_pyfunction!(bundle_argv, m)?)?;
+    m.add_function(wrap_pyfunction!(artifact, m)?)?;
     m.add("VERSION", env!("CARGO_PKG_VERSION"))?;
     Ok(())
 }

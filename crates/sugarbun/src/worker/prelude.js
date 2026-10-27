@@ -21,6 +21,7 @@
   const DOM_NAMES = new Set([
     "NotSupportedError", "OperationError", "DataError", "InvalidAccessError",
     "QuotaExceededError", "TypeMismatchError", "SyntaxError",
+    "InvalidCharacterError", "DataCloneError", "AbortError", "TimeoutError",
   ]);
 
   // The GLib backend throws plain Error objects carrying a name. Give them
@@ -159,6 +160,141 @@
 
   const utf8 = (s) => H.utf8Encode(String(s));
   const fromUtf8 = (u8) => H.utf8Decode(u8, false);
+
+  // ---------------------------------------------------------------- timers
+
+  // Timers run on the worker's job pump. They are bounded by the run
+  // deadline: the parent kills the worker when it passes. A throw in a
+  // callback fails the run.
+  const timers = new Map();
+  let nextTimer = 1;
+  function addTimer(fn, ms, args, repeat) {
+    if (typeof fn !== "function") throw new TypeError("timers take a function; strings are not evaluated");
+    const id = nextTimer++;
+    let delay = Number(ms);
+    if (!(delay > 0)) delay = 0;
+    if (repeat && delay < 1) delay = 1;
+    timers.set(id, { fn, args, interval: repeat ? delay : null });
+    H.timerSchedule(id, delay);
+    return id;
+  }
+  function clearTimer(id) {
+    id = Number(id);
+    if (timers.delete(id)) H.timerCancel(id);
+  }
+  function fireTimer(id) {
+    const t = timers.get(id);
+    if (!t) return;
+    if (t.interval !== null) H.timerSchedule(id, t.interval);
+    else timers.delete(id);
+    try {
+      t.fn.apply(undefined, t.args);
+    } catch (e) {
+      H.fail(...errorParts(e));
+    }
+  }
+  define(G, "setTimeout", (fn, ms, ...args) => addTimer(fn, ms, args, false));
+  define(G, "setInterval", (fn, ms, ...args) => addTimer(fn, ms, args, true));
+  define(G, "clearTimeout", clearTimer);
+  define(G, "clearInterval", clearTimer);
+  define(G, "queueMicrotask", (fn) => {
+    if (typeof fn !== "function") throw new TypeError("queueMicrotask needs a function");
+    Promise.resolve().then(() => {
+      try {
+        fn();
+      } catch (e) {
+        H.fail(...errorParts(e));
+      }
+    });
+  });
+
+  // ---------------------------------------------------------------- base64
+
+  define(G, "btoa", (data) => {
+    const s = String(data);
+    const u8 = new Uint8Array(s.length);
+    for (let i = 0; i < s.length; i++) {
+      const c = s.charCodeAt(i);
+      if (c > 255) throw domError("InvalidCharacterError", "btoa: the string contains characters outside of the Latin1 range");
+      u8[i] = c;
+    }
+    return H.b64encode(u8, false);
+  });
+  define(G, "atob", (data) => H.atob(String(data)));
+
+  // ---------------------------------------------------------------- abort
+
+  const SIGNAL_TOKEN = Symbol("AbortSignal");
+  const ABORT = Symbol("abort");
+
+  class AbortSignal {
+    #aborted = false;
+    #reason = undefined;
+    #listeners = [];
+    constructor(token) {
+      if (token !== SIGNAL_TOKEN) throw new TypeError("Illegal constructor");
+      this.onabort = null;
+    }
+    get aborted() { return this.#aborted; }
+    get reason() { return this.#reason; }
+    throwIfAborted() { if (this.#aborted) throw this.#reason; }
+    addEventListener(type, listener, options) {
+      if (type !== "abort" || !listener) return;
+      if (this.#listeners.some((l) => l.listener === listener)) return;
+      this.#listeners.push({ listener, once: !!(options && typeof options === "object" && options.once) });
+    }
+    removeEventListener(type, listener) {
+      if (type === "abort") this.#listeners = this.#listeners.filter((l) => l.listener !== listener);
+    }
+    [ABORT](reason) {
+      if (this.#aborted) return;
+      this.#aborted = true;
+      this.#reason = reason === undefined ? domError("AbortError", "This operation was aborted") : reason;
+      const event = { type: "abort", target: this, currentTarget: this };
+      const listeners = this.#listeners;
+      this.#listeners = listeners.filter((l) => !l.once);
+      const call = (f) => {
+        try {
+          if (typeof f === "function") f.call(this, event);
+          else if (f && typeof f.handleEvent === "function") f.handleEvent(event);
+        } catch (e) {
+          H.fail(...errorParts(e));
+        }
+      };
+      call(this.onabort);
+      for (const l of listeners) call(l.listener);
+    }
+    static abort(reason) {
+      const s = new AbortSignal(SIGNAL_TOKEN);
+      s[ABORT](reason);
+      return s;
+    }
+    static timeout(ms) {
+      const s = new AbortSignal(SIGNAL_TOKEN);
+      setTimeout(() => s[ABORT](domError("TimeoutError", "The operation timed out.")), ms);
+      return s;
+    }
+    static any(signals) {
+      const s = new AbortSignal(SIGNAL_TOKEN);
+      const list = Array.from(signals);
+      const done = list.find((x) => x.aborted);
+      if (done) {
+        s[ABORT](done.reason);
+        return s;
+      }
+      for (const x of list) x.addEventListener("abort", () => s[ABORT](x.reason), { once: true });
+      return s;
+    }
+  }
+
+  class AbortController {
+    #signal = new AbortSignal(SIGNAL_TOKEN);
+    get signal() { return this.#signal; }
+    abort(reason) { this.#signal[ABORT](reason); }
+  }
+
+  define(G, "AbortSignal", AbortSignal);
+  define(G, "AbortController", AbortController);
 
   // ---------------------------------------------------------------- URL
 
@@ -418,18 +554,23 @@
   }
 
   class Request {
-    #url; #method; #headers; #body;
+    #url; #method; #headers; #body; #signal = null;
     constructor(input, init = {}) {
       init = init || {};
       if (input instanceof Request) {
         this.#url = input.url; this.#method = input.method;
         this.#headers = new Headers(input.headers); this.#body = input._bytes();
+        this.#signal = input._signal();
       } else {
         this.#url = new G.URL(input instanceof G.URL ? input.href : String(input)).href;
         this.#method = "GET"; this.#headers = new Headers(); this.#body = null;
       }
       if (init.method !== undefined) this.#method = String(init.method).toUpperCase();
       if (init.headers !== undefined) this.#headers = new Headers(init.headers);
+      if (init.signal != null) {
+        if (!(init.signal instanceof AbortSignal)) throw new TypeError("signal must be an AbortSignal");
+        this.#signal = init.signal;
+      }
       if (init.body != null) {
         const b = bodyToBytes(init.body);
         this.#body = b.bytes;
@@ -442,6 +583,8 @@
     get url() { return this.#url; }
     get method() { return this.#method; }
     get headers() { return this.#headers; }
+    get signal() { return this.#signal || new AbortSignal(SIGNAL_TOKEN); }
+    _signal() { return this.#signal; }
     _bytes() { return this.#body ? this.#body.slice() : null; }
     async text() { return this.#body ? fromUtf8(this.#body) : ""; }
     async json() { return JSON.parse(await this.text()); }
@@ -454,13 +597,28 @@
     return new Promise((resolve, reject) => {
       try {
         const req = new Request(input, init);
+        const signal = req._signal();
+        if (signal && signal.aborted) {
+          reject(signal.reason);
+          return;
+        }
         const headers = [];
         req.headers.forEach((v, k) => headers.push([k, v]));
         const id = H.fetchSend(
           JSON.stringify({ method: req.method, url: req.url, headers }),
           req._bytes() || new Uint8Array(0),
         );
-        pending.set(id, { resolve, reject });
+        const entry = { resolve, reject, signal, onAbort: null };
+        if (signal) {
+          // Aborting stops the request in the parent, not just the promise.
+          entry.onAbort = () => {
+            if (!pending.delete(id)) return;
+            H.fetchAbort(id);
+            reject(signal.reason);
+          };
+          signal.addEventListener("abort", entry.onAbort, { once: true });
+        }
+        pending.set(id, entry);
       } catch (e) {
         reject(e instanceof TypeError ? e : new TypeError(e && e.message ? e.message : String(e)));
       }
@@ -476,6 +634,7 @@
     const p = pending.get(id);
     if (!p) return;
     pending.delete(id);
+    if (p.onAbort) p.signal.removeEventListener("abort", p.onAbort);
     if (!ok) {
       p.reject(new TypeError(`fetch failed: ${message}`));
       return;
@@ -733,6 +892,63 @@
   define(G, "SubtleCrypto", SubtleCrypto);
   define(G, "DOMException", DOMException);
 
+  // ---------------------------------------------------------------- structuredClone
+
+  const PLATFORM = [Headers, Request, Response, AbortSignal, AbortController, G.URL, G.URLSearchParams,
+    G.TextEncoder, G.TextDecoder, SubtleCrypto, CryptoKey, Promise, WeakMap, WeakSet,
+    typeof WeakRef === "function" ? WeakRef : null].filter(Boolean);
+  const ERRORS = { EvalError, RangeError, ReferenceError, SyntaxError, TypeError, URIError };
+
+  function structuredClone(value, options) {
+    const memo = new Map();
+    const fail = (what) => domError("DataCloneError", `${what} could not be cloned`);
+    const clone = (v) => {
+      if (typeof v === "symbol") throw fail("a Symbol");
+      if (typeof v === "function") throw fail(v.name ? `function ${v.name}` : "a function");
+      if (v === null || typeof v !== "object") return v;
+      if (memo.has(v)) return memo.get(v);
+      const keep = (out) => { memo.set(v, out); return out; };
+      if (PLATFORM.some((C) => v instanceof C)) throw fail(v.constructor && v.constructor.name || "an object");
+      if (Array.isArray(v)) {
+        const out = keep(new Array(v.length));
+        for (const k of Object.keys(v)) out[k] = clone(v[k]);
+        return out;
+      }
+      if (v instanceof Date) return keep(new Date(v.getTime()));
+      if (v instanceof RegExp) return keep(new RegExp(v.source, v.flags));
+      if (v instanceof ArrayBuffer) return keep(v.slice(0));
+      if (ArrayBuffer.isView(v)) {
+        const buf = clone(v.buffer);
+        return keep(v instanceof DataView
+          ? new DataView(buf, v.byteOffset, v.byteLength)
+          : new v.constructor(buf, v.byteOffset, v.length));
+      }
+      if (v instanceof Map) {
+        const out = keep(new Map());
+        for (const [k, x] of v) out.set(clone(k), clone(x));
+        return out;
+      }
+      if (v instanceof Set) {
+        const out = keep(new Set());
+        for (const x of v) out.add(clone(x));
+        return out;
+      }
+      if (v instanceof Error) {
+        const C = ERRORS[v.name] || Error;
+        const out = keep(new C(String(v.message)));
+        if ("cause" in v) out.cause = clone(v.cause);
+        if (typeof v.stack === "string") define(out, "stack", v.stack);
+        return out;
+      }
+      if (v instanceof Boolean || v instanceof Number || v instanceof String) return keep(Object(v.valueOf()));
+      const out = keep({});
+      for (const k of Object.keys(v)) out[k] = clone(v[k]);
+      return out;
+    };
+    return clone(value);
+  }
+  define(G, "structuredClone", structuredClone);
+
   // ---------------------------------------------------------------- sugarbun
 
   const sugarbun = Object.freeze({
@@ -786,8 +1002,6 @@
       H.fail(...errorParts(e));
     },
     settleFetch,
-    rejectAllFetches(message) {
-      for (const id of Array.from(pending.keys())) settleFetch(id, false, "", null, message);
-    },
+    fireTimer,
   };
 })

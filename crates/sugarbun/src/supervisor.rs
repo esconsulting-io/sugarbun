@@ -13,6 +13,7 @@
 //!
 //! A partial stdout from a killed or failed worker is never a result.
 
+use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
@@ -20,8 +21,7 @@ use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 #[cfg(target_os = "macos")]
-use std::sync::atomic::AtomicBool;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -32,6 +32,21 @@ use crate::protocol::{
     self, FrameError, Init, MAX_IN_FLIGHT, MAX_WORKER_FRAME, Mode, ParentMsg, WORKER_FD, WorkerMsg,
 };
 use crate::{Error, LimitKind, Result, net, worker};
+
+/// Process groups of the workers this process is supervising right now.
+static ACTIVE: Mutex<Vec<libc::pid_t>> = Mutex::new(Vec::new());
+
+/// Kill every worker this process is supervising (`SIGKILL` to each process
+/// group). Each `execute` still reaps its worker and removes its cgroup
+/// leaf. The CLI calls this from its signal thread on SIGTERM / SIGINT.
+/// Returns how many workers were running.
+pub fn kill_active_workers() -> usize {
+    let active = ACTIVE.lock().unwrap();
+    for pid in active.iter() {
+        unsafe { libc::kill(-pid, libc::SIGKILL) };
+    }
+    active.len()
+}
 
 /// Error codes from the pre-exec hook carry their step in the thousands.
 const STEP: i32 = 10_000;
@@ -178,7 +193,7 @@ pub fn execute(
             .map(|p| p.to_string_lossy().into_owned())
             .collect(),
     };
-    let agent = net::agent(grants).map_err(Error::Sandbox)?;
+    let client = net::Client::new(grants).map_err(Error::Usage)?;
     let exe = worker_exe(config)?;
 
     let (parent_sock, child_sock) = channel_pair()?;
@@ -295,6 +310,7 @@ pub fn execute(
     })?;
     drop(child_sock);
     let pid = child.id() as libc::pid_t;
+    ACTIVE.lock().unwrap().push(pid);
 
     let mut stdout = child.stdout.take().expect("stdout is piped");
     let stdout_thread = thread::spawn(move || {
@@ -315,7 +331,7 @@ pub fn execute(
         .map_err(|e| Error::Sandbox(e.to_string()))?;
     let proxy_grants = grants.clone();
     let proxy_thread =
-        thread::spawn(move || serve(proxy_sock, init, proxy_grants, agent, deadline));
+        thread::spawn(move || serve(proxy_sock, init, proxy_grants, client, deadline));
 
     #[cfg(target_os = "macos")]
     let (mem_exceeded, watch_done) = (
@@ -370,6 +386,7 @@ pub fn execute(
         }
     }
     let wall = started.elapsed();
+    ACTIVE.lock().unwrap().retain(|p| *p != pid);
     let _ = parent_sock.shutdown(std::net::Shutdown::Both);
     // `child` is reaped already; dropping it does not wait again.
     std::mem::forget(child);
@@ -473,7 +490,7 @@ fn watch_memory(pid: libc::pid_t, cap: u64, exceeded: &AtomicBool, done: &Atomic
 }
 
 /// Send the script, then answer `fetch` frames until the worker goes away.
-fn serve(sock: UnixStream, init: Init, grants: Grants, agent: ureq::Agent, deadline: Instant) {
+fn serve(sock: UnixStream, init: Init, grants: Grants, client: net::Client, deadline: Instant) {
     let Ok(write_half) = sock.try_clone() else {
         return;
     };
@@ -483,12 +500,25 @@ fn serve(sock: UnixStream, init: Init, grants: Grants, agent: ureq::Agent, deadl
     }
     drop(init);
     let mut reader = sock;
-    let in_flight = Arc::new(AtomicUsize::new(0));
+    // In-flight requests by id. Removing an entry and shutting its agent
+    // down is how a request is aborted; the request thread then answers
+    // nothing because its entry is gone.
+    let live: Arc<Mutex<HashMap<u32, ureq::Agent>>> = Arc::new(Mutex::new(HashMap::new()));
+    let abort_all = |live: &Mutex<HashMap<u32, ureq::Agent>>| {
+        for (_, agent) in live.lock().unwrap().drain() {
+            agent.shutdown();
+        }
+    };
     let grants = Arc::new(grants);
     loop {
         let frame: std::result::Result<Option<(WorkerMsg, Vec<u8>)>, FrameError> =
             protocol::read_frame(&mut reader, MAX_WORKER_FRAME);
         match frame {
+            Ok(Some((WorkerMsg::Abort { id }, _))) => {
+                if let Some(agent) = live.lock().unwrap().remove(&id) {
+                    agent.shutdown();
+                }
+            }
             Ok(Some((
                 WorkerMsg::Fetch {
                     id,
@@ -498,25 +528,30 @@ fn serve(sock: UnixStream, init: Init, grants: Grants, agent: ureq::Agent, deadl
                 },
                 body,
             ))) => {
-                if in_flight.load(Ordering::SeqCst) >= MAX_IN_FLIGHT {
-                    let msg = ParentMsg::Error {
-                        id,
-                        message: format!("at most {MAX_IN_FLIGHT} fetch calls may be in flight"),
-                    };
-                    let _ = protocol::write_frame(&mut *writer.lock().unwrap(), &msg, &[]);
-                    continue;
+                let agent = client.agent();
+                {
+                    let mut l = live.lock().unwrap();
+                    if l.len() >= MAX_IN_FLIGHT {
+                        drop(l);
+                        let msg = ParentMsg::Error {
+                            id,
+                            message: format!(
+                                "at most {MAX_IN_FLIGHT} fetch calls may be in flight"
+                            ),
+                        };
+                        let _ = protocol::write_frame(&mut *writer.lock().unwrap(), &msg, &[]);
+                        continue;
+                    }
+                    l.insert(id, agent.clone());
                 }
-                in_flight.fetch_add(1, Ordering::SeqCst);
-                let (writer, in_flight, grants, agent) = (
-                    writer.clone(),
-                    in_flight.clone(),
-                    grants.clone(),
-                    agent.clone(),
-                );
+                let (writer, live, grants) = (writer.clone(), live.clone(), grants.clone());
                 thread::spawn(move || {
                     let res =
                         net::perform(&agent, &grants, &method, &url, &headers, body, deadline);
-                    in_flight.fetch_sub(1, Ordering::SeqCst);
+                    // Aborted (or the worker is gone): no answer.
+                    if live.lock().unwrap().remove(&id).is_none() {
+                        return;
+                    }
                     // Past the deadline the worker is about to be killed. An
                     // answer now would only let it finish a run that is over.
                     if Instant::now() >= deadline {
@@ -542,9 +577,13 @@ fn serve(sock: UnixStream, init: Init, grants: Grants, agent: ureq::Agent, deadl
                     };
                 });
             }
-            Ok(None) | Err(FrameError::Io(_)) => return,
+            Ok(None) | Err(FrameError::Io(_)) => {
+                abort_all(&live);
+                return;
+            }
             Err(FrameError::TooLarge(_) | FrameError::Malformed(_)) => {
                 // Hostile or broken input. Stop serving this worker.
+                abort_all(&live);
                 let _ = reader.shutdown(std::net::Shutdown::Both);
                 return;
             }

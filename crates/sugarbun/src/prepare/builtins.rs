@@ -1,7 +1,9 @@
 //! The Node built-in module list (layer 1) and the Node globals (layer 2).
 
 /// `require("module").builtinModules` from Node 22, plus the `node:`-only
-/// modules. Any `node:` specifier is refused whether or not it is listed.
+/// modules. Any `node:` specifier is refused whether or not it is listed. A
+/// bare name from this list is allowed only when a package of that name is
+/// installed in `node_modules`. sugarbun polyfills none of them.
 pub const NODE_BUILTINS: &[&str] = &[
     "_http_agent",
     "_http_client",
@@ -76,10 +78,6 @@ pub const NODE_BUILTINS: &[&str] = &[
     "test",
     "test/reporters",
 ];
-
-/// Node modules sugarbun resolves to a polyfill instead of refusing. Empty
-/// in this cut: the `Buffer` polyfill from question 40 is not built yet.
-pub const POLYFILLED_MODULES: &[&str] = &[];
 
 /// Unbound references to these fail layer 2 (question 42 policy).
 pub const NODE_GLOBALS: &[&str] = &[

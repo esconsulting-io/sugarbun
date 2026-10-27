@@ -176,7 +176,9 @@ fn npm_ci(root: &Path) -> Result<()> {
     // npm's stdout goes to our stderr. stdout is reserved for the result.
     let stderr = std::io::stderr().as_fd().try_clone_to_owned()?;
     let status = Command::new(std::env::var_os("SUGARBUN_NPM").unwrap_or_else(|| "npm".into()))
-        .args(["ci", "--no-audit", "--no-fund"])
+        // Install scripts never run: a package's preinstall/postinstall would
+        // be arbitrary code on the host, outside the sandbox.
+        .args(["ci", "--ignore-scripts", "--no-audit", "--no-fund"])
         .current_dir(root)
         .stdin(Stdio::null())
         .stdout(Stdio::from(stderr))
@@ -252,6 +254,23 @@ impl NodeBuiltinHook {
     }
 }
 
+/// Whether `node_modules/<package>` exists between the importer's directory
+/// and the filesystem root, the way Node resolution would look.
+fn installed(importer: &str, root: &Path, builtin: &str) -> bool {
+    let package = builtin.split('/').next().unwrap_or(builtin);
+    let start = if importer.is_empty() {
+        root
+    } else {
+        Path::new(importer).parent().unwrap_or(root)
+    };
+    start.ancestors().any(|d| {
+        d.join("node_modules")
+            .join(package)
+            .join("package.json")
+            .is_file()
+    })
+}
+
 impl Plugin for NodeBuiltinHook {
     fn name(&self) -> Cow<'static, str> {
         Cow::Borrowed("sugarbun:node-builtins")
@@ -270,12 +289,19 @@ impl Plugin for NodeBuiltinHook {
         let importer = args.importer.unwrap_or("");
         let message = if let Some(why) = builtins::forbidden_specifier(spec) {
             Some(format!("{why}: {spec}"))
+        } else if spec.starts_with("node:") {
+            Some(format!(
+                "package \"{}\" imports {spec}",
+                self.package_of(importer)
+            ))
         } else if let Some(b) = builtins::node_builtin(spec) {
-            if builtins::POLYFILLED_MODULES.contains(&b) {
+            // A bare builtin name (`events`, `buffer`, ...) is fine when a
+            // package by that name is installed: it is bundled like any other.
+            if installed(importer, &self.root, b) {
                 None
             } else {
                 Some(format!(
-                    "package \"{}\" imports {spec}",
+                    "package \"{}\" imports {spec} (a Node built-in; install the npm package of that name to use it)",
                     self.package_of(importer)
                 ))
             }

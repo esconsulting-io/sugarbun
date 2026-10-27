@@ -1,3 +1,4 @@
+import asyncio
 import os
 import signal
 import subprocess
@@ -148,11 +149,119 @@ def test_keyboard_interrupt_kills_the_run(tool, tmp_path):
     assert not mine, f"worker survived the cancel: {mine}"
 
 
-def test_context_is_off_in_the_default_build():
-    if sugarbun._sugarbun.has_context():
-        ctx = sugarbun.Context()
-        assert ctx.eval("1 + 1") == 2
-        assert ctx.eval("globalThis.k = 2; k * 21") == 42
-    else:
-        with pytest.raises(RuntimeError, match="build feature"):
-            sugarbun.Context()
+def _workers():
+    out = subprocess.run(["pgrep", "-f", "sugarbun --worker"], capture_output=True, text=True).stdout
+    return set(out.split())
+
+
+@pytest.fixture(scope="module")
+def https_server(tmp_path_factory):
+    """bench/https_server.py on a free port, with its throwaway CA."""
+    import socket
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    port = s.getsockname()[1]
+    s.close()
+    certs = tmp_path_factory.mktemp("certs")
+    server = os.path.join(os.path.dirname(__file__), "..", "..", "..", "bench", "https_server.py")
+    proc = subprocess.Popen([sys.executable, server, "--cert", str(certs), "--port", str(port)], stdout=subprocess.PIPE, text=True)
+    proc.stdout.readline()
+    yield port, certs / "ca.pem"
+    proc.terminate()
+    proc.wait()
+
+
+def test_context_eval_runs_in_a_sandboxed_worker(monkeypatch):
+    monkeypatch.setenv("PY_CTX_TOKEN", "t")
+    ctx = sugarbun.Context(allow_env=["PY_CTX_TOKEN"], timeout_s=0.5)
+    assert ctx.eval("1 + 1") == 2
+    assert ctx.eval("Promise.resolve([sugarbun.env.get('PY_CTX_TOKEN'), sugarbun.env.get('HOME')])") == ["t", None]
+    # Nothing carries over: each eval is a fresh worker.
+    ctx.eval("globalThis.k = 1; 1")
+    assert ctx.eval("typeof k") == "undefined"
+    # The caps apply: a spin is killed instead of hanging the caller.
+    with pytest.raises(sugarbun.LimitError):
+        ctx.eval("for (;;) {}")
+    with pytest.raises(sugarbun.GuestError):
+        ctx.eval("throw new Error('nope')")
+
+
+def test_context_fetch_goes_through_the_parent(https_server):
+    port, ca = https_server
+    ctx = sugarbun.Context(allow_net=[f"localhost:{port}"], allow_private_net=True, ca_certs=[ca])
+    code = f"fetch('https://localhost:{port}/json').then(r => r.json())"
+    assert ctx.eval(code) == {"items": [1, 2, 3], "ok": True}
+    with pytest.raises(sugarbun.GuestError, match="not in --allow-net"):
+        sugarbun.Context(ca_certs=[ca]).eval(code)
+
+
+def test_run_with_ca_certs(tool, https_server):
+    port, ca = https_server
+    p = tool("t.ts", "export default async (a: { u: string }) => (await fetch(a.u)).status;")
+    r = sugarbun.run(p, args={"u": f"https://localhost:{port}/json"}, allow_net=[f"localhost:{port}"], allow_private_net=True, ca_certs=[ca])
+    assert r.value == 200
+
+
+def test_async_run_and_eval(tool):
+    p = tool("t.ts", "export default async (a: { n: number }) => a.n + 1;")
+
+    async def main():
+        r = await sugarbun.run_async(p, args={"n": 41})
+        actx = sugarbun.AsyncContext()
+        v = await actx.eval("Promise.resolve('async')")
+        r2 = await actx.run(p, args={"n": 1})
+        return r.value, v, r2.value
+
+    assert asyncio.run(main()) == (42, "async", 2)
+
+
+def test_async_fan_out_is_concurrent():
+    actx = sugarbun.AsyncContext()
+
+    async def main():
+        t = time.monotonic()
+        values = await asyncio.gather(*(actx.eval(f"new Promise(r => setTimeout(() => r({i}), 500))") for i in range(8)))
+        return values, time.monotonic() - t
+
+    values, elapsed = asyncio.run(main())
+    assert values == list(range(8))
+    assert elapsed < 8 * 0.5, f"8 evals of 0.5 s each took {elapsed:.2f} s; they did not overlap"
+
+
+def test_async_errors_map_to_exceptions(tool):
+    p = tool("t.ts", "import fs from 'node:fs';\nexport default () => fs;\n")
+    with pytest.raises(sugarbun.PrepareError):
+        asyncio.run(sugarbun.run_async(p))
+    with pytest.raises(sugarbun.LimitError):
+        asyncio.run(sugarbun.AsyncContext(timeout_s=0.3).eval("for(;;){}"))
+
+
+def test_cancelling_the_task_kills_the_worker():
+    before = _workers()
+    actx = sugarbun.AsyncContext(timeout_s=60)
+
+    async def main():
+        task = asyncio.ensure_future(actx.eval("for (;;) {}"))
+        await asyncio.sleep(1.0)
+        assert _workers() - before, "the worker should be running"
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    t = time.monotonic()
+    asyncio.run(main())
+    assert time.monotonic() - t < 5
+    time.sleep(0.2)
+    assert not (_workers() - before), "the worker survived cancellation"
+
+
+def test_wait_for_timeout_cancels_too():
+    before = _workers()
+
+    async def main():
+        with pytest.raises(asyncio.TimeoutError):
+            await asyncio.wait_for(sugarbun.AsyncContext(timeout_s=60).eval("for (;;) {}"), 0.8)
+
+    asyncio.run(main())
+    time.sleep(0.2)
+    assert not (_workers() - before)

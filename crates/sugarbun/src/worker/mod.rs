@@ -5,18 +5,26 @@
 //! no HTTP client. `fetch` writes a frame to the parent and the job pump
 //! settles the promise when the response frame arrives.
 //!
+//! One thread reads the channel. When the parent's end closes (the
+//! supervisor died or gave up on this worker) the worker exits at once, on
+//! every platform, even if guest code is spinning on the main thread.
+//!
 //! Exit status: 0 with the JSON result on stdout, 1 for a guest failure with
-//! the error on stderr, 70 for an internal failure.
+//! the error on stderr, 70 for an internal failure, 71 when the parent went
+//! away.
 
 pub mod crypto;
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::io::{Read, Write};
 use std::os::fd::FromRawFd;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 
@@ -30,6 +38,7 @@ const PRELUDE: &str = include_str!("prelude.js");
 pub const EXIT_OK: i32 = 0;
 pub const EXIT_GUEST: i32 = 1;
 pub const EXIT_INTERNAL: i32 = 70;
+pub const EXIT_ORPHANED: i32 = 71;
 
 /// Entry point for `sugarbun --worker`. Never returns.
 pub fn main() -> ! {
@@ -57,10 +66,16 @@ enum Outcome {
 }
 
 struct State {
-    /// `None` in the trusted in-process engine, which has no parent.
-    chan: Option<UnixStream>,
+    chan: UnixStream,
     next_id: u32,
-    in_flight: usize,
+    /// `fetch` ids waiting on the parent. An aborted id leaves this set, so a
+    /// late answer for it is ignored.
+    pending: HashSet<u32>,
+    /// (due, sequence, timer id). Cancelled ids stay in the heap until they
+    /// surface and are skipped.
+    timers: BinaryHeap<Reverse<(Instant, u64, u32)>>,
+    live_timers: HashSet<u32>,
+    timer_seq: u64,
     outcome: Option<Outcome>,
     env: HashMap<String, Option<String>>,
     read_prefixes: Vec<PathBuf>,
@@ -71,10 +86,30 @@ fn worker(mut chan: UnixStream) -> Result<i32, String> {
         .map_err(|e| format!("reading the init frame: {e}"))?
         .ok_or("the supervisor closed the channel before sending the script")?;
 
+    // The only reader of the channel from here on.
+    let (tx, rx) = mpsc::channel::<(ParentMsg, Vec<u8>)>();
+    let mut reader = chan.try_clone().map_err(|e| e.to_string())?;
+    std::thread::spawn(move || {
+        loop {
+            match protocol::read_frame(&mut reader, usize::MAX) {
+                Ok(Some(msg)) => {
+                    if tx.send(msg).is_err() {
+                        return;
+                    }
+                }
+                // The parent is gone. Nobody is left to take a result.
+                _ => unsafe { libc::_exit(EXIT_ORPHANED) },
+            }
+        }
+    });
+
     let state = Rc::new(RefCell::new(State {
-        chan: Some(chan.try_clone().map_err(|e| e.to_string())?),
+        chan,
         next_id: 1,
-        in_flight: 0,
+        pending: HashSet::new(),
+        timers: BinaryHeap::new(),
+        live_timers: HashSet::new(),
+        timer_seq: 0,
         outcome: None,
         env: init.env.iter().cloned().collect(),
         read_prefixes: init.read_prefixes.iter().map(PathBuf::from).collect(),
@@ -113,7 +148,7 @@ fn worker(mut chan: UnixStream) -> Result<i32, String> {
         },
     }
 
-    pump(&ctx, &api, &state, &mut chan, &init.source_url);
+    pump(&ctx, &api, &state, &rx, &init.source_url);
 
     let outcome = state.borrow_mut().outcome.take();
     match outcome {
@@ -148,7 +183,11 @@ fn fail_from_js_error(state: &Rc<RefCell<State>>, e: crate::engine::JsError, sou
     } else {
         e.stack
     };
-    state.borrow_mut().outcome = Some(Outcome::Failed {
+    let mut s = state.borrow_mut();
+    if s.outcome.is_some() {
+        return;
+    }
+    s.outcome = Some(Outcome::Failed {
         name: if e.name.is_empty() {
             "Error".into()
         } else {
@@ -159,37 +198,78 @@ fn fail_from_js_error(state: &Rc<RefCell<State>>, e: crate::engine::JsError, sou
     });
 }
 
-/// Pump the job queue: microtasks drain after every call into the engine,
-/// so the only thing left to wait for is a `fetch` response from the parent.
-/// There are no timers, so no pending fetch and no result means the result
-/// promise can never settle.
+/// The earliest live timer that is due by `now`, removed from the heap.
+fn pop_due_timer(state: &Rc<RefCell<State>>, now: Instant) -> Option<u32> {
+    let mut s = state.borrow_mut();
+    while let Some(Reverse((due, _, id))) = s.timers.peek().copied() {
+        if !s.live_timers.contains(&id) {
+            s.timers.pop();
+            continue;
+        }
+        if due > now {
+            return None;
+        }
+        s.timers.pop();
+        s.live_timers.remove(&id);
+        return Some(id);
+    }
+    None
+}
+
+fn next_timer(state: &Rc<RefCell<State>>) -> Option<Instant> {
+    let s = state.borrow();
+    s.timers
+        .iter()
+        .filter(|Reverse((_, _, id))| s.live_timers.contains(id))
+        .map(|Reverse((due, _, _))| *due)
+        .min()
+}
+
+/// Pump the job queue. Microtasks drain after every call into the engine,
+/// so what is left to wait for is due timers and `fetch` answers from the
+/// parent. With neither pending and no result, the result promise can
+/// never settle. Timers are bounded by the run deadline: the parent kills
+/// the worker when it passes.
 fn pump(
     ctx: &Context,
     api: &Value<'_>,
     state: &Rc<RefCell<State>>,
-    chan: &mut UnixStream,
+    rx: &mpsc::Receiver<(ParentMsg, Vec<u8>)>,
     source_url: &str,
 ) {
     loop {
-        {
-            let s = state.borrow();
-            if s.outcome.is_some() {
-                return;
-            }
-            if s.in_flight == 0 {
-                drop(s);
-                state.borrow_mut().outcome = Some(Outcome::Failed {
-                    name: "Error".into(),
-                    message: "the tool's promise never settled (nothing left to wait for)".into(),
-                    stack: String::new(),
-                });
-                return;
-            }
+        if state.borrow().outcome.is_some() {
+            return;
         }
-        let frame: Result<Option<(ParentMsg, Vec<u8>)>, _> = protocol::read_frame(chan, usize::MAX);
+        if let Some(id) = pop_due_timer(state, Instant::now()) {
+            if let Err(e) = api.get("fireTimer").call(&[ctx.number(id as f64)]) {
+                fail_from_js_error(state, e, source_url);
+            }
+            continue;
+        }
+        let next = next_timer(state);
+        if next.is_none() && state.borrow().pending.is_empty() {
+            state.borrow_mut().outcome = Some(Outcome::Failed {
+                name: "Error".into(),
+                message: "the tool's promise never settled (nothing left to wait for)".into(),
+                stack: String::new(),
+            });
+            return;
+        }
+        let msg = match next {
+            Some(due) => match rx.recv_timeout(due.saturating_duration_since(Instant::now())) {
+                Ok(m) => m,
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => return,
+            },
+            None => match rx.recv() {
+                Ok(m) => m,
+                Err(_) => return,
+            },
+        };
         let settle = api.get("settleFetch");
-        let result = match frame {
-            Ok(Some((
+        let result = match msg {
+            (
                 ParentMsg::Response {
                     id,
                     status,
@@ -199,8 +279,10 @@ fn pump(
                     headers,
                 },
                 body,
-            ))) => {
-                state.borrow_mut().in_flight -= 1;
+            ) => {
+                if !state.borrow_mut().pending.remove(&id) {
+                    continue;
+                }
                 let meta = serde_json::json!({
                     "status": status, "status_text": status_text, "url": url,
                     "redirected": redirected, "headers": headers,
@@ -208,7 +290,7 @@ fn pump(
                 let body = match ctx.bytes(&body) {
                     Ok(b) => b,
                     Err(e) => {
-                        let _ = api.get("fail").call(&[ctx.string(&e.to_string())]);
+                        fail_from_js_error(state, e, source_url);
                         continue;
                     }
                 };
@@ -220,8 +302,10 @@ fn pump(
                     ctx.undefined(),
                 ])
             }
-            Ok(Some((ParentMsg::Error { id, message }, _))) => {
-                state.borrow_mut().in_flight -= 1;
+            (ParentMsg::Error { id, message }, _) => {
+                if !state.borrow_mut().pending.remove(&id) {
+                    continue;
+                }
                 settle.call(&[
                     ctx.number(id as f64),
                     ctx.boolean(false),
@@ -229,11 +313,6 @@ fn pump(
                     ctx.null(),
                     ctx.string(&message),
                 ])
-            }
-            Ok(None) | Err(_) => {
-                state.borrow_mut().in_flight = 0;
-                api.get("rejectAllFetches")
-                    .call(&[ctx.string("the fetch channel to the parent closed")])
             }
         };
         if let Err(e) = result {
@@ -606,12 +685,7 @@ fn install_host(ctx: &Context, host: &Value<'_>, state: &Rc<RefCell<State>>) {
             )));
         }
         let mut s = st.borrow_mut();
-        if s.chan.is_none() {
-            return Err(Throw::type_error(
-                "fetch is not available in the in-process engine; use run() for network access",
-            ));
-        }
-        if s.in_flight >= MAX_IN_FLIGHT {
+        if s.pending.len() >= MAX_IN_FLIGHT {
             return Err(Throw::type_error(format!(
                 "at most {MAX_IN_FLIGHT} fetch calls may be in flight"
             )));
@@ -624,11 +698,78 @@ fn install_host(ctx: &Context, host: &Value<'_>, state: &Rc<RefCell<State>>) {
             url: meta.url,
             headers: meta.headers,
         };
-        protocol::write_frame(s.chan.as_mut().expect("checked above"), &msg, &body).map_err(
-            |e| Throw::type_error(format!("the fetch channel to the parent failed: {e}")),
-        )?;
-        s.in_flight += 1;
+        protocol::write_frame(&mut s.chan, &msg, &body).map_err(|e| {
+            Throw::type_error(format!("the fetch channel to the parent failed: {e}"))
+        })?;
+        s.pending.insert(id);
         Ok(ctx.number(id as f64))
+    });
+
+    let st = state.clone();
+    ctx.set_function(host, "fetchAbort", move |ctx, args| {
+        let id = arg(args, 0).map(|v| v.to_number()).unwrap_or(-1.0);
+        let mut s = st.borrow_mut();
+        if id >= 0.0 && s.pending.remove(&(id as u32)) {
+            let _ = protocol::write_frame(&mut s.chan, &WorkerMsg::Abort { id: id as u32 }, &[]);
+        }
+        Ok(ctx.undefined())
+    });
+
+    let st = state.clone();
+    ctx.set_function(host, "timerSchedule", move |ctx, args| {
+        let id = arg(args, 0).map(|v| v.to_number()).unwrap_or(-1.0);
+        let ms = arg(args, 1).map(|v| v.to_number()).unwrap_or(0.0);
+        if !(0.0..=u32::MAX as f64).contains(&id) {
+            return Err(Throw::type_error("bad timer id"));
+        }
+        let ms = if ms.is_finite() && ms > 0.0 {
+            ms.min(u32::MAX as f64)
+        } else {
+            0.0
+        };
+        let mut s = st.borrow_mut();
+        s.timer_seq += 1;
+        let seq = s.timer_seq;
+        let due = Instant::now() + Duration::from_secs_f64(ms / 1000.0);
+        s.timers.push(Reverse((due, seq, id as u32)));
+        s.live_timers.insert(id as u32);
+        Ok(ctx.undefined())
+    });
+    let st = state.clone();
+    ctx.set_function(host, "timerCancel", move |ctx, args| {
+        if let Some(id) = arg(args, 0).map(|v| v.to_number())
+            && (0.0..=u32::MAX as f64).contains(&id)
+        {
+            st.borrow_mut().live_timers.remove(&(id as u32));
+        }
+        Ok(ctx.undefined())
+    });
+
+    ctx.set_function(host, "atob", |ctx, args| {
+        let s: String = str_arg(args, 0, "data")?
+            .chars()
+            .filter(|c| !matches!(c, '\t' | '\n' | '\x0c' | '\r' | ' '))
+            .collect();
+        let bad = || {
+            Throw::named(
+                "InvalidCharacterError",
+                "The string to be decoded is not correctly encoded.",
+            )
+        };
+        let trimmed = if s.len().is_multiple_of(4) {
+            s.strip_suffix("==")
+                .or_else(|| s.strip_suffix('='))
+                .unwrap_or(&s)
+        } else {
+            &s
+        };
+        if trimmed.len() % 4 == 1 || trimmed.contains('=') {
+            return Err(bad());
+        }
+        let bytes = base64::engine::general_purpose::STANDARD_NO_PAD
+            .decode(trimmed)
+            .map_err(|_| bad())?;
+        Ok(ctx.string(&bytes.iter().map(|b| *b as char).collect::<String>()))
     });
 
     let st = state.clone();
@@ -653,82 +794,6 @@ fn install_host(ctx: &Context, host: &Value<'_>, state: &Rc<RefCell<State>>) {
         }
         Ok(ctx.undefined())
     });
-}
-
-/// Trusted, in-process evaluation: the same globals and grant checks as the
-/// worker, inside the caller's process. No cgroup, no rlimits, no kill, and
-/// no `fetch` (there is no parent to send it to). Not a sandbox.
-pub struct Embedded {
-    ctx: Context,
-    state: Rc<RefCell<State>>,
-}
-
-impl Embedded {
-    pub fn new(grants: &crate::Grants) -> Result<Self, String> {
-        let prefixes = grants
-            .canonical_read_prefixes()
-            .map_err(|e| e.to_string())?;
-        let state = Rc::new(RefCell::new(State {
-            chan: None,
-            next_id: 1,
-            in_flight: 0,
-            outcome: None,
-            env: grants
-                .env_names
-                .iter()
-                .map(|n| (n.clone(), std::env::var(n).ok()))
-                .collect(),
-            read_prefixes: prefixes,
-        }));
-        let ctx = Context::new()?;
-        {
-            let host = ctx
-                .eval("({})", "sugarbun:host")
-                .map_err(|e| e.to_string())?;
-            install_host(&ctx, &host, &state);
-            let prelude = ctx
-                .eval(PRELUDE, "sugarbun:prelude")
-                .map_err(|e| format!("prelude: {e}"))?;
-            let api = prelude.call(&[host]).map_err(|e| format!("prelude: {e}"))?;
-            ctx.global().set("__sugarbun_api_tmp", &api);
-            ctx.eval(
-                "Object.defineProperty(globalThis, '__sugarbun_api', { value: globalThis.__sugarbun_api_tmp }); delete globalThis.__sugarbun_api_tmp;",
-                "sugarbun:host",
-            )
-            .map_err(|e| e.to_string())?;
-        }
-        Ok(Embedded { ctx, state })
-    }
-
-    /// Evaluate `code` and return `JSON.stringify` of its value (awaited if
-    /// it is a promise). State persists between calls.
-    pub fn eval(&self, code: &str) -> Result<String, String> {
-        const URL: &str = "sugarbun:eval";
-        self.state.borrow_mut().outcome = None;
-        match self.ctx.eval(code, URL) {
-            Ok(v) => {
-                let api = self.ctx.global().get("__sugarbun_api");
-                api.get("finishEval")
-                    .call(&[v])
-                    .map_err(|e| e.to_string())?;
-            }
-            Err(e) => fail_from_js_error(&self.state, e, URL),
-        }
-        match self.state.borrow_mut().outcome.take() {
-            Some(Outcome::Done(json)) => Ok(json),
-            Some(Outcome::Failed {
-                name,
-                message,
-                stack,
-            }) => Err(format_error(&name, &message, &stack, URL, None)
-                .trim_end()
-                .to_string()),
-            None => Err(
-                "the value's promise did not settle (in-process eval has no fetch and no timers)"
-                    .into(),
-            ),
-        }
-    }
 }
 
 fn url_components(u: &url::Url) -> String {
@@ -758,43 +823,6 @@ fn url_components(u: &url::Url) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn embedded_eval_keeps_state_and_grants() {
-        let mut g = crate::Grants::default();
-        g.add_env_name("SUGARBUN_TEST_UNSET_VAR").unwrap();
-        let e = Embedded::new(&g).unwrap();
-        assert_eq!(e.eval("1 + 1").unwrap(), "2");
-        assert_eq!(e.eval("globalThis.k = 40; k + 2").unwrap(), "42");
-        assert_eq!(e.eval("k").unwrap(), "40");
-        assert_eq!(
-            e.eval("Promise.resolve({ a: [1] })").unwrap(),
-            r#"{"a":[1]}"#
-        );
-        assert_eq!(
-            e.eval("sugarbun.env.get('SUGARBUN_TEST_UNSET_VAR')")
-                .unwrap(),
-            "null"
-        );
-        assert_eq!(e.eval("sugarbun.env.get('HOME')").unwrap(), "null");
-        assert!(
-            e.eval("throw new RangeError('x')")
-                .unwrap_err()
-                .contains("RangeError: x")
-        );
-        assert!(e.eval("undefined").unwrap_err().contains("undefined"));
-        assert!(
-            e.eval("fetch('https://example.com').then(() => 1)")
-                .unwrap_err()
-                .contains("not available in the in-process engine")
-        );
-        assert!(
-            e.eval("new Promise(() => {})")
-                .unwrap_err()
-                .contains("did not settle")
-        );
-        assert_eq!(e.eval("crypto.randomUUID().length").unwrap(), "36");
-    }
 
     #[test]
     fn error_formatting_maps_through_source_maps() {

@@ -155,9 +155,65 @@ pub fn shift_source_map(map_json: &str) -> Option<String> {
 struct Finder {
     unresolved: SyntaxContext,
     hits: Vec<(swc_common::Span, String, bool)>,
+    /// Names a surrounding `typeof` test guards, innermost last.
+    guarded: Vec<Vec<String>>,
+}
+
+/// Every Node global `X` that appears as `typeof X` inside `e`.
+struct TypeofNames {
+    unresolved: SyntaxContext,
+    names: Vec<String>,
+}
+
+impl Visit for TypeofNames {
+    fn visit_unary_expr(&mut self, n: &UnaryExpr) {
+        if n.op == UnaryOp::TypeOf {
+            let mut arg = &*n.arg;
+            while let Expr::Paren(p) = arg {
+                arg = &p.expr;
+            }
+            if let Expr::Ident(i) = arg
+                && i.ctxt == self.unresolved
+                && NODE_GLOBALS.contains(&&*i.sym)
+            {
+                self.names.push(i.sym.to_string());
+            }
+        }
+        n.visit_children_with(self);
+    }
 }
 
 impl Finder {
+    fn typeof_names<N: VisitWith<TypeofNames>>(&self, n: &N) -> Vec<String> {
+        let mut v = TypeofNames {
+            unresolved: self.unresolved,
+            names: Vec::new(),
+        };
+        n.visit_with(&mut v);
+        v.names
+    }
+
+    /// Visit `rest` with the names that `typeof` checks in `test` guard.
+    fn guard_by<T, R>(&mut self, test: &T, rest: impl FnOnce(&mut Self) -> R) -> R
+    where
+        T: VisitWith<TypeofNames>,
+    {
+        let names = self.typeof_names(test);
+        let guarded = !names.is_empty();
+        if guarded {
+            self.guarded.push(names);
+        }
+        let r = rest(self);
+        if guarded {
+            self.guarded.pop();
+        }
+        r
+    }
+
+    fn is_guarded(&self, name: &str) -> bool {
+        self.guarded.iter().any(|g| g.iter().any(|n| n == name))
+    }
+
     fn node_global(&self, e: &Expr) -> Option<String> {
         match e {
             Expr::Ident(i) if i.ctxt == self.unresolved && NODE_GLOBALS.contains(&&*i.sym) => {
@@ -200,10 +256,43 @@ impl Visit for Finder {
         n.visit_children_with(self);
     }
 
+    /// `typeof X ... && X`, `typeof X ... || X`, `typeof X ... ?? X`: the
+    /// right side is guarded by the left.
+    fn visit_bin_expr(&mut self, n: &swc_ecma_ast::BinExpr) {
+        use swc_ecma_ast::BinaryOp::{LogicalAnd, LogicalOr, NullishCoalescing};
+        if matches!(n.op, LogicalAnd | LogicalOr | NullishCoalescing) {
+            n.left.visit_with(self);
+            self.guard_by(&*n.left, |f| n.right.visit_with(f));
+            return;
+        }
+        n.visit_children_with(self);
+    }
+
+    fn visit_cond_expr(&mut self, n: &swc_ecma_ast::CondExpr) {
+        n.test.visit_with(self);
+        self.guard_by(&*n.test, |f| {
+            n.cons.visit_with(f);
+            n.alt.visit_with(f);
+        });
+    }
+
+    fn visit_if_stmt(&mut self, n: &swc_ecma_ast::IfStmt) {
+        n.test.visit_with(self);
+        self.guard_by(&*n.test, |f| {
+            n.cons.visit_with(f);
+            n.alt.visit_with(f);
+        });
+    }
+
     fn visit_ident(&mut self, i: &swc_ecma_ast::Ident) {
         if i.ctxt == self.unresolved && NODE_GLOBALS.contains(&&*i.sym) {
-            self.hits
-                .push((i.span, format!("unbound Node global \"{}\"", i.sym), true));
+            if self.is_guarded(&i.sym) {
+                self.hits
+                    .push((i.span, format!("guarded use of \"{}\"", i.sym), false));
+            } else {
+                self.hits
+                    .push((i.span, format!("unbound Node global \"{}\"", i.sym), true));
+            }
         }
     }
 }
@@ -238,6 +327,7 @@ pub fn check_script(code: &str, source_map: Option<&str>, display: &str) -> Vec<
         let mut finder = Finder {
             unresolved: SyntaxContext::empty().apply_mark(unresolved),
             hits: vec![],
+            guarded: vec![],
         };
         program.visit_with(&mut finder);
 
@@ -322,11 +412,41 @@ mod tests {
         let code = "if (typeof process !== 'undefined') {}  const v = process?.version; typeof require === 'function';";
         assert!(errors(code).is_empty(), "{:?}", errors(code));
         assert_eq!(warnings(code).len(), 3);
-        // A guard does not excuse the bare use that follows it.
+        // The guarded rest of the expression is a warning too.
+        assert!(errors("typeof process !== 'undefined' && process.env.X").is_empty());
         assert_eq!(
-            errors("typeof process !== 'undefined' && process.env.X").len(),
-            1
+            warnings("typeof process !== 'undefined' && process.env.X").len(),
+            2
         );
+    }
+
+    #[test]
+    fn guards_cover_the_guarded_rest_only() {
+        // lodash-es: _freeGlobal.js
+        let lodash = "var freeGlobal = typeof global == 'object' && global && global.Object === Object && global;";
+        assert!(errors(lodash).is_empty(), "{:?}", errors(lodash));
+        assert_eq!(warnings(lodash).len(), 4);
+        for ok in [
+            "const e = typeof process !== 'undefined' ? process.env : {};",
+            "const e = typeof process === 'undefined' ? {} : process.env;",
+            "if (typeof Buffer === 'function') { Buffer.from('x') } else { }",
+            "const r = typeof require === 'function' && require('x');",
+            "const v = (typeof process === 'object' && process.versions) || null;",
+            "const n = typeof process !== 'undefined' && process.env && process.env.NODE_ENV;",
+        ] {
+            assert!(errors(ok).is_empty(), "{ok}: {:?}", errors(ok));
+        }
+        // Outside the guarded part, or guarded by a different name: error.
+        for bad in [
+            "if (typeof process !== 'undefined') {} process.env.X;",
+            "const x = (typeof process !== 'undefined', 1); process.exit();",
+            "typeof window !== 'undefined' && process.env.X",
+            "typeof process !== 'undefined' && Buffer.from('x')",
+            "process.env.X && typeof process",
+            "function f() { return process.env } if (typeof process === 'object') f();",
+        ] {
+            assert_eq!(errors(bad).len(), 1, "{bad}");
+        }
     }
 
     #[test]

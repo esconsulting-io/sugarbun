@@ -11,7 +11,6 @@ use std::time::Duration;
 
 use criterion::{Criterion, criterion_group, criterion_main};
 use sugarbun::engine::Context;
-use sugarbun::worker::Embedded;
 use sugarbun::{Grants, Limits, RunConfig, StderrMode};
 
 fn workload(name: &str) -> PathBuf {
@@ -20,13 +19,20 @@ fn workload(name: &str) -> PathBuf {
         .join(name)
 }
 
-/// The body of a workload's default export, for in-process evaluation.
-fn as_expression(name: &str) -> String {
+/// The bundled workload, evaluated on a bare context: the default export's
+/// JSON lands in `globalThis.__r`. No prelude, no worker.
+fn bundled(name: &str) -> String {
     let artifact = sugarbun::bundle(&workload(name)).unwrap_or_else(|e| panic!("{name}: {e}"));
     format!(
-        "{}\nglobalThis.__sugarbun_entry.then(m => m.default())",
+        "{}\nglobalThis.__sugarbun_entry.then(m => {{ globalThis.__r = JSON.stringify(m.default()); }});",
         artifact.code
     )
+}
+
+fn eval_bare(code: &str) -> String {
+    let ctx = Context::new().unwrap();
+    ctx.eval(code, "bench.js").unwrap();
+    ctx.global().get("__r").to_string_lossy()
 }
 
 fn engine(c: &mut Criterion) {
@@ -38,34 +44,11 @@ fn engine(c: &mut Criterion) {
             ctx.eval("1 + 1", "b.js").unwrap().to_number()
         })
     });
-    g.bench_function("prelude_and_hello", |b| {
-        let hello = as_expression("hello.ts");
-        b.iter(|| {
-            Embedded::new(&Grants::default())
-                .unwrap()
-                .eval(&hello)
-                .unwrap()
-        })
-    });
     g.sample_size(10).measurement_time(Duration::from_secs(20));
-    let cpu = as_expression("cpu.ts");
-    g.bench_function("cpu_primes_2e6", |b| {
-        b.iter(|| {
-            Embedded::new(&Grants::default())
-                .unwrap()
-                .eval(&cpu)
-                .unwrap()
-        })
-    });
-    let json = as_expression("json.ts");
-    g.bench_function("json_20k_records_x20", |b| {
-        b.iter(|| {
-            Embedded::new(&Grants::default())
-                .unwrap()
-                .eval(&json)
-                .unwrap()
-        })
-    });
+    let cpu = bundled("cpu.ts");
+    g.bench_function("cpu_primes_2e6", |b| b.iter(|| eval_bare(&cpu)));
+    let json = bundled("json.ts");
+    g.bench_function("json_20k_records_x20", |b| b.iter(|| eval_bare(&json)));
     g.finish();
 }
 
@@ -119,6 +102,9 @@ fn run(c: &mut Criterion) {
             )
             .unwrap()
         })
+    });
+    g.bench_function("eval_1_plus_1_worker", |b| {
+        b.iter(|| sugarbun::eval("1 + 1", &Grants::default(), &Limits::default(), &config).unwrap())
     });
     g.bench_function("hello_ts_bundle_and_worker", |b| {
         b.iter(|| {

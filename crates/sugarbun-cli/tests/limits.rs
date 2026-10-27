@@ -144,3 +144,60 @@ fn unusable_cgroup_fails_closed() {
     assert_eq!(out.status.code(), Some(5));
     assert!(out.stdout.is_empty());
 }
+
+/// The backstop for a killed supervisor on every platform: the worker exits
+/// as soon as its fd 3 channel to the parent closes, even mid-spin.
+#[test]
+fn worker_exits_when_its_parent_channel_closes() {
+    use std::io::Write;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::net::UnixStream;
+    use std::os::unix::process::CommandExt;
+
+    let (mut parent, child) = UnixStream::pair().unwrap();
+    let child_fd = child.as_raw_fd();
+    let mut cmd = std::process::Command::new(BIN);
+    cmd.arg("--worker")
+        .env_clear()
+        .stderr(std::process::Stdio::piped());
+    unsafe {
+        cmd.pre_exec(move || {
+            if libc::dup2(child_fd, 3) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut worker = cmd.spawn().unwrap();
+    drop(child);
+    let init = sugarbun::protocol::Init {
+        mode: sugarbun::protocol::Mode::Eval,
+        code: "for (;;) {}".into(),
+        source_url: "sugarbun:eval".into(),
+        source_map: None,
+        args: None,
+        env: vec![],
+        read_prefixes: vec![],
+    };
+    parent
+        .write_all(&sugarbun::protocol::encode(&init, &[]))
+        .unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    assert!(
+        worker.try_wait().unwrap().is_none(),
+        "the worker should still be spinning"
+    );
+    drop(parent);
+    let t = std::time::Instant::now();
+    let status = loop {
+        if let Some(s) = worker.try_wait().unwrap() {
+            break s;
+        }
+        assert!(
+            t.elapsed().as_secs() < 3,
+            "the worker outlived its parent channel"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    };
+    assert_eq!(status.code(), Some(sugarbun::worker::EXIT_ORPHANED));
+}

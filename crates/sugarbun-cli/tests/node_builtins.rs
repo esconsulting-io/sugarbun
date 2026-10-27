@@ -118,6 +118,29 @@ fn layer2_points_at_the_original_file() {
 }
 
 #[test]
+fn guarded_rest_of_the_expression_warns_and_runs() {
+    let t = Tool::new();
+    t.file(
+        "g.js",
+        "export default () => [typeof process !== 'undefined' && process.env.HOME, typeof Buffer === 'function' ? Buffer.from('x') : 'no Buffer'];\n",
+    );
+    let r = t.run(&["run", "g.js"]);
+    assert_eq!(r.ok(), r#"[false,"no Buffer"]"#);
+    assert!(
+        r.stderr.contains("guarded use of \"process\""),
+        "{}",
+        r.stderr
+    );
+    // The same use without the guard is still an error.
+    t.file(
+        "u.js",
+        "export default () => process.env.HOME && typeof process;\n",
+    );
+    t.run(&["run", "u.js"])
+        .fails_with(3, "unbound Node global \"process\"");
+}
+
+#[test]
 fn guarded_checks_warn_and_run() {
     let t = Tool::new();
     t.file("iso.js", "export default () => typeof process !== 'undefined' ? 'node' : globalThis.process?.version ?? 'not node';\n");
@@ -289,4 +312,85 @@ fn copy_dir(from: &std::path::Path, to: &std::path::Path) {
             std::fs::copy(&p, to.join(e.file_name())).unwrap();
         }
     }
+}
+
+/// Copy a fixture into a temp dir so `npm ci` never writes into the repo.
+fn fixture_copy(name: &str) -> Tool {
+    let t = Tool::new();
+    let src = fixture(name);
+    for e in std::fs::read_dir(&src).unwrap().flatten() {
+        let p = e.path();
+        if e.file_name() == "node_modules" {
+            continue;
+        }
+        if p.is_dir() {
+            copy_dir(&p, &t.path().join(e.file_name()));
+        } else {
+            std::fs::copy(&p, t.path().join(e.file_name())).unwrap();
+        }
+    }
+    t
+}
+
+#[test]
+fn npm_ci_never_runs_install_scripts() {
+    let t = fixture_copy("npm-scripts");
+    let r = t.run(&["run", "tool.ts"]);
+    assert_eq!(r.ok(), "\"no scripts ran\"");
+    assert!(t.path().join("node_modules/scripty").exists(), "npm ci ran");
+    for marker in ["ran-preinstall", "ran-postinstall", "ran-dep-install"] {
+        assert!(
+            !t.path().join(marker).exists(),
+            "{marker}: an install script ran"
+        );
+    }
+}
+
+#[test]
+fn installed_builtin_named_packages_are_bundled() {
+    let t = fixture_copy("npm-builtin-named");
+    assert_eq!(
+        t.run(&["run", "tool.ts"]).ok(),
+        r#"{"got":"fired","hex":"6869"}"#
+    );
+    // node: specifiers stay refused even with a package of that name installed.
+    t.file(
+        "prefixed.ts",
+        "import { EventEmitter } from 'node:events';\nexport default () => typeof EventEmitter;\n",
+    );
+    t.run(&["run", "prefixed.ts"])
+        .fails_with(3, "imports node:events");
+    // So do builtins with no package installed.
+    t.file(
+        "other.ts",
+        "import { format } from 'util';\nexport default () => format('x');\n",
+    );
+    t.run(&["run", "other.ts"]).fails_with(
+        3,
+        "imports util (a Node built-in; install the npm package of that name to use it)",
+    );
+}
+
+#[test]
+fn uninstalled_builtin_named_import_is_refused() {
+    let t = Tool::new();
+    t.file(
+        "e.ts",
+        "import { EventEmitter } from 'events';\nexport default () => typeof EventEmitter;\n",
+    );
+    t.run(&["run", "e.ts"])
+        .fails_with(3, "imports events (a Node built-in");
+}
+
+#[test]
+fn guarded_lodash_style_global_is_a_warning() {
+    let t = fixture_copy("npm-lodash-guard");
+    let r = t.run(&["run", "tool.ts"]);
+    assert_eq!(r.ok(), "true");
+    assert!(
+        r.stderr.contains("warning  guarded use of \"global\""),
+        "{}",
+        r.stderr
+    );
+    assert!(!r.stderr.contains("error"), "{}", r.stderr);
 }

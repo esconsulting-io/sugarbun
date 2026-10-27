@@ -25,6 +25,7 @@ p256 = { version = "0.13", features = ["ecdsa", "pkcs8"] }
 
 # The parent's HTTP client (question 52: blocking, on parent threads).
 ureq = { version = "3.5", default-features = false, features = ["rustls"] }
+webpki-root-certs = "1"
 
 # Bundler (question 37: rolldown) and the layer 2 checker (SWC).
 rolldown = "1.2.15"

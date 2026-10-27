@@ -14,7 +14,7 @@
 /**
  * Bumped on any incompatible change to the structs or functions below.
  */
-#define SUGARBUN_ABI_VERSION 0
+#define SUGARBUN_ABI_VERSION 1
 
 #define SUGARBUN_OK 0
 
@@ -54,7 +54,8 @@
 #define SUGARBUN_ERR_PANIC -2
 
 /**
- * A trusted in-process engine. One thread only.
+ * Grants, limits, and the worker binary for `sugarbun_eval`. Each eval
+ * runs in a fresh sandboxed worker; nothing is shared between evals.
  */
 typedef struct sugarbun_engine sugarbun_engine;
 
@@ -73,6 +74,11 @@ typedef struct {
    * Lab only: let fetch reach loopback, private, and metadata addresses.
    */
   bool allow_private_net;
+  /**
+   * PEM files of extra CA certificates for fetch, added to the Mozilla roots.
+   */
+  const char *const *ca_cert_paths;
+  size_t ca_cert_count;
 } sugarbun_config;
 
 /**
@@ -158,17 +164,19 @@ void sugarbun_artifact_free(sugarbun_artifact *artifact);
 void sugarbun_string_free(char *s);
 
 /**
- * A trusted in-process engine with these grants. NULL on failure (see
- * `sugarbun_last_error`).
+ * An engine with these grants and limits for `sugarbun_eval`. NULL on
+ * failure (see `sugarbun_last_error`).
  */
-sugarbun_engine *sugarbun_engine_new(const sugarbun_config *config);
+sugarbun_engine *sugarbun_engine_new(const sugarbun_config *config, const sugarbun_limits *limits);
 
 void sugarbun_engine_free(sugarbun_engine *engine);
 
 /**
- * Evaluate `source` in the caller's process. Trusted code only.
+ * Evaluate one expression in a sandboxed worker under the engine's grants
+ * and limits. The value (awaited if it is a promise) comes back as JSON.
+ * Blocks until the worker exits; safe to call from several threads.
  */
-int32_t sugarbun_eval(sugarbun_engine *engine,
+int32_t sugarbun_eval(const sugarbun_engine *engine,
                       const char *source,
                       char **json_out,
                       char **error_out);

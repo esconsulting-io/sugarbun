@@ -2,14 +2,17 @@
 //! request, and every redirect hop, is checked here before a socket opens:
 //!
 //! 1. `https` only.
-//! 2. Exact hostname match against `--allow-net`. IP-literal URLs are refused.
-//! 3. Resolve, then drop loopback, private, link-local, and metadata
-//!    addresses unless the lab opt-in is set. The connection only goes to an
+//! 2. Exact host and port match against `--allow-net` (a bare host is port
+//!    443). An IP literal passes only when that exact address is listed.
+//! 3. Loopback, private, link-local, CGNAT, and metadata addresses are
+//!    refused unless the lab opt-in is set, both for IP literals and for
+//!    every address a name resolves to. The connection only goes to an
 //!    address that passed, so a DNS answer cannot swap in a private one later.
 //! 4. Five redirects at most. Request and response bodies capped at 1 MiB.
-//! 5. The request dies at the run's deadline.
+//! 5. The request dies at the run's deadline, or when the guest aborts it.
 //!
-//! No cookies are stored. Proxy environment variables are ignored.
+//! Trust roots are the built-in Mozilla set plus any `--ca-cert` files. No
+//! cookies are stored. Proxy environment variables are ignored.
 
 use std::io;
 use std::time::{Duration, Instant};
@@ -88,43 +91,65 @@ impl Resolver for GuardResolver {
     }
 }
 
-/// One agent per run. Holds the address policy.
-pub fn agent(grants: &Grants) -> Result<ureq::Agent, String> {
-    let mut tls = ureq::tls::TlsConfig::builder();
-    // SSL_CERT_FILE (a PEM bundle) replaces the built-in Mozilla roots, the
-    // same convention OpenSSL uses. The parent is the trusted host.
-    if let Some(path) = std::env::var_os("SSL_CERT_FILE") {
-        let pem = std::fs::read(&path)
-            .map_err(|e| format!("SSL_CERT_FILE {}: {e}", path.to_string_lossy()))?;
-        let mut certs = Vec::new();
-        for item in ureq::tls::parse_pem(&pem) {
-            if let Ok(ureq::tls::PemItem::Certificate(c)) = item {
-                certs.push(c);
+/// The parent's HTTP policy for one run. Each request gets its own agent,
+/// so aborting one request (`Agent::shutdown`) never touches another.
+#[derive(Clone)]
+pub struct Client {
+    config: ureq::config::Config,
+    allow_private: bool,
+}
+
+impl Client {
+    pub fn new(grants: &Grants) -> Result<Client, String> {
+        let mut tls = ureq::tls::TlsConfig::builder();
+        if !grants.ca_certs.is_empty() {
+            let mut certs: Vec<ureq::tls::Certificate<'static>> =
+                webpki_root_certs::TLS_SERVER_ROOT_CERTS
+                    .iter()
+                    .map(|c| ureq::tls::Certificate::from_der(c.as_ref()))
+                    .collect();
+            for path in &grants.ca_certs {
+                let pem = std::fs::read(path)
+                    .map_err(|e| format!("--ca-cert {}: {e}", path.display()))?;
+                let before = certs.len();
+                for item in ureq::tls::parse_pem(&pem) {
+                    if let Ok(ureq::tls::PemItem::Certificate(c)) = item {
+                        certs.push(c);
+                    }
+                }
+                if certs.len() == before {
+                    return Err(format!(
+                        "--ca-cert {}: no PEM certificates in the file",
+                        path.display()
+                    ));
+                }
             }
+            tls = tls.root_certs(ureq::tls::RootCerts::Specific(std::sync::Arc::new(certs)));
         }
-        if certs.is_empty() {
-            return Err(format!(
-                "SSL_CERT_FILE {} holds no certificates",
-                path.to_string_lossy()
-            ));
-        }
-        tls = tls.root_certs(ureq::tls::RootCerts::Specific(std::sync::Arc::new(certs)));
-    }
-    let config = ureq::Agent::config_builder()
-        .max_redirects(0)
-        .http_status_as_error(false)
-        .proxy(None)
-        .user_agent(format!("sugarbun/{}", crate::VERSION))
-        .tls_config(tls.build())
-        .build();
-    Ok(ureq::Agent::with_parts(
-        config,
-        DefaultConnector::default(),
-        GuardResolver {
-            inner: DefaultResolver::default(),
+        let config = ureq::Agent::config_builder()
+            .max_redirects(0)
+            .http_status_as_error(false)
+            .proxy(None)
+            .max_idle_connections(0)
+            .user_agent(format!("sugarbun/{}", crate::VERSION))
+            .tls_config(tls.build())
+            .build();
+        Ok(Client {
+            config,
             allow_private: grants.allow_private_net,
-        },
-    ))
+        })
+    }
+
+    pub fn agent(&self) -> ureq::Agent {
+        ureq::Agent::with_parts(
+            self.config.clone(),
+            DefaultConnector::default(),
+            GuardResolver {
+                inner: DefaultResolver::default(),
+                allow_private: self.allow_private,
+            },
+        )
+    }
 }
 
 /// The URL checks, without the network. Returns the parsed URL.
@@ -133,18 +158,23 @@ pub fn check_url(grants: &Grants, raw: &str) -> Result<url::Url, String> {
     if u.scheme() != "https" {
         return Err(format!("{raw} denied: only https URLs are allowed"));
     }
-    match u.host() {
-        Some(url::Host::Domain(d)) => {
-            if !grants.host_allowed(d) {
-                return Err(format!("{raw} denied: host {d:?} is not in --allow-net"));
-            }
-        }
-        Some(_) => {
-            return Err(format!(
-                "{raw} denied: IP-literal URLs are not allowed; --allow-net takes hostnames"
-            ));
-        }
-        None => return Err(format!("{raw} denied: no host")),
+    let host = u.host().ok_or_else(|| format!("{raw} denied: no host"))?;
+    let port = u.port_or_known_default().unwrap_or(443);
+    if !grants.net_allowed(&host, port) {
+        return Err(format!("{raw} denied: {host}:{port} is not in --allow-net"));
+    }
+    let ip = match host {
+        url::Host::Ipv4(a) => Some(std::net::IpAddr::V4(a)),
+        url::Host::Ipv6(a) => Some(std::net::IpAddr::V6(a)),
+        url::Host::Domain(_) => None,
+    };
+    if let Some(ip) = ip
+        && !grants.allow_private_net
+        && is_forbidden_ip(ip)
+    {
+        return Err(format!(
+            "{raw} denied: {ip} is a loopback, private, link-local, or metadata address (--allow-private-net is off)"
+        ));
     }
     Ok(u)
 }
@@ -288,9 +318,25 @@ mod tests {
 
     #[test]
     fn url_policy() {
-        let g = grants(&["api.example.com"]);
+        let g = grants(&[
+            "api.example.com",
+            "alt.example.com:8443",
+            "93.184.215.14",
+            "10.0.0.5:8080",
+        ]);
         assert!(check_url(&g, "https://api.example.com/v1/items").is_ok());
-        assert!(check_url(&g, "https://API.example.com:8443/x").is_ok());
+        assert!(check_url(&g, "https://API.example.com:443/x").is_ok());
+        assert!(
+            check_url(&g, "https://api.example.com:8443/x")
+                .unwrap_err()
+                .contains("api.example.com:8443 is not in --allow-net")
+        );
+        assert!(check_url(&g, "https://alt.example.com:8443/x").is_ok());
+        assert!(
+            check_url(&g, "https://alt.example.com/x")
+                .unwrap_err()
+                .contains("alt.example.com:443")
+        );
         assert!(
             check_url(&g, "http://api.example.com/")
                 .unwrap_err()
@@ -301,15 +347,24 @@ mod tests {
                 .unwrap_err()
                 .contains("not in --allow-net")
         );
+        assert!(check_url(&g, "https://93.184.215.14/").is_ok());
+        assert!(
+            check_url(&g, "https://93.184.215.15/")
+                .unwrap_err()
+                .contains("not in --allow-net")
+        );
+        let e = check_url(&g, "https://10.0.0.5:8080/").unwrap_err();
+        assert!(
+            e.contains("private") && e.contains("--allow-private-net"),
+            "{e}"
+        );
+        let mut lab = g.clone();
+        lab.allow_private_net = true;
+        assert!(check_url(&lab, "https://10.0.0.5:8080/").is_ok());
         assert!(
             check_url(&g, "https://127.0.0.1/")
                 .unwrap_err()
-                .contains("IP-literal")
-        );
-        assert!(
-            check_url(&g, "https://[::1]/")
-                .unwrap_err()
-                .contains("IP-literal")
+                .contains("not in --allow-net")
         );
         assert!(check_url(&g, "file:///etc/passwd").is_err());
         assert!(
@@ -322,7 +377,7 @@ mod tests {
     #[test]
     fn methods_and_body_cap_refused_before_network() {
         let g = grants(&["api.example.com"]);
-        let a = agent(&g).unwrap();
+        let a = Client::new(&g).unwrap().agent();
         let far = Instant::now() + Duration::from_secs(5);
         let e = perform(
             &a,
@@ -361,8 +416,8 @@ mod tests {
 
     #[test]
     fn localhost_is_blocked_without_lab_flag() {
-        let g = grants(&["localhost"]);
-        let a = agent(&g).unwrap();
+        let g = grants(&["localhost:1"]);
+        let a = Client::new(&g).unwrap().agent();
         let e = perform(
             &a,
             &g,
