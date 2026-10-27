@@ -77,6 +77,8 @@ fn no_fetch_thread_outlives_the_run() {
         cpus: 0,
         timeout_ms: 1500,
         worker_path: worker.as_ptr(),
+        max_stdout_bytes: 0,
+        max_stderr_bytes: 0,
     };
     let path = CString::new(tool.to_str().unwrap()).unwrap();
     // The first bundle in a process starts the bundler's (rolldown's) global

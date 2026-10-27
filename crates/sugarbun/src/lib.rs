@@ -50,6 +50,10 @@ pub enum LimitKind {
     Timeout,
     Memory,
     Cpu,
+    /// The result on stdout was over the stdout cap (bytes).
+    Output {
+        limit: usize,
+    },
 }
 
 impl Error {
@@ -82,6 +86,10 @@ impl std::fmt::Display for Error {
             Error::Limit(LimitKind::Memory) => {
                 write!(f, "the run hit its memory limit and was killed")
             }
+            Error::Limit(LimitKind::Output { limit }) => write!(
+                f,
+                "the tool's result on stdout was over the {limit}-byte cap and the run was killed"
+            ),
             Error::Limit(LimitKind::Cpu) => {
                 write!(f, "the run hit its CPU-time limit and was killed")
             }

@@ -14,7 +14,7 @@
 /**
  * Bumped on any incompatible change to the structs or functions below.
  */
-#define SUGARBUN_ABI_VERSION 1
+#define SUGARBUN_ABI_VERSION 2
 
 #define SUGARBUN_OK 0
 
@@ -94,6 +94,17 @@ typedef struct {
    * `$SUGARBUN_CLI`, then `sugarbun` on PATH.
    */
   const char *worker_path;
+  /**
+   * A JSON result longer than this is a limit failure
+   * (`SUGARBUN_ERR_LIMIT`). Zero means the default, 1 MiB.
+   */
+  uint64_t max_stdout_bytes;
+  /**
+   * At most this much of the tool's stderr is kept in the error message;
+   * the middle of anything longer is replaced by a marker. Zero means the
+   * default, 1 MiB.
+   */
+  uint64_t max_stderr_bytes;
 } sugarbun_limits;
 
 /**
