@@ -165,8 +165,8 @@ int32_t sugarbun_run(const char *path,
                      char **error_out);
 
 /**
- * Prepare a `.sugar` artifact from a source entry (`npm ci`, bundle,
- * both Node checks). No sandbox.
+ * Prepare a `.sugar` artifact from a source entry (lockfile and install
+ * checks, confined bundle, both Node checks). No sandbox.
  */
 int32_t sugarbun_bundle(const char *entry_path, sugarbun_artifact **out, char **error_out);
 

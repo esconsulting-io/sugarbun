@@ -15,7 +15,7 @@ scripts/ci.sh                                      # everything CI runs: fmt, cl
 
 Isolated runs fail closed without `SUGARBUN_CGROUP`. `scripts/setup-cgroup.sh` creates `/sys/fs/cgroup/sugarbun` for your user (sudo once). With `--`, it runs the command from `/sys/fs/cgroup/sugarbun/host`, which is where a supervisor has to live.
 
-The npm tests need `npm` on `PATH`. They use `file:` dependencies, so they do not need the registry.
+The package tests do not need `npm`: sugarbun never runs a package manager, and the fixtures commit their `node_modules`.
 
 Python bindings:
 

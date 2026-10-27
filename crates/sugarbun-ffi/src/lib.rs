@@ -334,8 +334,8 @@ pub unsafe extern "C" fn sugarbun_run(
     })
 }
 
-/// Prepare a `.sugar` artifact from a source entry (`npm ci`, bundle,
-/// both Node checks). No sandbox.
+/// Prepare a `.sugar` artifact from a source entry (lockfile and install
+/// checks, confined bundle, both Node checks). No sandbox.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sugarbun_bundle(
     entry_path: *const c_char,
