@@ -2,7 +2,7 @@
 
 Each example is a sugarbun tool: a module whose default export is a function. Examples that need npm packages share a directory with one `package.json` and one `package-lock.json`.
 
-sugarbun does not install packages. Run `npm ci` in the example's directory yourself before you run or bundle it, and sugarbun bundles from the `node_modules` you installed. Every lockfile here pins registry tarballs with integrity hashes.
+SugarBun never runs npm. Run `npm ci --ignore-scripts` in the example's directory yourself before you run or bundle it. sugarbun bundles from the `node_modules` you installed, and it reads only inside the example's project root, which is the nearest `package.json` directory (`examples/agents/` for the JavaScript examples). Every lockfile here lists only registry tarballs with integrity hashes, which is all sugarbun accepts.
 
 Commands below run from the repository root, with a built `sugarbun` on `PATH` (`cargo build --release` puts it in `target/release/`). On Linux a run also needs a delegated cgroup; see [CONTRIBUTING.md](../CONTRIBUTING.md).
 
