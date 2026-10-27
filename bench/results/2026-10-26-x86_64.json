@@ -1,0 +1,238 @@
+{
+  "machine": {
+    "cpu": "Intel(R) Xeon(R) Processor",
+    "logical_cpus": 4,
+    "mem_total_gib": 15.6,
+    "kernel": "6.12.94+",
+    "os": "Ubuntu 24.04.5 LTS",
+    "javascriptcoregtk": "2.52.6",
+    "deno": "deno 2.9.8 (stable, release, x86_64-unknown-linux-gnu)",
+    "rustc": "rustc 1.99.1 (58cf8f9c3 2026-10-13)",
+    "python": "3.12.3",
+    "commit": "1c79371",
+    "virtualized": "kvm",
+    "date_utc": "2026-10-26T23:15:29Z"
+  },
+  "cases": {
+    "cold_start_hello_ts": {
+      "sugarbun": {
+        "n": 30,
+        "median_ms": 14.63,
+        "mean_ms": 15.68,
+        "p95_ms": 15.41,
+        "min_ms": 13.55,
+        "max_ms": 48.71,
+        "stdev_ms": 6.26,
+        "peak_rss_mib_median": 30.5,
+        "output": "\"hello from sugarbun\""
+      },
+      "deno": {
+        "n": 30,
+        "median_ms": 10.09,
+        "mean_ms": 10.25,
+        "p95_ms": 11.63,
+        "min_ms": 9.23,
+        "max_ms": 11.67,
+        "stdev_ms": 0.65,
+        "peak_rss_mib_median": 27.7,
+        "output": "\"hello from sugarbun\""
+      },
+      "deno_capped": {
+        "n": 30,
+        "median_ms": 10.76,
+        "mean_ms": 11.75,
+        "p95_ms": 18.46,
+        "min_ms": 10.35,
+        "max_ms": 21.46,
+        "stdev_ms": 2.68,
+        "peak_rss_mib_median": 27.6,
+        "output": "\"hello from sugarbun\""
+      }
+    },
+    "cold_start_hello_sugar": {
+      "sugarbun": {
+        "n": 30,
+        "median_ms": 12.81,
+        "mean_ms": 12.88,
+        "p95_ms": 13.54,
+        "min_ms": 12.35,
+        "max_ms": 14.19,
+        "stdev_ms": 0.4,
+        "peak_rss_mib_median": 30.4,
+        "output": "\"hello from sugarbun\""
+      },
+      "deno": {
+        "n": 30,
+        "median_ms": 10.11,
+        "mean_ms": 10.22,
+        "p95_ms": 11.02,
+        "min_ms": 9.53,
+        "max_ms": 11.69,
+        "stdev_ms": 0.51,
+        "peak_rss_mib_median": 27.7,
+        "output": "\"hello from sugarbun\""
+      },
+      "deno_capped": {
+        "n": 30,
+        "median_ms": 10.8,
+        "mean_ms": 11.88,
+        "p95_ms": 23.15,
+        "min_ms": 10.16,
+        "max_ms": 25.07,
+        "stdev_ms": 3.52,
+        "peak_rss_mib_median": 27.7,
+        "output": "\"hello from sugarbun\""
+      }
+    },
+    "eval_1_plus_1": {
+      "sugarbun": {
+        "n": 30,
+        "median_ms": 12.72,
+        "mean_ms": 13.53,
+        "p95_ms": 15.04,
+        "min_ms": 12.0,
+        "max_ms": 34.21,
+        "stdev_ms": 3.96,
+        "peak_rss_mib_median": 30.1,
+        "output": "2"
+      },
+      "deno": {
+        "n": 30,
+        "median_ms": 11.99,
+        "mean_ms": 12.08,
+        "p95_ms": 13.28,
+        "min_ms": 11.28,
+        "max_ms": 13.62,
+        "stdev_ms": 0.55,
+        "peak_rss_mib_median": 30.5,
+        "output": "2"
+      },
+      "deno_capped": {
+        "n": 30,
+        "median_ms": 13.09,
+        "mean_ms": 14.65,
+        "p95_ms": 19.36,
+        "min_ms": 11.96,
+        "max_ms": 40.47,
+        "stdev_ms": 5.29,
+        "peak_rss_mib_median": 30.3,
+        "output": "2"
+      }
+    },
+    "cpu_primes_2e6": {
+      "sugarbun": {
+        "n": 10,
+        "median_ms": 316.66,
+        "mean_ms": 319.79,
+        "p95_ms": 335.24,
+        "min_ms": 307.53,
+        "max_ms": 335.24,
+        "stdev_ms": 9.47,
+        "peak_rss_mib_median": 36.4,
+        "output": "148933"
+      },
+      "deno": {
+        "n": 10,
+        "median_ms": 295.25,
+        "mean_ms": 295.21,
+        "p95_ms": 298.65,
+        "min_ms": 292.05,
+        "max_ms": 298.65,
+        "stdev_ms": 2.09,
+        "peak_rss_mib_median": 33.4,
+        "output": "148933"
+      },
+      "deno_capped": {
+        "n": 10,
+        "median_ms": 319.15,
+        "mean_ms": 321.23,
+        "p95_ms": 347.66,
+        "min_ms": 309.24,
+        "max_ms": 347.66,
+        "stdev_ms": 10.51,
+        "peak_rss_mib_median": 33.2,
+        "output": "148933"
+      }
+    },
+    "json_20k_records_x20": {
+      "sugarbun": {
+        "n": 10,
+        "median_ms": 433.26,
+        "mean_ms": 437.32,
+        "p95_ms": 457.26,
+        "min_ms": 418.34,
+        "max_ms": 457.26,
+        "stdev_ms": 14.72,
+        "peak_rss_mib_median": 128.6,
+        "output": "{\"bytes\":69191200,\"check\":419000}"
+      },
+      "deno": {
+        "n": 10,
+        "median_ms": 446.17,
+        "mean_ms": 445.05,
+        "p95_ms": 464.15,
+        "min_ms": 432.82,
+        "max_ms": 464.15,
+        "stdev_ms": 9.6,
+        "peak_rss_mib_median": 165.5,
+        "output": "{\"bytes\":69191200,\"check\":419000}"
+      },
+      "deno_capped": {
+        "failed": "killed by SIGKILL (cgroup OOM)"
+      }
+    },
+    "fetch_round_trip": {
+      "sugarbun": {
+        "n": 30,
+        "median_ms": 79.91,
+        "mean_ms": 80.1,
+        "p95_ms": 92.48,
+        "min_ms": 71.56,
+        "max_ms": 95.95,
+        "stdev_ms": 6.24,
+        "peak_rss_mib_median": 32.5,
+        "output": "{\"status\":200,\"items\":3}"
+      },
+      "deno": {
+        "n": 30,
+        "median_ms": 79.92,
+        "mean_ms": 79.95,
+        "p95_ms": 82.31,
+        "min_ms": 76.68,
+        "max_ms": 84.3,
+        "stdev_ms": 1.38,
+        "peak_rss_mib_median": 35.4,
+        "output": "{\"status\":200,\"items\":3}"
+      },
+      "deno_capped": {
+        "n": 30,
+        "median_ms": 101.85,
+        "mean_ms": 103.1,
+        "p95_ms": 115.79,
+        "min_ms": 95.46,
+        "max_ms": 116.15,
+        "stdev_ms": 5.86,
+        "peak_rss_mib_median": 35.3,
+        "output": "{\"status\":200,\"items\":3}"
+      }
+    }
+  },
+  "memory": {
+    "hello": {
+      "worker_max_rss_mib_median": 30.4,
+      "cgroup_memory_peak_mib_median": 4.6
+    },
+    "cpu": {
+      "worker_max_rss_mib_median": 36.3,
+      "cgroup_memory_peak_mib_median": 6.1
+    },
+    "json": {
+      "worker_max_rss_mib_median": 136.7,
+      "cgroup_memory_peak_mib_median": 105.8
+    },
+    "fetch": {
+      "worker_max_rss_mib_median": 32.5,
+      "cgroup_memory_peak_mib_median": 5.1
+    }
+  }
+}

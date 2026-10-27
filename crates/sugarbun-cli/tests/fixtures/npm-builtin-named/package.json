@@ -1,0 +1,2 @@
+{ "name": "builtin-named-tool", "private": true,
+  "dependencies": { "events": "file:./vendor/events", "buffer": "file:./vendor/buffer" } }

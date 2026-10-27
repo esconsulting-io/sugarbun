@@ -1,0 +1,267 @@
+import asyncio
+import os
+import signal
+import subprocess
+import sys
+import textwrap
+import threading
+import time
+
+import pytest
+
+import sugarbun
+
+
+@pytest.fixture
+def tool(tmp_path):
+    def write(name, body):
+        p = tmp_path / name
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(textwrap.dedent(body))
+        return p
+
+    return write
+
+
+def test_run_returns_parsed_json(tool):
+    p = tool("hello.ts", """
+        export default function (a: { n: number }) {
+          console.log("a log line");
+          return { ok: true, n: a.n * 2 };
+        }
+    """)
+    r = sugarbun.run(p, args={"n": 21})
+    assert r.value == {"ok": True, "n": 42}
+    assert r.json == '{"ok":true,"n":42}'
+    assert "a log line" in r.stderr
+
+
+def test_grants_are_passed(tool, tmp_path, monkeypatch):
+    (tmp_path / "notes").mkdir()
+    (tmp_path / "notes" / "hello.txt").write_text("hi")
+    p = tool("t.ts", """
+        export default () => [sugarbun.env.get("PY_TOKEN"), sugarbun.env.get("HOME"), sugarbun.readText(%r)];
+    """ % str(tmp_path / "notes" / "hello.txt"))
+    monkeypatch.setenv("PY_TOKEN", "tok")
+    r = sugarbun.run(p, allow_env=["PY_TOKEN"], allow_read=[tmp_path / "notes"])
+    assert r.value == ["tok", None, "hi"]
+
+
+def test_guest_error(tool):
+    p = tool("t.js", "export default () => { throw new TypeError('nope'); }")
+    with pytest.raises(sugarbun.GuestError) as e:
+        sugarbun.run(p)
+    assert e.value.exit_code == 1
+    assert "TypeError: nope" in e.value.stderr
+
+
+def test_limit_error(tool):
+    p = tool("t.js", "export default () => { for (;;) {} }")
+    t = time.monotonic()
+    with pytest.raises(sugarbun.LimitError):
+        sugarbun.run(p, timeout_s=0.5)
+    assert time.monotonic() - t < 3
+
+
+def test_prepare_error(tool):
+    p = tool("t.ts", "import fs from 'node:fs';\nexport default () => fs;\n")
+    with pytest.raises(sugarbun.PrepareError) as e:
+        sugarbun.run(p)
+    assert "imports node:fs" in e.value.stderr
+
+
+def test_usage_error(tool):
+    p = tool("t.js", "export default () => 1")
+    with pytest.raises(sugarbun.UsageError):
+        sugarbun.run(p, allow_net=["*.example.com"])
+    with pytest.raises(TypeError):
+        sugarbun.run(p, allow_net="api.example.com")
+
+
+def test_bundle_then_run_sugar(tool, tmp_path):
+    p = tool("t.ts", "export default () => 'from sugar';")
+    a = sugarbun.bundle(p)
+    assert a.format == 1
+    assert a.engine_target == "javascriptcore"
+    assert len(a.hash) == 64
+    import hashlib
+    assert hashlib.sha256(a.bytes).hexdigest() == a.hash
+    out = tmp_path / "t.sugar"
+    a.write(out)
+    assert sugarbun.run(out).value == "from sugar"
+
+
+def test_missing_cli(tool, monkeypatch):
+    p = tool("t.js", "export default () => 1")
+    monkeypatch.delenv("SUGARBUN_CLI", raising=False)
+    monkeypatch.setenv("PATH", "/nonexistent")
+    if (os.path.dirname(sugarbun.__file__) and os.path.exists(os.path.join(os.path.dirname(sugarbun.__file__), "_bin", "sugarbun"))):
+        pytest.skip("this wheel bundles the CLI")
+    with pytest.raises(sugarbun.CliNotFoundError):
+        sugarbun.run(p)
+
+
+def test_no_cgroup_fails_closed(tool, monkeypatch):
+    p = tool("t.js", "export default () => 1")
+    monkeypatch.delenv("SUGARBUN_CGROUP")
+    with pytest.raises(sugarbun.SandboxError) as e:
+        sugarbun.run(p)
+    assert "SUGARBUN_CGROUP" in str(e.value)
+
+
+def test_gil_is_released_during_run(tool):
+    p = tool("t.js", "export default () => { const t = Date.now(); while (Date.now() - t < 400) {} return 1; }")
+    ticks = []
+    stop = threading.Event()
+
+    def tick():
+        while not stop.is_set():
+            ticks.append(1)
+            time.sleep(0.01)
+
+    th = threading.Thread(target=tick)
+    th.start()
+    assert sugarbun.run(p).value == 1
+    stop.set()
+    th.join()
+    assert len(ticks) > 10, "another Python thread should run while the tool runs"
+
+
+def test_keyboard_interrupt_kills_the_run(tool, tmp_path):
+    p = tool("t.js", "export default () => { for (;;) {} }")
+    script = tmp_path / "interrupt.py"
+    script.write_text(textwrap.dedent(f"""
+        import sugarbun, sys
+        try:
+            sugarbun.run({str(p)!r}, timeout_s=60)
+        except KeyboardInterrupt:
+            print("interrupted")
+            sys.exit(0)
+    """))
+    proc = subprocess.Popen([sys.executable, str(script)], stdout=subprocess.PIPE, text=True)
+    time.sleep(1.0)
+    proc.send_signal(signal.SIGINT)
+    out, _ = proc.communicate(timeout=10)
+    assert "interrupted" in out
+    time.sleep(0.2)
+    leftover = subprocess.run(["pgrep", "-f", "sugarbun --worker"], capture_output=True, text=True).stdout.split()
+    mine = [pid for pid in leftover if os.path.exists(f"/proc/{pid}") and open(f"/proc/{pid}/cmdline").read().startswith(os.environ["SUGARBUN_CLI"])]
+    assert not mine, f"worker survived the cancel: {mine}"
+
+
+def _workers():
+    out = subprocess.run(["pgrep", "-f", "sugarbun --worker"], capture_output=True, text=True).stdout
+    return set(out.split())
+
+
+@pytest.fixture(scope="module")
+def https_server(tmp_path_factory):
+    """bench/https_server.py on a free port, with its throwaway CA."""
+    import socket
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    port = s.getsockname()[1]
+    s.close()
+    certs = tmp_path_factory.mktemp("certs")
+    server = os.path.join(os.path.dirname(__file__), "..", "..", "..", "bench", "https_server.py")
+    proc = subprocess.Popen([sys.executable, server, "--cert", str(certs), "--port", str(port)], stdout=subprocess.PIPE, text=True)
+    proc.stdout.readline()
+    yield port, certs / "ca.pem"
+    proc.terminate()
+    proc.wait()
+
+
+def test_context_eval_runs_in_a_sandboxed_worker(monkeypatch):
+    monkeypatch.setenv("PY_CTX_TOKEN", "t")
+    ctx = sugarbun.Context(allow_env=["PY_CTX_TOKEN"], timeout_s=0.5)
+    assert ctx.eval("1 + 1") == 2
+    assert ctx.eval("Promise.resolve([sugarbun.env.get('PY_CTX_TOKEN'), sugarbun.env.get('HOME')])") == ["t", None]
+    # Nothing carries over: each eval is a fresh worker.
+    ctx.eval("globalThis.k = 1; 1")
+    assert ctx.eval("typeof k") == "undefined"
+    # The caps apply: a spin is killed instead of hanging the caller.
+    with pytest.raises(sugarbun.LimitError):
+        ctx.eval("for (;;) {}")
+    with pytest.raises(sugarbun.GuestError):
+        ctx.eval("throw new Error('nope')")
+
+
+def test_context_fetch_goes_through_the_parent(https_server):
+    port, ca = https_server
+    ctx = sugarbun.Context(allow_net=[f"localhost:{port}"], allow_private_net=True, ca_certs=[ca])
+    code = f"fetch('https://localhost:{port}/json').then(r => r.json())"
+    assert ctx.eval(code) == {"items": [1, 2, 3], "ok": True}
+    with pytest.raises(sugarbun.GuestError, match="not in --allow-net"):
+        sugarbun.Context(ca_certs=[ca]).eval(code)
+
+
+def test_run_with_ca_certs(tool, https_server):
+    port, ca = https_server
+    p = tool("t.ts", "export default async (a: { u: string }) => (await fetch(a.u)).status;")
+    r = sugarbun.run(p, args={"u": f"https://localhost:{port}/json"}, allow_net=[f"localhost:{port}"], allow_private_net=True, ca_certs=[ca])
+    assert r.value == 200
+
+
+def test_async_run_and_eval(tool):
+    p = tool("t.ts", "export default async (a: { n: number }) => a.n + 1;")
+
+    async def main():
+        r = await sugarbun.run_async(p, args={"n": 41})
+        actx = sugarbun.AsyncContext()
+        v = await actx.eval("Promise.resolve('async')")
+        r2 = await actx.run(p, args={"n": 1})
+        return r.value, v, r2.value
+
+    assert asyncio.run(main()) == (42, "async", 2)
+
+
+def test_async_fan_out_is_concurrent():
+    actx = sugarbun.AsyncContext()
+
+    async def main():
+        t = time.monotonic()
+        values = await asyncio.gather(*(actx.eval(f"new Promise(r => setTimeout(() => r({i}), 500))") for i in range(8)))
+        return values, time.monotonic() - t
+
+    values, elapsed = asyncio.run(main())
+    assert values == list(range(8))
+    assert elapsed < 8 * 0.5, f"8 evals of 0.5 s each took {elapsed:.2f} s; they did not overlap"
+
+
+def test_async_errors_map_to_exceptions(tool):
+    p = tool("t.ts", "import fs from 'node:fs';\nexport default () => fs;\n")
+    with pytest.raises(sugarbun.PrepareError):
+        asyncio.run(sugarbun.run_async(p))
+    with pytest.raises(sugarbun.LimitError):
+        asyncio.run(sugarbun.AsyncContext(timeout_s=0.3).eval("for(;;){}"))
+
+
+def test_cancelling_the_task_kills_the_worker():
+    before = _workers()
+    actx = sugarbun.AsyncContext(timeout_s=60)
+
+    async def main():
+        task = asyncio.ensure_future(actx.eval("for (;;) {}"))
+        await asyncio.sleep(1.0)
+        assert _workers() - before, "the worker should be running"
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    t = time.monotonic()
+    asyncio.run(main())
+    assert time.monotonic() - t < 5
+    time.sleep(0.2)
+    assert not (_workers() - before), "the worker survived cancellation"
+
+
+def test_wait_for_timeout_cancels_too():
+    before = _workers()
+
+    async def main():
+        with pytest.raises(asyncio.TimeoutError):
+            await asyncio.wait_for(sugarbun.AsyncContext(timeout_s=60).eval("for (;;) {}"), 0.8)
+
+    asyncio.run(main())
+    time.sleep(0.2)
+    assert not (_workers() - before)

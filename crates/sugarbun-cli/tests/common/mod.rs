@@ -1,0 +1,288 @@
+#![allow(dead_code)]
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpListener;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Once};
+use std::time::{Duration, Instant};
+
+pub const BIN: &str = env!("CARGO_BIN_EXE_sugarbun");
+
+pub struct Run {
+    pub code: i32,
+    pub stdout: String,
+    pub stderr: String,
+    pub elapsed: Duration,
+}
+
+impl Run {
+    pub fn ok(&self) -> &str {
+        assert_eq!(
+            self.code, 0,
+            "expected success\nstdout: {}\nstderr: {}",
+            self.stdout, self.stderr
+        );
+        &self.stdout
+    }
+    pub fn json(&self) -> serde_json::Value {
+        serde_json::from_str(self.ok())
+            .unwrap_or_else(|e| panic!("stdout is not JSON ({e}): {:?}", self.stdout))
+    }
+    pub fn fails_with(&self, code: i32, needle: &str) {
+        assert_eq!(
+            self.code, code,
+            "exit code\nstdout: {}\nstderr: {}",
+            self.stdout, self.stderr
+        );
+        assert!(
+            self.stdout.is_empty(),
+            "stdout must be empty on failure, got {:?}",
+            self.stdout
+        );
+        assert!(
+            self.stderr.contains(needle),
+            "stderr should mention {needle:?}, got:\n{}",
+            self.stderr
+        );
+    }
+}
+
+/// Isolated runs need a delegated cgroup on Linux. CI and the VM provide one
+/// with `scripts/setup-cgroup.sh -- cargo test`.
+pub fn require_cgroup() {
+    if !cfg!(target_os = "linux") {
+        return;
+    }
+    static CHECK: Once = Once::new();
+    CHECK.call_once(|| {
+        if std::env::var_os("SUGARBUN_CGROUP").is_none() {
+            panic!("SUGARBUN_CGROUP is not set. Run the tests with: scripts/setup-cgroup.sh -- cargo test");
+        }
+    });
+}
+
+pub fn sugarbun(args: &[&str], cwd: &Path, env: &[(&str, &str)]) -> Run {
+    require_cgroup();
+    let mut cmd = Command::new(BIN);
+    cmd.args(args).current_dir(cwd);
+    for (k, v) in env {
+        cmd.env(k, v);
+    }
+    let t = Instant::now();
+    let out: Output = cmd.output().expect("spawn sugarbun");
+    Run {
+        code: out.status.code().unwrap_or(-1),
+        stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+        elapsed: t.elapsed(),
+    }
+}
+
+pub struct Tool {
+    pub dir: tempfile::TempDir,
+}
+
+impl Tool {
+    pub fn new() -> Self {
+        Tool {
+            dir: tempfile::tempdir().unwrap(),
+        }
+    }
+    pub fn path(&self) -> PathBuf {
+        self.dir.path().canonicalize().unwrap()
+    }
+    pub fn file(&self, name: &str, body: &str) -> &Self {
+        let p = self.dir.path().join(name);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, body).unwrap();
+        self
+    }
+    pub fn run(&self, args: &[&str]) -> Run {
+        sugarbun(args, self.dir.path(), &[])
+    }
+    pub fn run_env(&self, args: &[&str], env: &[(&str, &str)]) -> Run {
+        sugarbun(args, self.dir.path(), env)
+    }
+}
+
+pub fn fixture(name: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures")
+        .join(name)
+}
+
+/// A local HTTPS server on 127.0.0.1 for `localhost`, signed by a throwaway
+/// CA. Pass `ca_file` to the parent with `--ca-cert`.
+pub struct TlsServer {
+    pub port: u16,
+    pub ca_file: PathBuf,
+    /// Connections on `/trickle` whose client went away mid-body.
+    pub broken: Arc<AtomicUsize>,
+    _dir: tempfile::TempDir,
+}
+
+impl TlsServer {
+    pub fn url(&self, path: &str) -> String {
+        format!("https://localhost:{}{path}", self.port)
+    }
+
+    /// `--ca-cert` for this server's CA.
+    pub fn ca_flag(&self) -> String {
+        format!("--ca-cert={}", self.ca_file.display())
+    }
+
+    /// Grants for a run against this server: the exact port, the lab flag
+    /// (it is on loopback), and its CA.
+    pub fn lab(&self) -> Vec<String> {
+        vec![
+            format!("--allow-net=localhost:{}", self.port),
+            "--allow-private-net".into(),
+            self.ca_flag(),
+        ]
+    }
+}
+
+pub fn tls_server() -> TlsServer {
+    use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair};
+    let ca_key = KeyPair::generate().unwrap();
+    let mut ca_params = CertificateParams::new(Vec::<String>::new()).unwrap();
+    ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+    let issuer = Issuer::new(ca_params, ca_key);
+    let leaf_key = KeyPair::generate().unwrap();
+    let leaf = CertificateParams::new(vec!["localhost".to_string()])
+        .unwrap()
+        .signed_by(&leaf_key, &issuer)
+        .unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
+    let ca_file = dir.path().join("ca.pem");
+    std::fs::write(&ca_file, ca_cert.pem()).unwrap();
+
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let config = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![leaf.der().clone()],
+            rustls::pki_types::PrivateKeyDer::Pkcs8(leaf_key.serialize_der().into()),
+        )
+        .unwrap();
+    let config = Arc::new(config);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let broken = Arc::new(AtomicUsize::new(0));
+    let b = broken.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let config = config.clone();
+            let b = b.clone();
+            std::thread::spawn(move || {
+                let conn = rustls::ServerConnection::new(config).unwrap();
+                let mut tls = rustls::StreamOwned::new(conn, stream);
+                let _ = serve_one(&mut tls, port, &b);
+            });
+        }
+    });
+    TlsServer {
+        port,
+        ca_file,
+        broken,
+        _dir: dir,
+    }
+}
+
+fn serve_one<S: Read + Write>(s: &mut S, port: u16, broken: &AtomicUsize) -> std::io::Result<()> {
+    let mut reader = BufReader::new(&mut *s);
+    let mut line = String::new();
+    reader.read_line(&mut line)?;
+    let mut parts = line.split_whitespace();
+    let method = parts.next().unwrap_or("").to_string();
+    let target = parts.next().unwrap_or("/").to_string();
+    let mut headers = Vec::new();
+    let mut len = 0usize;
+    loop {
+        let mut h = String::new();
+        reader.read_line(&mut h)?;
+        let h = h.trim_end().to_string();
+        if h.is_empty() {
+            break;
+        }
+        if let Some((k, v)) = h.split_once(':') {
+            if k.eq_ignore_ascii_case("content-length") {
+                len = v.trim().parse().unwrap_or(0);
+            }
+            headers.push((k.trim().to_ascii_lowercase(), v.trim().to_string()));
+        }
+    }
+    let mut body = vec![0u8; len];
+    reader.read_exact(&mut body)?;
+    drop(reader);
+    let (path, query) = target.split_once('?').unwrap_or((&target, ""));
+    let q = |k: &str| {
+        query
+            .split('&')
+            .find_map(|kv| kv.strip_prefix(&format!("{k}=")))
+            .map(str::to_string)
+    };
+    let (status, extra, payload): (u16, Vec<(String, String)>, Vec<u8>) = match path {
+        "/json" => (200, vec![], br#"{"items":[1,2,3],"ok":true}"#.to_vec()),
+        "/echo" => {
+            let v = serde_json::json!({
+                "method": method,
+                "headers": headers.iter().cloned().collect::<std::collections::BTreeMap<_, _>>(),
+                "body": String::from_utf8_lossy(&body),
+            });
+            (200, vec![], v.to_string().into_bytes())
+        }
+        "/redirect" => {
+            let to = q("to").unwrap_or_else(|| "/json".into());
+            let to = to
+                .replace("%3A", ":")
+                .replace("%2F", "/")
+                .replace("PORT", &port.to_string());
+            (302, vec![("location".into(), to)], vec![])
+        }
+        "/loop" => (302, vec![("location".into(), "/loop".into())], vec![]),
+        "/big" => (200, vec![], vec![b'x'; 2 * 1024 * 1024]),
+        "/stats" => (
+            200,
+            vec![],
+            format!("{{\"broken\":{}}}", broken.load(Ordering::SeqCst)).into_bytes(),
+        ),
+        "/trickle" => {
+            // 100 KB at 100 bytes per 20 ms: about 20 s unless the client leaves.
+            let head = "HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ncontent-length: 100000\r\nconnection: close\r\n\r\n";
+            s.write_all(head.as_bytes())?;
+            s.flush()?;
+            for _ in 0..1000 {
+                std::thread::sleep(Duration::from_millis(20));
+                if s.write_all(&[b'x'; 100]).and_then(|_| s.flush()).is_err() {
+                    broken.fetch_add(1, Ordering::SeqCst);
+                    return Ok(());
+                }
+            }
+            return Ok(());
+        }
+        "/slow" => {
+            let ms: u64 = q("ms").and_then(|m| m.parse().ok()).unwrap_or(1000);
+            std::thread::sleep(Duration::from_millis(ms));
+            (200, vec![], b"\"slow\"".to_vec())
+        }
+        _ => (404, vec![], b"{}".to_vec()),
+    };
+    let mut resp = format!(
+        "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n",
+        payload.len()
+    );
+    for (k, v) in extra {
+        resp.push_str(&format!("{k}: {v}\r\n"));
+    }
+    resp.push_str("\r\n");
+    s.write_all(resp.as_bytes())?;
+    s.write_all(&payload)?;
+    s.flush()
+}

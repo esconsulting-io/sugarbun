@@ -1,0 +1,592 @@
+//! The parent process of a run.
+//!
+//! The parent never creates a JavaScriptCore context. It:
+//!
+//! 1. creates a socketpair and (Linux) a cgroup leaf,
+//! 2. forks; the child joins its own process group, moves itself into the
+//!    cgroup leaf (Linux) or applies rlimits (macOS), puts the channel on
+//!    descriptor 3, and execs the same binary as `--worker` with an empty
+//!    environment,
+//! 3. sends the script in the first frame, then serves `fetch` frames,
+//! 4. waits with the deadline and sends `SIGKILL` to the process group when
+//!    it passes, closing the channel so in-flight requests are abandoned.
+//!
+//! A partial stdout from a killed or failed worker is never a result.
+
+use std::collections::HashMap;
+use std::io::{self, Read, Write};
+use std::os::fd::AsRawFd;
+use std::os::unix::net::UnixStream;
+use std::os::unix::process::CommandExt;
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+#[cfg(target_os = "macos")]
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use crate::permissions::{Grants, Limits};
+use crate::prepare::Diagnostic;
+use crate::protocol::{
+    self, FrameError, Init, MAX_IN_FLIGHT, MAX_WORKER_FRAME, Mode, ParentMsg, WORKER_FD, WorkerMsg,
+};
+use crate::{Error, LimitKind, Result, net, worker};
+
+/// Process groups of the workers this process is supervising right now.
+static ACTIVE: Mutex<Vec<libc::pid_t>> = Mutex::new(Vec::new());
+
+/// Kill every worker this process is supervising (`SIGKILL` to each process
+/// group). Each `execute` still reaps its worker and removes its cgroup
+/// leaf. The CLI calls this from its signal thread on SIGTERM / SIGINT.
+/// Returns how many workers were running.
+pub fn kill_active_workers() -> usize {
+    let active = ACTIVE.lock().unwrap();
+    for pid in active.iter() {
+        unsafe { libc::kill(-pid, libc::SIGKILL) };
+    }
+    active.len()
+}
+
+/// Error codes from the pre-exec hook carry their step in the thousands.
+const STEP: i32 = 10_000;
+
+/// What the worker evaluates.
+#[derive(Debug, Clone)]
+pub struct Script {
+    pub mode: Mode,
+    pub code: String,
+    pub source_url: String,
+    pub source_map: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum StderrMode {
+    /// The worker's stderr is the caller's stderr. The CLI uses this.
+    #[default]
+    Inherit,
+    /// Collect it into [`RunOutput::stderr`] (and into the error message).
+    Capture,
+}
+
+pub type DiagnosticSink = Arc<dyn Fn(&Diagnostic) + Send + Sync>;
+
+#[derive(Clone)]
+pub struct RunConfig {
+    /// The sugarbun binary to exec as the worker. Defaults to
+    /// `SUGARBUN_CLI`, then the current executable.
+    pub worker_exe: Option<PathBuf>,
+    pub stderr: StderrMode,
+    /// Receives warnings (and errors) from the Node built-in checks.
+    pub on_diagnostic: DiagnosticSink,
+}
+
+impl Default for RunConfig {
+    fn default() -> Self {
+        RunConfig {
+            worker_exe: None,
+            stderr: StderrMode::Inherit,
+            on_diagnostic: Arc::new(|d| eprintln!("{d}")),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct RunStats {
+    /// Fork to reap.
+    pub wall: Duration,
+    /// Peak resident set of the worker process, from `wait4`.
+    pub worker_max_rss_bytes: u64,
+    /// `memory.peak` of the worker's cgroup leaf (Linux).
+    pub cgroup_memory_peak_bytes: Option<u64>,
+}
+
+#[derive(Debug, Clone)]
+pub struct RunOutput {
+    /// `JSON.stringify` of the return value, exactly what goes on stdout.
+    pub value_json: String,
+    /// The worker's stderr when [`StderrMode::Capture`] was used.
+    pub stderr: Vec<u8>,
+    pub stats: RunStats,
+}
+
+fn worker_exe(config: &RunConfig) -> Result<PathBuf> {
+    if let Some(p) = &config.worker_exe {
+        return Ok(p.clone());
+    }
+    if let Some(p) = std::env::var_os("SUGARBUN_CLI") {
+        return Ok(PathBuf::from(p));
+    }
+    std::env::current_exe()
+        .map_err(|e| Error::Sandbox(format!("locating the sugarbun binary: {e}")))
+}
+
+/// Writes that never raise `SIGPIPE`: a killed worker must not take the
+/// parent with it.
+struct Channel(UnixStream);
+
+impl Write for Channel {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        #[cfg(target_os = "linux")]
+        let flags = libc::MSG_NOSIGNAL;
+        #[cfg(not(target_os = "linux"))]
+        let flags = 0;
+        let n = unsafe { libc::send(self.0.as_raw_fd(), buf.as_ptr().cast(), buf.len(), flags) };
+        if n < 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(n as usize)
+        }
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn channel_pair() -> Result<(UnixStream, UnixStream)> {
+    let (a, b) = UnixStream::pair().map_err(|e| Error::Sandbox(format!("socketpair: {e}")))?;
+    #[cfg(target_os = "macos")]
+    for s in [&a, &b] {
+        let one: libc::c_int = 1;
+        unsafe {
+            libc::setsockopt(
+                s.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_NOSIGPIPE,
+                (&one as *const libc::c_int).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+        }
+    }
+    Ok((a, b))
+}
+
+pub fn execute(
+    script: Script,
+    grants: &Grants,
+    limits: &Limits,
+    args_json: Option<&str>,
+    config: &RunConfig,
+) -> Result<RunOutput> {
+    if let Some(a) = args_json {
+        serde_json::from_str::<serde::de::IgnoredAny>(a)
+            .map_err(|e| Error::Usage(format!("--args is not valid JSON: {e}")))?;
+    }
+    if limits.memory_mb == 0 || limits.cpus == 0 || limits.timeout.is_zero() {
+        return Err(Error::Usage("limits must be positive".into()));
+    }
+    let prefixes = grants.canonical_read_prefixes()?;
+    let env = grants
+        .env_names
+        .iter()
+        .map(|n| (n.clone(), std::env::var(n).ok()))
+        .collect();
+    let init = Init {
+        mode: script.mode,
+        code: script.code,
+        source_url: script.source_url,
+        source_map: script.source_map,
+        args: args_json.map(str::to_string),
+        env,
+        read_prefixes: prefixes
+            .iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect(),
+    };
+    let client = net::Client::new(grants).map_err(Error::Usage)?;
+    let exe = worker_exe(config)?;
+
+    let (parent_sock, child_sock) = channel_pair()?;
+
+    #[cfg(target_os = "linux")]
+    let leaf = crate::cgroup::Leaf::create(limits)?;
+
+    let child_fd = child_sock.as_raw_fd();
+    let mut cmd = Command::new(&exe);
+    cmd.arg("--worker")
+        .env_clear()
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(match config.stderr {
+            StderrMode::Inherit => Stdio::inherit(),
+            StderrMode::Capture => Stdio::piped(),
+        })
+        .process_group(0);
+
+    #[cfg(target_os = "linux")]
+    let procs = leaf.procs.clone();
+    #[cfg(target_os = "linux")]
+    let parent_pid = unsafe { libc::getpid() };
+    #[cfg(target_os = "macos")]
+    let (mem_bytes, cpu_secs) = (
+        limits.memory_mb.saturating_mul(1024 * 1024),
+        limits.timeout.as_secs().max(1) + 1,
+    );
+
+    // SAFETY: only async-signal-safe calls between fork and exec. A failing
+    // step reports `step * STEP + errno` so the parent can say which one.
+    unsafe {
+        cmd.pre_exec(move || {
+            let fail = |step: i32| {
+                io::Error::from_raw_os_error(
+                    step * STEP + io::Error::last_os_error().raw_os_error().unwrap_or(0),
+                )
+            };
+            if child_fd == WORKER_FD {
+                if libc::fcntl(child_fd, libc::F_SETFD, 0) < 0 {
+                    return Err(fail(1));
+                }
+            } else if libc::dup2(child_fd, WORKER_FD) < 0 {
+                return Err(fail(1));
+            }
+            let zero = libc::rlimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            };
+            libc::setrlimit(libc::RLIMIT_CORE, &zero);
+            #[cfg(target_os = "linux")]
+            {
+                // A supervisor that is killed (a cancelled Python run, say)
+                // takes the worker with it.
+                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0
+                    || libc::getppid() != parent_pid
+                {
+                    return Err(fail(2));
+                }
+                let fd = libc::open(procs.as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC);
+                if fd < 0 {
+                    return Err(fail(3));
+                }
+                let n = libc::write(fd, b"0\n".as_ptr().cast(), 2);
+                let err = fail(3);
+                libc::close(fd);
+                if n != 2 {
+                    return Err(err);
+                }
+            }
+            // macOS rejects RLIMIT_AS (EINVAL) because a process already
+            // maps far more address space than any useful cap; memory is
+            // watched from the parent instead (see `watch_memory`).
+            #[cfg(target_os = "macos")]
+            {
+                let cpu = libc::rlimit {
+                    rlim_cur: cpu_secs,
+                    rlim_max: cpu_secs + 1,
+                };
+                if libc::setrlimit(libc::RLIMIT_CPU, &cpu) != 0 {
+                    return Err(fail(4));
+                }
+            }
+            Ok(())
+        });
+    }
+
+    let started = Instant::now();
+    let deadline = started + limits.timeout;
+    let mut child = cmd.spawn().map_err(|e| {
+        let e = match e.raw_os_error() {
+            Some(code) if code >= STEP => {
+                let step = match code / STEP {
+                    1 => "putting the channel on fd 3",
+                    2 => "PR_SET_PDEATHSIG",
+                    3 => "joining the cgroup leaf",
+                    4 => "setrlimit(RLIMIT_CPU)",
+                    _ => "worker setup",
+                };
+                let inner = io::Error::from_raw_os_error(code % STEP);
+                io::Error::new(inner.kind(), format!("{step}: {inner}"))
+            }
+            _ => e,
+        };
+        #[cfg(target_os = "linux")]
+        if e.kind() == io::ErrorKind::PermissionDenied {
+            return Error::Sandbox(format!(
+                "the worker could not join {}: {e}. The supervisor has to run inside the delegated \
+                 cgroup tree, in a sibling of the worker leaves (see scripts/setup-cgroup.sh)",
+                leaf.path().display()
+            ));
+        }
+        Error::Sandbox(format!("starting the worker ({}): {e}", exe.display()))
+    })?;
+    drop(child_sock);
+    let pid = child.id() as libc::pid_t;
+    ACTIVE.lock().unwrap().push(pid);
+
+    let mut stdout = child.stdout.take().expect("stdout is piped");
+    let stdout_thread = thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stdout.read_to_end(&mut buf);
+        buf
+    });
+    let stderr_thread = child.stderr.take().map(|mut e| {
+        thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = e.read_to_end(&mut buf);
+            buf
+        })
+    });
+
+    let proxy_sock = parent_sock
+        .try_clone()
+        .map_err(|e| Error::Sandbox(e.to_string()))?;
+    let proxy_grants = grants.clone();
+    let proxy_thread =
+        thread::spawn(move || serve(proxy_sock, init, proxy_grants, client, deadline));
+
+    #[cfg(target_os = "macos")]
+    let (mem_exceeded, watch_done) = (
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicBool::new(false)),
+    );
+    #[cfg(target_os = "macos")]
+    let watchdog = {
+        let (exceeded, done) = (mem_exceeded.clone(), watch_done.clone());
+        thread::spawn(move || watch_memory(pid, mem_bytes, &exceeded, &done))
+    };
+
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        loop {
+            // Wait without reaping, so the pid (and its process group) stay
+            // ours until the main thread has sent any kill.
+            let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+            let r = unsafe {
+                libc::waitid(
+                    libc::P_PID,
+                    pid as libc::id_t,
+                    &mut info,
+                    libc::WEXITED | libc::WNOWAIT,
+                )
+            };
+            if r == 0 || io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+                break;
+            }
+        }
+        let _ = tx.send(());
+    });
+
+    let timed_out = matches!(
+        rx.recv_timeout(deadline.saturating_duration_since(Instant::now())),
+        Err(mpsc::RecvTimeoutError::Timeout)
+    );
+    // Kill the whole group. On a normal exit this only sweeps up stragglers.
+    unsafe { libc::kill(-pid, libc::SIGKILL) };
+    #[cfg(target_os = "macos")]
+    {
+        watch_done.store(true, Ordering::SeqCst);
+        let _ = watchdog.join();
+    }
+
+    let mut status: libc::c_int = 0;
+    let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
+    loop {
+        let r = unsafe { libc::wait4(pid, &mut status, 0, &mut usage) };
+        if r == pid || io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+            break;
+        }
+    }
+    let wall = started.elapsed();
+    ACTIVE.lock().unwrap().retain(|p| *p != pid);
+    let _ = parent_sock.shutdown(std::net::Shutdown::Both);
+    // `child` is reaped already; dropping it does not wait again.
+    std::mem::forget(child);
+
+    let out = stdout_thread.join().unwrap_or_default();
+    let err_bytes = stderr_thread
+        .map(|t| t.join().unwrap_or_default())
+        .unwrap_or_default();
+    let _ = proxy_thread.join();
+
+    #[cfg(target_os = "linux")]
+    let leaf_stats = leaf.stats();
+    #[cfg(target_os = "linux")]
+    drop(leaf);
+
+    #[cfg(target_os = "linux")]
+    let rss_unit = 1024u64;
+    #[cfg(not(target_os = "linux"))]
+    let rss_unit = 1u64;
+    let stats = RunStats {
+        wall,
+        worker_max_rss_bytes: (usage.ru_maxrss.max(0) as u64) * rss_unit,
+        #[cfg(target_os = "linux")]
+        cgroup_memory_peak_bytes: leaf_stats.memory_peak,
+        #[cfg(not(target_os = "linux"))]
+        cgroup_memory_peak_bytes: None,
+    };
+
+    if timed_out {
+        return Err(Error::Limit(LimitKind::Timeout));
+    }
+    #[cfg(target_os = "linux")]
+    if leaf_stats.oom_kills > 0 {
+        return Err(Error::Limit(LimitKind::Memory));
+    }
+    #[cfg(target_os = "macos")]
+    if mem_exceeded.load(Ordering::SeqCst) {
+        return Err(Error::Limit(LimitKind::Memory));
+    }
+    let captured = || String::from_utf8_lossy(&err_bytes).trim().to_string();
+    if libc::WIFSIGNALED(status) {
+        let sig = libc::WTERMSIG(status);
+        if sig == libc::SIGXCPU {
+            return Err(Error::Limit(LimitKind::Cpu));
+        }
+        return Err(Error::Guest(format!("the worker died from signal {sig}")));
+    }
+    match libc::WEXITSTATUS(status) {
+        worker::EXIT_OK => {
+            if serde_json::from_slice::<serde::de::IgnoredAny>(&out).is_err() {
+                return Err(Error::Sandbox(
+                    "the worker exited 0 without a complete JSON value".into(),
+                ));
+            }
+            let value_json = String::from_utf8(out)
+                .map_err(|_| Error::Sandbox("worker output is not UTF-8".into()))?;
+            Ok(RunOutput {
+                value_json,
+                stderr: err_bytes,
+                stats,
+            })
+        }
+        worker::EXIT_GUEST => Err(Error::Guest(match config.stderr {
+            StderrMode::Capture => captured(),
+            StderrMode::Inherit => "the tool failed".into(),
+        })),
+        worker::EXIT_INTERNAL => Err(Error::Sandbox(match config.stderr {
+            StderrMode::Capture => captured(),
+            StderrMode::Inherit => "the worker hit an internal error".into(),
+        })),
+        code => Err(Error::Sandbox(format!(
+            "the worker exited with status {code}"
+        ))),
+    }
+}
+
+/// macOS memory cap: poll the worker's physical footprint and kill its
+/// process group when it passes the cap. Coarser than a cgroup: a fast
+/// allocation can overshoot between polls.
+#[cfg(target_os = "macos")]
+fn watch_memory(pid: libc::pid_t, cap: u64, exceeded: &AtomicBool, done: &AtomicBool) {
+    while !done.load(Ordering::SeqCst) {
+        let mut info: libc::rusage_info_v2 = unsafe { std::mem::zeroed() };
+        let r = unsafe {
+            libc::proc_pid_rusage(
+                pid,
+                libc::RUSAGE_INFO_V2,
+                (&mut info as *mut libc::rusage_info_v2).cast(),
+            )
+        };
+        if r != 0 {
+            return;
+        }
+        if info.ri_phys_footprint > cap {
+            exceeded.store(true, Ordering::SeqCst);
+            unsafe { libc::kill(-pid, libc::SIGKILL) };
+            return;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Send the script, then answer `fetch` frames until the worker goes away.
+fn serve(sock: UnixStream, init: Init, grants: Grants, client: net::Client, deadline: Instant) {
+    let Ok(write_half) = sock.try_clone() else {
+        return;
+    };
+    let writer = Arc::new(Mutex::new(Channel(write_half)));
+    if protocol::write_frame(&mut *writer.lock().unwrap(), &init, &[]).is_err() {
+        return;
+    }
+    drop(init);
+    let mut reader = sock;
+    // In-flight requests by id. Removing an entry and shutting its agent
+    // down is how a request is aborted; the request thread then answers
+    // nothing because its entry is gone.
+    let live: Arc<Mutex<HashMap<u32, ureq::Agent>>> = Arc::new(Mutex::new(HashMap::new()));
+    let abort_all = |live: &Mutex<HashMap<u32, ureq::Agent>>| {
+        for (_, agent) in live.lock().unwrap().drain() {
+            agent.shutdown();
+        }
+    };
+    let grants = Arc::new(grants);
+    loop {
+        let frame: std::result::Result<Option<(WorkerMsg, Vec<u8>)>, FrameError> =
+            protocol::read_frame(&mut reader, MAX_WORKER_FRAME);
+        match frame {
+            Ok(Some((WorkerMsg::Abort { id }, _))) => {
+                if let Some(agent) = live.lock().unwrap().remove(&id) {
+                    agent.shutdown();
+                }
+            }
+            Ok(Some((
+                WorkerMsg::Fetch {
+                    id,
+                    method,
+                    url,
+                    headers,
+                },
+                body,
+            ))) => {
+                let agent = client.agent();
+                {
+                    let mut l = live.lock().unwrap();
+                    if l.len() >= MAX_IN_FLIGHT {
+                        drop(l);
+                        let msg = ParentMsg::Error {
+                            id,
+                            message: format!(
+                                "at most {MAX_IN_FLIGHT} fetch calls may be in flight"
+                            ),
+                        };
+                        let _ = protocol::write_frame(&mut *writer.lock().unwrap(), &msg, &[]);
+                        continue;
+                    }
+                    l.insert(id, agent.clone());
+                }
+                let (writer, live, grants) = (writer.clone(), live.clone(), grants.clone());
+                thread::spawn(move || {
+                    let res =
+                        net::perform(&agent, &grants, &method, &url, &headers, body, deadline);
+                    // Aborted (or the worker is gone): no answer.
+                    if live.lock().unwrap().remove(&id).is_none() {
+                        return;
+                    }
+                    // Past the deadline the worker is about to be killed. An
+                    // answer now would only let it finish a run that is over.
+                    if Instant::now() >= deadline {
+                        return;
+                    }
+                    let mut w = writer.lock().unwrap();
+                    let _ = match res {
+                        Ok(r) => protocol::write_frame(
+                            &mut *w,
+                            &ParentMsg::Response {
+                                id,
+                                status: r.status,
+                                status_text: r.status_text,
+                                url: r.url,
+                                redirected: r.redirected,
+                                headers: r.headers,
+                            },
+                            &r.body,
+                        ),
+                        Err(message) => {
+                            protocol::write_frame(&mut *w, &ParentMsg::Error { id, message }, &[])
+                        }
+                    };
+                });
+            }
+            Ok(None) | Err(FrameError::Io(_)) => {
+                abort_all(&live);
+                return;
+            }
+            Err(FrameError::TooLarge(_) | FrameError::Malformed(_)) => {
+                // Hostile or broken input. Stop serving this worker.
+                abort_all(&live);
+                let _ = reader.shutdown(std::net::Shutdown::Both);
+                return;
+            }
+        }
+    }
+}

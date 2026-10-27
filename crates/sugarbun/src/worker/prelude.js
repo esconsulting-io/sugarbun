@@ -1,0 +1,1007 @@
+// sugarbun worker prelude. Evaluated once per worker before the tool.
+// Receives the Rust host object and returns the entry points the worker
+// calls. The host object is not reachable from guest code afterwards.
+(function (host) {
+  "use strict";
+
+  const G = globalThis;
+  const define = (obj, name, value) =>
+    Object.defineProperty(obj, name, { value, writable: true, configurable: true, enumerable: false });
+
+  // ---------------------------------------------------------------- errors
+
+  class DOMException extends Error {
+    constructor(message = "", name = "Error") {
+      super(message);
+      define(this, "name", String(name));
+    }
+  }
+
+  const NATIVE = { TypeError, RangeError, SyntaxError };
+  const DOM_NAMES = new Set([
+    "NotSupportedError", "OperationError", "DataError", "InvalidAccessError",
+    "QuotaExceededError", "TypeMismatchError", "SyntaxError",
+    "InvalidCharacterError", "DataCloneError", "AbortError", "TimeoutError",
+  ]);
+
+  // The GLib backend throws plain Error objects carrying a name. Give them
+  // their real constructor so `instanceof` works the same on both backends.
+  function retype(e) {
+    if (!(e instanceof Error) || Object.getPrototypeOf(e) !== Error.prototype) return e;
+    if (e.name.startsWith("DOM:")) return new DOMException(e.message, e.name.slice(4));
+    const C = NATIVE[e.name];
+    if (C) return new C(e.message);
+    if (DOM_NAMES.has(e.name)) return new DOMException(e.message, e.name);
+    return e;
+  }
+
+  const H = {};
+  for (const k of Object.keys(host)) {
+    const f = host[k];
+    H[k] = function (...args) {
+      try {
+        return f(...args);
+      } catch (e) {
+        throw retype(e);
+      }
+    };
+  }
+
+  const domError = (name, message) => new DOMException(message, name);
+
+  // ---------------------------------------------------------------- bytes
+
+  function toU8(x, what = "argument") {
+    if (x instanceof ArrayBuffer) return new Uint8Array(x).slice();
+    if (ArrayBuffer.isView(x)) return new Uint8Array(x.buffer, x.byteOffset, x.byteLength).slice();
+    throw new TypeError(`${what} is not an ArrayBuffer or ArrayBufferView`);
+  }
+
+  const toArrayBuffer = (u8) => (u8.byteOffset === 0 && u8.byteLength === u8.buffer.byteLength
+    ? u8.buffer
+    : u8.buffer.slice(u8.byteOffset, u8.byteOffset + u8.byteLength));
+
+  // ---------------------------------------------------------------- console
+
+  function inspect(v, depth, seen) {
+    const t = typeof v;
+    if (t === "string") return depth === 0 ? v : JSON.stringify(v);
+    if (t === "number" || t === "boolean" || v === undefined || v === null) return String(v);
+    if (t === "bigint") return `${v}n`;
+    if (t === "symbol") return v.toString();
+    if (t === "function") return `[Function${v.name ? ": " + v.name : " (anonymous)"}]`;
+    if (v instanceof Error) return v.stack ? `${v.name}: ${v.message}\n${v.stack}` : `${v.name}: ${v.message}`;
+    if (seen.has(v)) return "[Circular]";
+    if (depth > 3) return Array.isArray(v) ? "[Array]" : "[Object]";
+    seen.add(v);
+    try {
+      if (ArrayBuffer.isView(v) && !(v instanceof DataView)) {
+        const items = Array.from(v.slice(0, 64), (x) => String(x));
+        if (v.length > 64) items.push(`... ${v.length - 64} more`);
+        return `${v.constructor.name}(${v.length}) [ ${items.join(", ")} ]`;
+      }
+      if (Array.isArray(v)) return `[ ${v.map((x) => inspect(x, depth + 1, seen)).join(", ")} ]`;
+      if (v instanceof Map) {
+        return `Map(${v.size}) { ${Array.from(v, ([k, x]) => `${inspect(k, depth + 1, seen)} => ${inspect(x, depth + 1, seen)}`).join(", ")} }`;
+      }
+      if (v instanceof Set) return `Set(${v.size}) { ${Array.from(v, (x) => inspect(x, depth + 1, seen)).join(", ")} }`;
+      if (v instanceof Date) return v.toISOString();
+      if (v instanceof URL) return `URL { ${v.href} }`;
+      const keys = Object.keys(v);
+      const name = v.constructor && v.constructor !== Object && v.constructor.name ? v.constructor.name + " " : "";
+      if (keys.length === 0) return `${name}{}`;
+      return `${name}{ ${keys.map((k) => `${/^[A-Za-z_$][\w$]*$/.test(k) ? k : JSON.stringify(k)}: ${inspect(v[k], depth + 1, seen)}`).join(", ")} }`;
+    } finally {
+      seen.delete(v);
+    }
+  }
+
+  const format = (args) => args.map((a) => inspect(a, 0, new Set())).join(" ");
+  const write = (s) => H.stderr(s + "\n");
+  const counts = new Map();
+  const console = {
+    log: (...a) => write(format(a)),
+    info: (...a) => write(format(a)),
+    debug: (...a) => write(format(a)),
+    warn: (...a) => write(format(a)),
+    error: (...a) => write(format(a)),
+    trace: (...a) => write(format(["Trace:", ...a]) + "\n" + (new Error().stack || "")),
+    dir: (v) => write(inspect(v, 1, new Set())),
+    assert: (cond, ...a) => { if (!cond) write(format(["Assertion failed:", ...a])); },
+    count: (label = "default") => { const n = (counts.get(label) || 0) + 1; counts.set(label, n); write(`${label}: ${n}`); },
+  };
+  define(G, "console", console);
+
+  // ---------------------------------------------------------------- text
+
+  if (typeof G.TextEncoder !== "function") {
+    class TextEncoder {
+      get encoding() { return "utf-8"; }
+      encode(input = "") { return H.utf8Encode(String(input)); }
+      encodeInto(input, dest) {
+        const s = String(input);
+        let read = 0, written = 0;
+        for (const ch of s) {
+          const b = H.utf8Encode(ch);
+          if (written + b.length > dest.length) break;
+          dest.set(b, written);
+          written += b.length;
+          read += ch.length;
+        }
+        return { read, written };
+      }
+    }
+    define(G, "TextEncoder", TextEncoder);
+  }
+
+  if (typeof G.TextDecoder !== "function") {
+    const LABELS = new Set(["utf-8", "utf8", "unicode-1-1-utf-8"]);
+    class TextDecoder {
+      #fatal; #ignoreBOM;
+      constructor(label = "utf-8", options = {}) {
+        if (!LABELS.has(String(label).trim().toLowerCase())) {
+          throw new RangeError(`TextDecoder: only utf-8 is supported, not ${JSON.stringify(String(label))}`);
+        }
+        this.#fatal = !!(options && options.fatal);
+        this.#ignoreBOM = !!(options && options.ignoreBOM);
+      }
+      get encoding() { return "utf-8"; }
+      get fatal() { return this.#fatal; }
+      get ignoreBOM() { return this.#ignoreBOM; }
+      decode(input = new Uint8Array(0), options = {}) {
+        if (options && options.stream) throw new TypeError("TextDecoder: streaming decode is not supported");
+        let u8 = toU8(input, "TextDecoder.decode input");
+        if (!this.#ignoreBOM && u8.length >= 3 && u8[0] === 0xef && u8[1] === 0xbb && u8[2] === 0xbf) u8 = u8.slice(3);
+        return H.utf8Decode(u8, this.#fatal);
+      }
+    }
+    define(G, "TextDecoder", TextDecoder);
+  }
+
+  const utf8 = (s) => H.utf8Encode(String(s));
+  const fromUtf8 = (u8) => H.utf8Decode(u8, false);
+
+  // ---------------------------------------------------------------- timers
+
+  // Timers run on the worker's job pump. They are bounded by the run
+  // deadline: the parent kills the worker when it passes. A throw in a
+  // callback fails the run.
+  const timers = new Map();
+  let nextTimer = 1;
+  function addTimer(fn, ms, args, repeat) {
+    if (typeof fn !== "function") throw new TypeError("timers take a function; strings are not evaluated");
+    const id = nextTimer++;
+    let delay = Number(ms);
+    if (!(delay > 0)) delay = 0;
+    if (repeat && delay < 1) delay = 1;
+    timers.set(id, { fn, args, interval: repeat ? delay : null });
+    H.timerSchedule(id, delay);
+    return id;
+  }
+  function clearTimer(id) {
+    id = Number(id);
+    if (timers.delete(id)) H.timerCancel(id);
+  }
+  function fireTimer(id) {
+    const t = timers.get(id);
+    if (!t) return;
+    if (t.interval !== null) H.timerSchedule(id, t.interval);
+    else timers.delete(id);
+    try {
+      t.fn.apply(undefined, t.args);
+    } catch (e) {
+      H.fail(...errorParts(e));
+    }
+  }
+  define(G, "setTimeout", (fn, ms, ...args) => addTimer(fn, ms, args, false));
+  define(G, "setInterval", (fn, ms, ...args) => addTimer(fn, ms, args, true));
+  define(G, "clearTimeout", clearTimer);
+  define(G, "clearInterval", clearTimer);
+  define(G, "queueMicrotask", (fn) => {
+    if (typeof fn !== "function") throw new TypeError("queueMicrotask needs a function");
+    Promise.resolve().then(() => {
+      try {
+        fn();
+      } catch (e) {
+        H.fail(...errorParts(e));
+      }
+    });
+  });
+
+  // ---------------------------------------------------------------- base64
+
+  define(G, "btoa", (data) => {
+    const s = String(data);
+    const u8 = new Uint8Array(s.length);
+    for (let i = 0; i < s.length; i++) {
+      const c = s.charCodeAt(i);
+      if (c > 255) throw domError("InvalidCharacterError", "btoa: the string contains characters outside of the Latin1 range");
+      u8[i] = c;
+    }
+    return H.b64encode(u8, false);
+  });
+  define(G, "atob", (data) => H.atob(String(data)));
+
+  // ---------------------------------------------------------------- abort
+
+  const SIGNAL_TOKEN = Symbol("AbortSignal");
+  const ABORT = Symbol("abort");
+
+  class AbortSignal {
+    #aborted = false;
+    #reason = undefined;
+    #listeners = [];
+    constructor(token) {
+      if (token !== SIGNAL_TOKEN) throw new TypeError("Illegal constructor");
+      this.onabort = null;
+    }
+    get aborted() { return this.#aborted; }
+    get reason() { return this.#reason; }
+    throwIfAborted() { if (this.#aborted) throw this.#reason; }
+    addEventListener(type, listener, options) {
+      if (type !== "abort" || !listener) return;
+      if (this.#listeners.some((l) => l.listener === listener)) return;
+      this.#listeners.push({ listener, once: !!(options && typeof options === "object" && options.once) });
+    }
+    removeEventListener(type, listener) {
+      if (type === "abort") this.#listeners = this.#listeners.filter((l) => l.listener !== listener);
+    }
+    [ABORT](reason) {
+      if (this.#aborted) return;
+      this.#aborted = true;
+      this.#reason = reason === undefined ? domError("AbortError", "This operation was aborted") : reason;
+      const event = { type: "abort", target: this, currentTarget: this };
+      const listeners = this.#listeners;
+      this.#listeners = listeners.filter((l) => !l.once);
+      const call = (f) => {
+        try {
+          if (typeof f === "function") f.call(this, event);
+          else if (f && typeof f.handleEvent === "function") f.handleEvent(event);
+        } catch (e) {
+          H.fail(...errorParts(e));
+        }
+      };
+      call(this.onabort);
+      for (const l of listeners) call(l.listener);
+    }
+    static abort(reason) {
+      const s = new AbortSignal(SIGNAL_TOKEN);
+      s[ABORT](reason);
+      return s;
+    }
+    static timeout(ms) {
+      const s = new AbortSignal(SIGNAL_TOKEN);
+      setTimeout(() => s[ABORT](domError("TimeoutError", "The operation timed out.")), ms);
+      return s;
+    }
+    static any(signals) {
+      const s = new AbortSignal(SIGNAL_TOKEN);
+      const list = Array.from(signals);
+      const done = list.find((x) => x.aborted);
+      if (done) {
+        s[ABORT](done.reason);
+        return s;
+      }
+      for (const x of list) x.addEventListener("abort", () => s[ABORT](x.reason), { once: true });
+      return s;
+    }
+  }
+
+  class AbortController {
+    #signal = new AbortSignal(SIGNAL_TOKEN);
+    get signal() { return this.#signal; }
+    abort(reason) { this.#signal[ABORT](reason); }
+  }
+
+  define(G, "AbortSignal", AbortSignal);
+  define(G, "AbortController", AbortController);
+
+  // ---------------------------------------------------------------- URL
+
+  const formEncode = (s) => encodeURIComponent(s)
+    .replace(/[!'()~]/g, (c) => "%" + c.charCodeAt(0).toString(16).toUpperCase())
+    .replace(/%20/g, "+");
+  const formDecode = (s) => {
+    const t = s.replace(/\+/g, " ");
+    try { return decodeURIComponent(t); } catch { return t; }
+  };
+
+  const paramsUrl = new WeakMap();
+
+  if (typeof G.URLSearchParams !== "function") {
+    class URLSearchParams {
+      #list = [];
+      constructor(init = "") {
+        if (init instanceof URLSearchParams) {
+          this.#list = init.#list.map(([k, v]) => [k, v]);
+        } else if (typeof init === "string" || init === undefined || init === null) {
+          this.#parse(init == null ? "" : init);
+        } else if (typeof init === "object" && typeof init[Symbol.iterator] === "function") {
+          for (const pair of init) {
+            const p = Array.from(pair);
+            if (p.length !== 2) throw new TypeError("URLSearchParams: each pair needs exactly two items");
+            this.#list.push([String(p[0]), String(p[1])]);
+          }
+        } else if (typeof init === "object") {
+          for (const k of Object.keys(init)) this.#list.push([k, String(init[k])]);
+        } else {
+          this.#parse(String(init));
+        }
+      }
+      #parse(s) {
+        this.#list = [];
+        if (s.startsWith("?")) s = s.slice(1);
+        for (const part of s.split("&")) {
+          if (!part) continue;
+          const i = part.indexOf("=");
+          const k = i < 0 ? part : part.slice(0, i);
+          const v = i < 0 ? "" : part.slice(i + 1);
+          this.#list.push([formDecode(k), formDecode(v)]);
+        }
+      }
+      #update() {
+        const u = paramsUrl.get(this);
+        if (u) urlSetSearchFromParams(u, this.toString());
+      }
+      _reset(s) { this.#parse(s); }
+      get size() { return this.#list.length; }
+      append(k, v) { this.#list.push([String(k), String(v)]); this.#update(); }
+      delete(k, v) {
+        k = String(k);
+        this.#list = this.#list.filter(([a, b]) => !(a === k && (v === undefined || b === String(v))));
+        this.#update();
+      }
+      get(k) { k = String(k); const e = this.#list.find(([a]) => a === k); return e ? e[1] : null; }
+      getAll(k) { k = String(k); return this.#list.filter(([a]) => a === k).map(([, b]) => b); }
+      has(k, v) { k = String(k); return this.#list.some(([a, b]) => a === k && (v === undefined || b === String(v))); }
+      set(k, v) {
+        k = String(k); v = String(v);
+        const i = this.#list.findIndex(([a]) => a === k);
+        if (i < 0) this.#list.push([k, v]);
+        else { this.#list[i] = [k, v]; this.#list = this.#list.filter(([a], j) => j <= i || a !== k); }
+        this.#update();
+      }
+      sort() { this.#list.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)); this.#update(); }
+      forEach(cb, thisArg) { for (const [k, v] of this.#list) cb.call(thisArg, v, k, this); }
+      *entries() { for (const [k, v] of this.#list) yield [k, v]; }
+      *keys() { for (const [k] of this.#list) yield k; }
+      *values() { for (const [, v] of this.#list) yield v; }
+      [Symbol.iterator]() { return this.entries(); }
+      toString() { return this.#list.map(([k, v]) => `${formEncode(k)}=${formEncode(v)}`).join("&"); }
+    }
+    define(G, "URLSearchParams", URLSearchParams);
+  }
+
+  let urlSetSearchFromParams = () => {};
+
+  if (typeof G.URL !== "function") {
+    class URL {
+      #c; #params = null;
+      constructor(input, base) {
+        this.#c = JSON.parse(H.urlParse(String(input), base === undefined ? undefined : String(base)));
+      }
+      static canParse(input, base) {
+        try { new URL(input, base); return true; } catch { return false; }
+      }
+      static parse(input, base) {
+        try { return new URL(input, base); } catch { return null; }
+      }
+      #set(component, value) {
+        this.#c = JSON.parse(H.urlSet(this.#c.href, component, String(value)));
+        if (this.#params) this.#params._reset(this.#c.search);
+      }
+      get href() { return this.#c.href; }
+      set href(v) {
+        this.#c = JSON.parse(H.urlParse(String(v), undefined));
+        if (this.#params) this.#params._reset(this.#c.search);
+      }
+      get origin() { return this.#c.origin; }
+      get protocol() { return this.#c.protocol; }
+      set protocol(v) { this.#set("protocol", v); }
+      get username() { return this.#c.username; }
+      set username(v) { this.#set("username", v); }
+      get password() { return this.#c.password; }
+      set password(v) { this.#set("password", v); }
+      get host() { return this.#c.host; }
+      set host(v) { this.#set("host", v); }
+      get hostname() { return this.#c.hostname; }
+      set hostname(v) { this.#set("hostname", v); }
+      get port() { return this.#c.port; }
+      set port(v) { this.#set("port", v); }
+      get pathname() { return this.#c.pathname; }
+      set pathname(v) { this.#set("pathname", v); }
+      get search() { return this.#c.search; }
+      set search(v) { this.#set("search", v); }
+      get hash() { return this.#c.hash; }
+      set hash(v) { this.#set("hash", v); }
+      get searchParams() {
+        if (!this.#params) {
+          this.#params = new G.URLSearchParams(this.#c.search);
+          paramsUrl.set(this.#params, this);
+        }
+        return this.#params;
+      }
+      _setSearchFromParams(s) {
+        this.#c = JSON.parse(H.urlSet(this.#c.href, "search", s));
+      }
+      toString() { return this.href; }
+      toJSON() { return this.href; }
+    }
+    urlSetSearchFromParams = (u, s) => u._setSearchFromParams(s);
+    define(G, "URL", URL);
+  }
+
+  // ---------------------------------------------------------------- fetch
+
+  const TOKEN = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
+
+  class Headers {
+    #m = new Map();
+    constructor(init) {
+      if (init == null) return;
+      if (init instanceof Headers) {
+        init.forEach((v, k) => this.append(k, v));
+      } else if (typeof init === "object" && typeof init[Symbol.iterator] === "function") {
+        for (const pair of init) {
+          const p = Array.from(pair);
+          if (p.length !== 2) throw new TypeError("Headers: each pair needs exactly two items");
+          this.append(p[0], p[1]);
+        }
+      } else if (typeof init === "object") {
+        for (const k of Object.keys(init)) this.append(k, init[k]);
+      } else {
+        throw new TypeError("Headers: init must be an object or a list of pairs");
+      }
+    }
+    #name(k) {
+      k = String(k);
+      if (!TOKEN.test(k)) throw new TypeError(`Headers: invalid header name ${JSON.stringify(k)}`);
+      return k.toLowerCase();
+    }
+    #value(v) {
+      v = String(v).replace(/^[\t\n\r ]+|[\t\n\r ]+$/g, "");
+      if (/[\0\r\n]/.test(v)) throw new TypeError("Headers: invalid header value");
+      return v;
+    }
+    append(k, v) {
+      const n = this.#name(k);
+      const list = this.#m.get(n);
+      if (list) list.push(this.#value(v));
+      else this.#m.set(n, [this.#value(v)]);
+    }
+    set(k, v) { this.#m.set(this.#name(k), [this.#value(v)]); }
+    get(k) { const l = this.#m.get(this.#name(k)); return l ? l.join(", ") : null; }
+    getSetCookie() { return (this.#m.get("set-cookie") || []).slice(); }
+    has(k) { return this.#m.has(this.#name(k)); }
+    delete(k) { this.#m.delete(this.#name(k)); }
+    forEach(cb, thisArg) { for (const [k, v] of this.entries()) cb.call(thisArg, v, k, this); }
+    *entries() {
+      for (const k of Array.from(this.#m.keys()).sort()) {
+        if (k === "set-cookie") for (const v of this.#m.get(k)) yield [k, v];
+        else yield [k, this.#m.get(k).join(", ")];
+      }
+    }
+    *keys() { for (const [k] of this.entries()) yield k; }
+    *values() { for (const [, v] of this.entries()) yield v; }
+    [Symbol.iterator]() { return this.entries(); }
+  }
+
+  function bodyToBytes(body) {
+    if (body == null) return { bytes: null, type: null };
+    if (typeof body === "string") return { bytes: utf8(body), type: "text/plain;charset=UTF-8" };
+    if (body instanceof G.URLSearchParams) {
+      return { bytes: utf8(body.toString()), type: "application/x-www-form-urlencoded;charset=UTF-8" };
+    }
+    if (body instanceof ArrayBuffer || ArrayBuffer.isView(body)) return { bytes: toU8(body), type: null };
+    throw new TypeError("fetch: body must be a string, ArrayBuffer, typed array, DataView, or URLSearchParams");
+  }
+
+  const INTERNAL = Symbol("sugarbun.internal");
+
+  class Response {
+    #body; #used = false; #status; #statusText; #headers; #url = ""; #redirected = false; #type = "default";
+    constructor(body = null, init = {}) {
+      init = init || {};
+      const b = bodyToBytes(body);
+      this.#body = b.bytes || new Uint8Array(0);
+      this.#status = init.status === undefined ? 200 : Number(init.status);
+      if (!Number.isInteger(this.#status) || this.#status < 200 || this.#status > 599) {
+        if (!init[INTERNAL]) throw new RangeError("Response: status must be between 200 and 599");
+      }
+      this.#statusText = init.statusText === undefined ? "" : String(init.statusText);
+      this.#headers = new Headers(init.headers);
+      if (b.type && !this.#headers.has("content-type")) this.#headers.set("content-type", b.type);
+      if (init[INTERNAL]) {
+        this.#url = init[INTERNAL].url;
+        this.#redirected = init[INTERNAL].redirected;
+        this.#type = "basic";
+      }
+    }
+    static json(data, init = {}) {
+      const h = new Headers(init && init.headers);
+      if (!h.has("content-type")) h.set("content-type", "application/json");
+      return new Response(JSON.stringify(data), { ...init, headers: h });
+    }
+    get status() { return this.#status; }
+    get statusText() { return this.#statusText; }
+    get ok() { return this.#status >= 200 && this.#status <= 299; }
+    get headers() { return this.#headers; }
+    get url() { return this.#url; }
+    get redirected() { return this.#redirected; }
+    get type() { return this.#type; }
+    get bodyUsed() { return this.#used; }
+    get body() { return null; }
+    #consume() {
+      if (this.#used) throw new TypeError("Response body already used");
+      this.#used = true;
+      return this.#body;
+    }
+    async arrayBuffer() { return toArrayBuffer(this.#consume().slice()); }
+    async bytes() { return this.#consume().slice(); }
+    async text() {
+      let u8 = this.#consume();
+      if (u8.length >= 3 && u8[0] === 0xef && u8[1] === 0xbb && u8[2] === 0xbf) u8 = u8.slice(3);
+      return fromUtf8(u8);
+    }
+    async json() { return JSON.parse(await this.text()); }
+    clone() {
+      if (this.#used) throw new TypeError("Response body already used");
+      return new Response(this.#body.slice(), {
+        status: this.#status, statusText: this.#statusText, headers: this.#headers,
+        [INTERNAL]: this.#type === "basic" ? { url: this.#url, redirected: this.#redirected } : undefined,
+      });
+    }
+  }
+
+  class Request {
+    #url; #method; #headers; #body; #signal = null;
+    constructor(input, init = {}) {
+      init = init || {};
+      if (input instanceof Request) {
+        this.#url = input.url; this.#method = input.method;
+        this.#headers = new Headers(input.headers); this.#body = input._bytes();
+        this.#signal = input._signal();
+      } else {
+        this.#url = new G.URL(input instanceof G.URL ? input.href : String(input)).href;
+        this.#method = "GET"; this.#headers = new Headers(); this.#body = null;
+      }
+      if (init.method !== undefined) this.#method = String(init.method).toUpperCase();
+      if (init.headers !== undefined) this.#headers = new Headers(init.headers);
+      if (init.signal != null) {
+        if (!(init.signal instanceof AbortSignal)) throw new TypeError("signal must be an AbortSignal");
+        this.#signal = init.signal;
+      }
+      if (init.body != null) {
+        const b = bodyToBytes(init.body);
+        this.#body = b.bytes;
+        if (b.type && !this.#headers.has("content-type")) this.#headers.set("content-type", b.type);
+      }
+      if (this.#body && (this.#method === "GET" || this.#method === "HEAD")) {
+        throw new TypeError("Request with GET/HEAD method cannot have a body");
+      }
+    }
+    get url() { return this.#url; }
+    get method() { return this.#method; }
+    get headers() { return this.#headers; }
+    get signal() { return this.#signal || new AbortSignal(SIGNAL_TOKEN); }
+    _signal() { return this.#signal; }
+    _bytes() { return this.#body ? this.#body.slice() : null; }
+    async text() { return this.#body ? fromUtf8(this.#body) : ""; }
+    async json() { return JSON.parse(await this.text()); }
+    async arrayBuffer() { return toArrayBuffer(this.#body ? this.#body.slice() : new Uint8Array(0)); }
+  }
+
+  const pending = new Map();
+
+  function fetch(input, init) {
+    return new Promise((resolve, reject) => {
+      try {
+        const req = new Request(input, init);
+        const signal = req._signal();
+        if (signal && signal.aborted) {
+          reject(signal.reason);
+          return;
+        }
+        const headers = [];
+        req.headers.forEach((v, k) => headers.push([k, v]));
+        const id = H.fetchSend(
+          JSON.stringify({ method: req.method, url: req.url, headers }),
+          req._bytes() || new Uint8Array(0),
+        );
+        const entry = { resolve, reject, signal, onAbort: null };
+        if (signal) {
+          // Aborting stops the request in the parent, not just the promise.
+          entry.onAbort = () => {
+            if (!pending.delete(id)) return;
+            H.fetchAbort(id);
+            reject(signal.reason);
+          };
+          signal.addEventListener("abort", entry.onAbort, { once: true });
+        }
+        pending.set(id, entry);
+      } catch (e) {
+        reject(e instanceof TypeError ? e : new TypeError(e && e.message ? e.message : String(e)));
+      }
+    });
+  }
+
+  define(G, "Headers", Headers);
+  define(G, "Response", Response);
+  define(G, "Request", Request);
+  define(G, "fetch", fetch);
+
+  function settleFetch(id, ok, metaJson, body, message) {
+    const p = pending.get(id);
+    if (!p) return;
+    pending.delete(id);
+    if (p.onAbort) p.signal.removeEventListener("abort", p.onAbort);
+    if (!ok) {
+      p.reject(new TypeError(`fetch failed: ${message}`));
+      return;
+    }
+    const m = JSON.parse(metaJson);
+    p.resolve(new Response(body, {
+      status: m.status, statusText: m.status_text, headers: m.headers,
+      [INTERNAL]: { url: m.url, redirected: m.redirected },
+    }));
+  }
+
+  // ---------------------------------------------------------------- crypto
+
+  const keyData = new WeakMap();
+  const KEY_TOKEN = Symbol("CryptoKey");
+
+  class CryptoKey {
+    #type; #extractable; #algorithm; #usages;
+    constructor(token, type, extractable, algorithm, usages, data) {
+      if (token !== KEY_TOKEN) throw new TypeError("Illegal constructor");
+      this.#type = type;
+      this.#extractable = extractable;
+      this.#algorithm = Object.freeze(algorithm);
+      this.#usages = Object.freeze(usages.slice());
+      keyData.set(this, data);
+    }
+    get type() { return this.#type; }
+    get extractable() { return this.#extractable; }
+    get algorithm() { return this.#algorithm; }
+    get usages() { return this.#usages; }
+  }
+
+  const ALGS = ["SHA-256", "SHA-384", "SHA-512", "HMAC", "AES-GCM", "ECDSA"];
+
+  function normalize(alg) {
+    const obj = typeof alg === "string" ? { name: alg } : alg;
+    if (!obj || typeof obj !== "object" || obj.name === undefined) {
+      throw new TypeError("algorithm must be a string or an object with a name");
+    }
+    const name = ALGS.find((a) => a.toUpperCase() === String(obj.name).toUpperCase());
+    if (!name) throw domError("NotSupportedError", `algorithm ${JSON.stringify(String(obj.name))} is not supported`);
+    return { ...obj, name };
+  }
+
+  function hashName(h) {
+    if (h === undefined) throw new TypeError("algorithm needs a hash");
+    const n = normalize(h).name;
+    if (!n.startsWith("SHA-")) throw domError("NotSupportedError", `${n} is not a hash`);
+    return n;
+  }
+
+  function checkUsages(usages, allowed, what) {
+    const list = Array.from(usages || [], String);
+    for (const u of list) {
+      if (!allowed.includes(u)) throw domError("SyntaxError", `usage ${JSON.stringify(u)} is not valid for ${what}`);
+    }
+    return list;
+  }
+
+  function requireUsage(key, usage, algName) {
+    if (!(key instanceof CryptoKey)) throw new TypeError("key is not a CryptoKey");
+    if (key.algorithm.name !== algName) throw domError("InvalidAccessError", `key is for ${key.algorithm.name}, not ${algName}`);
+    if (!key.usages.includes(usage)) throw domError("InvalidAccessError", `key does not allow ${usage}`);
+  }
+
+  const b64u = (u8) => H.b64encode(u8, true);
+  const unb64u = (s) => H.b64decode(String(s), true);
+  const SECRET_USAGES = { HMAC: ["sign", "verify"], "AES-GCM": ["encrypt", "decrypt", "wrapKey", "unwrapKey"] };
+  const jwkAlg = (alg) => alg.name === "HMAC"
+    ? "HS" + alg.hash.name.slice(4)
+    : `A${alg.length}GCM`;
+
+  function secretKey(alg, bytes, extractable, usages) {
+    if (alg.name === "HMAC") {
+      const hash = hashName(alg.hash);
+      const length = alg.length === undefined ? bytes.length * 8 : Number(alg.length);
+      if (length !== bytes.length * 8) throw domError("DataError", "HMAC length does not match the key");
+      if (bytes.length === 0) throw domError("DataError", "HMAC key is empty");
+      return new CryptoKey(KEY_TOKEN, "secret", !!extractable, { name: "HMAC", hash: { name: hash }, length },
+        checkUsages(usages, SECRET_USAGES.HMAC, "HMAC"), bytes);
+    }
+    if (bytes.length !== 16 && bytes.length !== 32) {
+      throw bytes.length === 24
+        ? domError("NotSupportedError", "AES-192 is not supported")
+        : domError("DataError", "AES key must be 128 or 256 bits");
+    }
+    return new CryptoKey(KEY_TOKEN, "secret", !!extractable, { name: "AES-GCM", length: bytes.length * 8 },
+      checkUsages(usages, SECRET_USAGES["AES-GCM"], "AES-GCM"), bytes);
+  }
+
+  function ecKey(type, extractable, usages, data) {
+    const allowed = type === "public" ? ["verify"] : ["sign"];
+    return new CryptoKey(KEY_TOKEN, type, !!extractable, { name: "ECDSA", namedCurve: "P-256" },
+      checkUsages(usages, allowed, `an ECDSA ${type} key`), data);
+  }
+
+  function checkCurve(alg) {
+    if (alg.namedCurve !== "P-256") throw domError("NotSupportedError", "only the P-256 curve is supported");
+  }
+
+  class SubtleCrypto {
+    constructor(token) {
+      if (token !== KEY_TOKEN) throw new TypeError("Illegal constructor");
+    }
+
+    async digest(algorithm, data) {
+      const name = normalize(algorithm).name;
+      if (!name.startsWith("SHA-")) throw domError("NotSupportedError", `${name} is not a digest`);
+      return toArrayBuffer(H.digest(name, toU8(data, "data")));
+    }
+
+    async generateKey(algorithm, extractable, usages) {
+      const alg = normalize(algorithm);
+      if (alg.name === "HMAC") {
+        const hash = hashName(alg.hash);
+        const bits = alg.length === undefined ? H.hashBlockLen(hash) * 8 : Number(alg.length);
+        if (!bits || bits % 8) throw domError("OperationError", "HMAC length must be a positive multiple of 8");
+        const k = secretKey({ ...alg, length: bits }, H.randomBytes(bits / 8), extractable, usages);
+        if (k.usages.length === 0) throw domError("SyntaxError", "usages must not be empty");
+        return k;
+      }
+      if (alg.name === "AES-GCM") {
+        const bits = Number(alg.length);
+        if (bits === 192) throw domError("NotSupportedError", "AES-192 is not supported");
+        if (bits !== 128 && bits !== 256) throw domError("OperationError", "AES length must be 128 or 256");
+        const k = secretKey(alg, H.randomBytes(bits / 8), extractable, usages);
+        if (k.usages.length === 0) throw domError("SyntaxError", "usages must not be empty");
+        return k;
+      }
+      if (alg.name === "ECDSA") {
+        checkCurve(alg);
+        const list = checkUsages(usages, ["sign", "verify"], "ECDSA");
+        const both = H.ecdsaGenerate();
+        const priv = both.slice(0, 32);
+        const pub = both.slice(32);
+        const privateKey = ecKey("private", extractable, list.filter((u) => u === "sign"), priv);
+        if (privateKey.usages.length === 0) throw domError("SyntaxError", "an ECDSA key pair needs the sign usage");
+        return { publicKey: ecKey("public", true, list.filter((u) => u === "verify"), pub), privateKey };
+      }
+      throw domError("NotSupportedError", `generateKey does not support ${alg.name}`);
+    }
+
+    async importKey(format, keyDataIn, algorithm, extractable, usages) {
+      const alg = normalize(algorithm);
+      format = String(format);
+      if (alg.name === "HMAC" || alg.name === "AES-GCM") {
+        let bytes;
+        if (format === "raw") bytes = toU8(keyDataIn, "keyData");
+        else if (format === "jwk") {
+          if (!keyDataIn || keyDataIn.kty !== "oct" || typeof keyDataIn.k !== "string") {
+            throw domError("DataError", "expected an oct JWK with k");
+          }
+          bytes = unb64u(keyDataIn.k);
+        } else throw domError("NotSupportedError", `${alg.name} keys import from raw or jwk, not ${format}`);
+        return secretKey(alg, bytes, extractable, usages);
+      }
+      if (alg.name === "ECDSA") {
+        checkCurve(alg);
+        if (format === "raw") return ecKey("public", extractable, usages, H.ecNormalizePublic(toU8(keyDataIn, "keyData")));
+        if (format === "spki") return ecKey("public", extractable, usages, H.ecFromDer("spki", toU8(keyDataIn, "keyData")));
+        if (format === "pkcs8") return ecKey("private", extractable, usages, H.ecFromDer("pkcs8", toU8(keyDataIn, "keyData")));
+        if (format === "jwk") {
+          const j = keyDataIn;
+          if (!j || j.kty !== "EC" || j.crv !== "P-256") throw domError("DataError", "expected an EC P-256 JWK");
+          if (j.d !== undefined) return ecKey("private", extractable, usages, unb64u(j.d));
+          const x = unb64u(j.x), y = unb64u(j.y);
+          const pub = new Uint8Array(65);
+          pub[0] = 4; pub.set(x, 1); pub.set(y, 33);
+          return ecKey("public", extractable, usages, H.ecNormalizePublic(pub));
+        }
+        throw domError("NotSupportedError", `ECDSA keys import from raw, spki, pkcs8, or jwk, not ${format}`);
+      }
+      throw domError("NotSupportedError", `importKey does not support ${alg.name}`);
+    }
+
+    async exportKey(format, key) {
+      if (!(key instanceof CryptoKey)) throw new TypeError("key is not a CryptoKey");
+      if (!key.extractable) throw domError("InvalidAccessError", "key is not extractable");
+      const data = keyData.get(key);
+      format = String(format);
+      if (key.type === "secret") {
+        if (format === "raw") return toArrayBuffer(data.slice());
+        if (format === "jwk") {
+          return { kty: "oct", k: b64u(data), alg: jwkAlg(key.algorithm), ext: true, key_ops: key.usages.slice() };
+        }
+        throw domError("NotSupportedError", `secret keys export to raw or jwk, not ${format}`);
+      }
+      const pub = key.type === "public" ? data : H.ecPublic(data);
+      if (format === "jwk") {
+        const j = { kty: "EC", crv: "P-256", x: b64u(pub.slice(1, 33)), y: b64u(pub.slice(33, 65)), ext: true, key_ops: key.usages.slice() };
+        if (key.type === "private") j.d = b64u(data);
+        return j;
+      }
+      if (key.type === "public" && format === "raw") return toArrayBuffer(pub.slice());
+      if (key.type === "public" && format === "spki") return toArrayBuffer(H.ecToDer("spki", pub));
+      if (key.type === "private" && format === "pkcs8") return toArrayBuffer(H.ecToDer("pkcs8", data));
+      throw domError("InvalidAccessError", `cannot export an ECDSA ${key.type} key as ${format}`);
+    }
+
+    async sign(algorithm, key, data) {
+      const alg = normalize(algorithm);
+      requireUsage(key, "sign", alg.name);
+      if (alg.name === "HMAC") return toArrayBuffer(H.hmacSign(key.algorithm.hash.name, keyData.get(key), toU8(data, "data")));
+      if (alg.name === "ECDSA") return toArrayBuffer(H.ecdsaSign(hashName(alg.hash), keyData.get(key), toU8(data, "data")));
+      throw domError("NotSupportedError", `sign does not support ${alg.name}`);
+    }
+
+    async verify(algorithm, key, signature, data) {
+      const alg = normalize(algorithm);
+      requireUsage(key, "verify", alg.name);
+      if (alg.name === "HMAC") {
+        return H.hmacVerify(key.algorithm.hash.name, keyData.get(key), toU8(signature, "signature"), toU8(data, "data"));
+      }
+      if (alg.name === "ECDSA") {
+        return H.ecdsaVerify(hashName(alg.hash), keyData.get(key), toU8(signature, "signature"), toU8(data, "data"));
+      }
+      throw domError("NotSupportedError", `verify does not support ${alg.name}`);
+    }
+
+    async encrypt(algorithm, key, data) { return this.#aes(true, algorithm, key, data); }
+    async decrypt(algorithm, key, data) { return this.#aes(false, algorithm, key, data); }
+
+    #aes(encrypt, algorithm, key, data) {
+      const alg = normalize(algorithm);
+      if (alg.name !== "AES-GCM") throw domError("NotSupportedError", `${encrypt ? "encrypt" : "decrypt"} does not support ${alg.name}`);
+      requireUsage(key, encrypt ? "encrypt" : "decrypt", "AES-GCM");
+      if (alg.iv === undefined) throw new TypeError("AES-GCM needs an iv");
+      const aad = alg.additionalData === undefined ? new Uint8Array(0) : toU8(alg.additionalData, "additionalData");
+      const tag = alg.tagLength === undefined ? 128 : Number(alg.tagLength);
+      return toArrayBuffer(H.aesGcm(encrypt, keyData.get(key), toU8(alg.iv, "iv"), toU8(data, "data"), aad, tag));
+    }
+  }
+
+  const INTEGER_ARRAYS = [Int8Array, Uint8Array, Uint8ClampedArray, Int16Array, Uint16Array, Int32Array, Uint32Array,
+    typeof BigInt64Array === "function" ? BigInt64Array : null,
+    typeof BigUint64Array === "function" ? BigUint64Array : null].filter(Boolean);
+
+  const subtle = new SubtleCrypto(KEY_TOKEN);
+  const crypto = {
+    get subtle() { return subtle; },
+    getRandomValues(array) {
+      if (!INTEGER_ARRAYS.some((C) => array instanceof C)) {
+        throw domError("TypeMismatchError", "getRandomValues needs an integer typed array");
+      }
+      if (array.byteLength > 65536) {
+        throw domError("QuotaExceededError", `getRandomValues is capped at 65536 bytes, got ${array.byteLength}`);
+      }
+      new Uint8Array(array.buffer, array.byteOffset, array.byteLength).set(H.randomBytes(array.byteLength));
+      return array;
+    },
+    randomUUID() { return H.randomUUID(); },
+  };
+  define(G, "crypto", crypto);
+  define(G, "CryptoKey", CryptoKey);
+  define(G, "SubtleCrypto", SubtleCrypto);
+  define(G, "DOMException", DOMException);
+
+  // ---------------------------------------------------------------- structuredClone
+
+  const PLATFORM = [Headers, Request, Response, AbortSignal, AbortController, G.URL, G.URLSearchParams,
+    G.TextEncoder, G.TextDecoder, SubtleCrypto, CryptoKey, Promise, WeakMap, WeakSet,
+    typeof WeakRef === "function" ? WeakRef : null].filter(Boolean);
+  const ERRORS = { EvalError, RangeError, ReferenceError, SyntaxError, TypeError, URIError };
+
+  function structuredClone(value, options) {
+    const memo = new Map();
+    const fail = (what) => domError("DataCloneError", `${what} could not be cloned`);
+    const clone = (v) => {
+      if (typeof v === "symbol") throw fail("a Symbol");
+      if (typeof v === "function") throw fail(v.name ? `function ${v.name}` : "a function");
+      if (v === null || typeof v !== "object") return v;
+      if (memo.has(v)) return memo.get(v);
+      const keep = (out) => { memo.set(v, out); return out; };
+      if (PLATFORM.some((C) => v instanceof C)) throw fail(v.constructor && v.constructor.name || "an object");
+      if (Array.isArray(v)) {
+        const out = keep(new Array(v.length));
+        for (const k of Object.keys(v)) out[k] = clone(v[k]);
+        return out;
+      }
+      if (v instanceof Date) return keep(new Date(v.getTime()));
+      if (v instanceof RegExp) return keep(new RegExp(v.source, v.flags));
+      if (v instanceof ArrayBuffer) return keep(v.slice(0));
+      if (ArrayBuffer.isView(v)) {
+        const buf = clone(v.buffer);
+        return keep(v instanceof DataView
+          ? new DataView(buf, v.byteOffset, v.byteLength)
+          : new v.constructor(buf, v.byteOffset, v.length));
+      }
+      if (v instanceof Map) {
+        const out = keep(new Map());
+        for (const [k, x] of v) out.set(clone(k), clone(x));
+        return out;
+      }
+      if (v instanceof Set) {
+        const out = keep(new Set());
+        for (const x of v) out.add(clone(x));
+        return out;
+      }
+      if (v instanceof Error) {
+        const C = ERRORS[v.name] || Error;
+        const out = keep(new C(String(v.message)));
+        if ("cause" in v) out.cause = clone(v.cause);
+        if (typeof v.stack === "string") define(out, "stack", v.stack);
+        return out;
+      }
+      if (v instanceof Boolean || v instanceof Number || v instanceof String) return keep(Object(v.valueOf()));
+      const out = keep({});
+      for (const k of Object.keys(v)) out[k] = clone(v[k]);
+      return out;
+    };
+    return clone(value);
+  }
+  define(G, "structuredClone", structuredClone);
+
+  // ---------------------------------------------------------------- sugarbun
+
+  const sugarbun = Object.freeze({
+    env: Object.freeze({ get: (name) => H.envGet(String(name)) }),
+    readText: (path) => H.readText(String(path)),
+    readBytes: (path) => H.readBytes(String(path)),
+  });
+  define(G, "sugarbun", sugarbun);
+
+  // ---------------------------------------------------------------- result
+
+  function encodeResult(v) {
+    const t = typeof v;
+    if (v === undefined) throw new TypeError("the tool returned undefined, which is not JSON");
+    if (t === "function" || t === "bigint" || t === "symbol") {
+      throw new TypeError(`the tool returned a ${t}, which is not JSON`);
+    }
+    const s = JSON.stringify(v);
+    if (s === undefined) throw new TypeError("the tool's return value has no JSON form");
+    return s;
+  }
+
+  function errorParts(e) {
+    if (e !== null && typeof e === "object" && "message" in e) {
+      return [String(e.name || "Error"), String(e.message), String(e.stack || "")];
+    }
+    return ["Uncaught", inspect(e, 1, new Set()), ""];
+  }
+
+  function report(promise) {
+    Promise.resolve(promise)
+      .then(encodeResult)
+      .then((json) => H.done(json), (e) => H.fail(...errorParts(e)));
+  }
+
+  return {
+    start(argsJson) {
+      const entry = G.__sugarbun_entry;
+      delete G.__sugarbun_entry;
+      report((async () => {
+        const mod = await entry;
+        const fn = mod && mod.default;
+        if (typeof fn !== "function") throw new TypeError("the module's default export is not a function");
+        return argsJson === undefined ? await fn() : await fn(JSON.parse(argsJson));
+      })());
+    },
+    finishEval(value) {
+      report(value);
+    },
+    fail(e) {
+      H.fail(...errorParts(e));
+    },
+    settleFetch,
+    fireTimer,
+  };
+})

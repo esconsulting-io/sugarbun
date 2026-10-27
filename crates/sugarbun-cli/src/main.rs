@@ -1,0 +1,282 @@
+//! `sugarbun`: the `deno run` stand-in and the sandbox boundary.
+//!
+//! stdout is the JSON return value of `run` and `eval`, and nothing else.
+//! stderr is `console.*`, diagnostics, and sugarbun's own errors.
+
+use std::io::Write;
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::sync::atomic::{AtomicI32, Ordering};
+use std::time::Duration;
+
+use sugarbun::{Error, Grants, Limits, RunConfig};
+
+const USAGE: &str = "\
+sugarbun runs one sandboxed TypeScript or JavaScript tool and prints its JSON result.
+
+Usage:
+  sugarbun run <file> [flags]        .ts .js .mjs .cjs (bundled on the fly) or .sugar
+  sugarbun eval <expression> [flags] one-off expression, same sandbox
+  sugarbun bundle <entry> -o <out.sugar>
+  sugarbun check <file>
+
+Grants (default deny; values are exact; flags may go before or after the file):
+  --allow-net=HOST[,HOST...]     hostnames fetch may reach (https only)
+  --allow-env=NAME[,NAME...]     names sugarbun.env.get may read
+  --allow-read=PATH[,PATH...]    path prefixes sugarbun.readText/readBytes may read
+  --allow-private-net            lab only: let fetch reach loopback/private/metadata addresses
+  --ca-cert=PATH                 extra CA certificates (PEM) for fetch, added to the Mozilla roots
+
+HOST is a hostname or an IP literal; a bare HOST means port 443, HOST:PORT that port.
+
+Limits:
+  --memory-mb=N   (default 128)   --cpu=N (default 1)   --timeout-s=SECONDS (default 30)
+
+Other:
+  --args=JSON     the single argument passed to the default export
+  -o, --output    bundle output path (- for stdout)
+  -h, --help      -V, --version
+";
+
+static CANCELLED: AtomicI32 = AtomicI32::new(0);
+
+/// SIGTERM, SIGINT, and SIGHUP are handled on a thread of their own: the
+/// worker's process group gets SIGKILL, and the supervisor then reaps it
+/// and removes its cgroup leaf before this process exits.
+fn handle_signals() {
+    unsafe {
+        let mut set: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut set);
+        for sig in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
+            libc::sigaddset(&mut set, sig);
+        }
+        libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
+        std::thread::spawn(move || {
+            let mut sig: libc::c_int = 0;
+            if libc::sigwait(&set, &mut sig) != 0 {
+                return;
+            }
+            CANCELLED.store(sig, Ordering::SeqCst);
+            if sugarbun::supervisor::kill_active_workers() == 0 {
+                eprintln!("error: cancelled");
+                std::process::exit(128 + sig);
+            }
+        });
+    }
+}
+
+fn main() -> ExitCode {
+    let argv: Vec<String> = std::env::args().skip(1).collect();
+    if argv.first().map(String::as_str) == Some("--worker") {
+        sugarbun::worker::main();
+    }
+    handle_signals();
+    let result = real_main(argv);
+    let sig = CANCELLED.load(Ordering::SeqCst);
+    if sig != 0 {
+        eprintln!("error: cancelled");
+        return ExitCode::from((128 + sig) as u8);
+    }
+    match result {
+        Ok(code) => code,
+        Err(e) => {
+            match &e {
+                // The worker already printed the guest error on stderr.
+                Error::Guest(m) if m == "the tool failed" => {}
+                Error::Prepare(_) => eprintln!("{e}"),
+                Error::Usage(m) => eprintln!("error: {m}\n\nRun `sugarbun --help` for usage."),
+                _ => eprintln!("error: {e}"),
+            }
+            ExitCode::from(e.exit_code() as u8)
+        }
+    }
+}
+
+#[derive(Default)]
+struct Parsed {
+    positional: Vec<String>,
+    grants: Grants,
+    limits: Limits,
+    args: Option<String>,
+    output: Option<String>,
+}
+
+fn split_flag(arg: &str) -> (&str, Option<&str>) {
+    match arg.split_once('=') {
+        Some((k, v)) => (k, Some(v)),
+        None => (arg, None),
+    }
+}
+
+fn parse(argv: &[String], allow_grants: bool) -> Result<Parsed, Error> {
+    let mut p = Parsed::default();
+    let mut i = 0;
+    let usage = |m: String| Error::Usage(m);
+    while i < argv.len() {
+        let arg = &argv[i];
+        i += 1;
+        if !arg.starts_with('-') || arg == "-" {
+            p.positional.push(arg.clone());
+            continue;
+        }
+        let (flag, inline) = split_flag(arg);
+        let mut value = |name: &str| -> Result<String, Error> {
+            if let Some(v) = inline {
+                return Ok(v.to_string());
+            }
+            match argv.get(i) {
+                Some(v) => {
+                    i += 1;
+                    Ok(v.clone())
+                }
+                None => Err(usage(format!("{name} needs a value"))),
+            }
+        };
+        match flag {
+            "--allow-net" | "--allow-env" | "--allow-read" if !allow_grants => {
+                return Err(usage(format!("{flag} does not apply to this command")));
+            }
+            "--allow-net" | "--allow-env" | "--allow-read" => {
+                let Some(list) = inline.filter(|v| !v.trim().is_empty()) else {
+                    let what = match flag {
+                        "--allow-net" => "HOST",
+                        "--allow-env" => "NAME",
+                        _ => "PATH",
+                    };
+                    return Err(usage(format!(
+                        "a bare {flag} grants nothing; write {flag}={what}"
+                    )));
+                };
+                for item in list.split(',') {
+                    match flag {
+                        "--allow-net" => p.grants.add_net_host(item)?,
+                        "--allow-env" => p.grants.add_env_name(item)?,
+                        _ => p.grants.add_read_prefix(item)?,
+                    }
+                }
+            }
+            "--ca-cert" if allow_grants => {
+                let v = value("--ca-cert")?;
+                p.grants.add_ca_cert(&v)?
+            }
+            "--allow-private-net" if allow_grants && inline.is_none() => {
+                p.grants.allow_private_net = true
+            }
+            "--args" if allow_grants => p.args = Some(value("--args")?),
+            "--memory-mb" if allow_grants => {
+                p.limits.memory_mb = value("--memory-mb")?
+                    .parse()
+                    .ok()
+                    .filter(|n: &u64| *n >= 16)
+                    .ok_or_else(|| {
+                        usage("--memory-mb must be a whole number of MiB, at least 16".into())
+                    })?;
+            }
+            "--cpu" if allow_grants => {
+                p.limits.cpus = value("--cpu")?
+                    .parse()
+                    .ok()
+                    .filter(|n: &u32| *n >= 1)
+                    .ok_or_else(|| {
+                        usage("--cpu must be a whole number of CPUs, at least 1".into())
+                    })?;
+            }
+            "--timeout-s" if allow_grants => {
+                let s: f64 = value("--timeout-s")?
+                    .parse()
+                    .ok()
+                    .filter(|s: &f64| s.is_finite() && *s > 0.0 && *s <= 86_400.0)
+                    .ok_or_else(|| {
+                        usage("--timeout-s must be a positive number of seconds".into())
+                    })?;
+                p.limits.timeout = Duration::from_secs_f64(s);
+            }
+            "-o" | "--output" if !allow_grants => p.output = Some(value("--output")?),
+            other => return Err(usage(format!("unknown flag {other}"))),
+        }
+    }
+    Ok(p)
+}
+
+fn one_positional(p: &Parsed, what: &str) -> Result<String, Error> {
+    match p.positional.as_slice() {
+        [one] => Ok(one.clone()),
+        [] => Err(Error::Usage(format!("missing {what}"))),
+        more => Err(Error::Usage(format!(
+            "expected one {what}, got {}",
+            more.len()
+        ))),
+    }
+}
+
+fn print_result(json: &str) -> Result<ExitCode, Error> {
+    let mut out = std::io::stdout().lock();
+    out.write_all(json.as_bytes())?;
+    out.flush()?;
+    Ok(ExitCode::SUCCESS)
+}
+
+fn real_main(argv: Vec<String>) -> Result<ExitCode, Error> {
+    let Some(cmd) = argv.first() else {
+        eprint!("{USAGE}");
+        return Ok(ExitCode::from(2));
+    };
+    let rest = &argv[1..];
+    match cmd.as_str() {
+        "-h" | "--help" | "help" => {
+            print!("{USAGE}");
+            Ok(ExitCode::SUCCESS)
+        }
+        "-V" | "--version" => {
+            println!("sugarbun {}", sugarbun::VERSION);
+            Ok(ExitCode::SUCCESS)
+        }
+        "run" => {
+            let p = parse(rest, true)?;
+            let file = PathBuf::from(one_positional(&p, "file")?);
+            let out = sugarbun::run_with(
+                &file,
+                &p.grants,
+                &p.limits,
+                p.args.as_deref(),
+                &RunConfig::default(),
+            )?;
+            print_result(&out.value_json)
+        }
+        "eval" => {
+            let p = parse(rest, true)?;
+            if p.args.is_some() {
+                return Err(Error::Usage("--args does not apply to eval".into()));
+            }
+            let code = one_positional(&p, "expression")?;
+            let out = sugarbun::eval(&code, &p.grants, &p.limits, &RunConfig::default())?;
+            print_result(&out.value_json)
+        }
+        "bundle" => {
+            let p = parse(rest, false)?;
+            let entry = PathBuf::from(one_positional(&p, "entry")?);
+            let output = p.output.ok_or_else(|| {
+                Error::Usage("bundle needs -o <out.sugar> (or -o - for stdout)".into())
+            })?;
+            let artifact = sugarbun::bundle_with(&entry, &mut |d| eprintln!("{d}"))?;
+            let bytes = artifact.to_bytes();
+            if output == "-" {
+                std::io::stdout().write_all(&bytes)?;
+                eprintln!("sha256 {}", artifact.hash);
+            } else {
+                std::fs::write(&output, &bytes)
+                    .map_err(|e| Error::Usage(format!("{output}: {e}")))?;
+                println!("{}  {output}", artifact.hash);
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        "check" => {
+            let p = parse(rest, false)?;
+            let file = PathBuf::from(one_positional(&p, "file")?);
+            sugarbun::check(&file, &mut |d| eprintln!("{d}"))?;
+            eprintln!("ok: {}", file.display());
+            Ok(ExitCode::SUCCESS)
+        }
+        other => Err(Error::Usage(format!("unknown command {other:?}"))),
+    }
+}

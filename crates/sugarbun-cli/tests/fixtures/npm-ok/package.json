@@ -1,0 +1,1 @@
+{ "name": "my-tool", "private": true, "dependencies": { "my-tool-lib": "file:./vendor/my-tool-lib" } }

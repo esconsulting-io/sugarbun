@@ -2,7 +2,7 @@
 
 sugarbun runs one sandboxed TypeScript or JavaScript tool and gives you JSON back.
 
-> Nothing here ships yet. This repository is the plan. Implementation has not started. The commands below are the design. There is no binary and no wheel today.
+> First working version, not published. Built and tested on glibc Linux (`libjavascriptcoregtk-6.0`). macOS passes the test suite in CI (GitHub's Apple Silicon runner) but nobody has run it by hand. What works, what is stubbed, and the open calls are in [docs/implementation.md](docs/implementation.md).
 
 ## Highlights
 
@@ -23,9 +23,9 @@ You hand it a `.ts`, `.js`, `.mjs`, or `.cjs` file, or a `.sugar` file you alrea
 
 A few boundaries, so nobody has to guess.
 
-- **Not Node.** No `fs`, no `process`, no `require("crypto")`. A package that needs a Node built-in fails the bundle. WebCrypto is a separate host API, and that one is in: `crypto.subtle`, `crypto.getRandomValues`, `crypto.randomUUID`.
+- **Not Node.** No `fs`, no `process`, no `require("crypto")`. A package that needs a Node built-in fails the bundle, unless an npm package of that name (such as `buffer` or `events`) is installed. WebCrypto is a separate host API, and that one is in: `crypto.subtle`, `crypto.getRandomValues`, `crypto.randomUUID`.
 - **Not a Deno clone.** The flags look familiar. There is no `Deno` namespace. `Deno.env.get` becomes `sugarbun.env.get`.
-- **Not a browser.** No DOM. No `setTimeout` in the first cut.
+- **Not a browser.** No DOM. Timers, `AbortController`, `atob`/`btoa`, and `structuredClone` are there; the run deadline still bounds them.
 - **Not a host, and not a trust platform.** sugarbun runs a file. It does not store it, sign it, or decide who was allowed to submit it. Hash locking and signing belong to whatever calls sugarbun. AgentFlow is the first of those.
 - **Not Windows, and not a daemon.** macOS and Linux. One run, then exit.
 
@@ -71,11 +71,11 @@ deno run --allow-net=api.example.com tool.ts
 sugarbun run tool.ts --allow-net=api.example.com
 ```
 
-Fetch, env, files, WebCrypto, npm, `check`, `.sugar`, limits, Python, and the rest of that translation are in [Getting started](docs/getting-started.md). None of those commands run today.
+Fetch, env, files, WebCrypto, npm, `check`, `.sugar`, limits, Python, and the rest of that translation are in [Getting started](docs/getting-started.md). They run from a source build today (see below).
 
 ## Installation
 
-Planned. Not published.
+Not published yet. The wheel below is the target. Until then, build from source.
 
 ```bash
 pip install sugarbun
@@ -85,19 +85,29 @@ That wheel is the install we are aiming at. It carries the `sugarbun` CLI, so Py
 
 On Linux you also install the distro `libjavascriptcoregtk`, with apt or yum. The wheel does not include that library, and we do not build WebKit. Debian 13 is the image this plan pins. Package names, the wheel policy, and what a future build needs are in [Prerequisites](docs/decisions.md#prerequisites).
 
-There is no source build to follow yet.
+From source on Linux:
+
+```bash
+sudo apt-get install libjavascriptcoregtk-6.0-dev
+cargo build --release              # target/release/sugarbun
+scripts/setup-cgroup.sh            # isolated runs need a delegated cgroup v2 (SUGARBUN_CGROUP)
+```
+
+On Linux a run fails closed unless `SUGARBUN_CGROUP` points at a delegated cgroup v2 directory and the caller runs inside that tree. `scripts/setup-cgroup.sh -- <command>` sets both up. Build and test details are in [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## Feedback and contributing
 
 The useful work right now is the plan. Read [docs/decisions.md](docs/decisions.md) and react to it. A **proposal** there is a default, not a decision anyone has signed. If the default is wrong, say so on the open question.
 
-How that works today is [CONTRIBUTING.md](CONTRIBUTING.md). There is no runtime to patch yet.
+How to build, test, and benchmark it is in [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## Further reading
 
 - [Getting started](docs/getting-started.md) — the planned commands, with examples, and the Deno cheat sheet.
-- [Decisions and open questions](docs/decisions.md) — settled calls, and the defaults still open. Benchmarks are listed there. No numbers yet.
+- [Decisions and open questions](docs/decisions.md) — settled calls, and the defaults still open. Benchmarks are listed there.
 - [Order of work](docs/decisions.md#order-of-work) — macOS CLI, then glibc Linux, then a microVM guest that already has the library.
+- [Implementation status](docs/implementation.md) — what the first version does, the defaults it took, and the calls it needs from Luke.
+- [Benchmark results](bench/RESULTS.md) — measured against Deno on one Linux VM.
 - [Architecture](docs/architecture.md) — the two processes, and why `fetch` lives in the parent.
 - [Security](docs/security.md) — who the sandbox is for, and what it refuses to promise.
 - [License](LICENSE)

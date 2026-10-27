@@ -1,0 +1,54 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  linux:
+    name: Linux (Ubuntu 24.04, full suite in a delegated cgroup)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Free disk space (two target dirs, Linux and the macOS type-check)
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL && df -h /
+      - uses: actions/checkout@v4
+      - name: Install libjavascriptcoregtk-6.0
+        run: sudo apt-get update && sudo apt-get install -y libjavascriptcoregtk-6.0-dev python3-venv
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Toolchain
+        run: rustup show
+      - name: scripts/ci.sh
+        run: scripts/ci.sh
+
+  debian-13:
+    name: Debian 13 pin (build + engine tests)
+    runs-on: ubuntu-24.04
+    container: debian:trixie
+    steps:
+      - name: Install build dependencies
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends ca-certificates curl git build-essential pkg-config libjavascriptcoregtk-6.0-dev
+          curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
+      - uses: actions/checkout@v4
+      - name: Build and run the in-process tests
+        run: |
+          . "$HOME/.cargo/env"
+          cargo build -p sugarbun-cli
+          cargo test -p sugarbun --lib
+          ldd target/debug/sugarbun | grep javascriptcoregtk-6.0
+
+  macos:
+    name: macOS (Apple Silicon, no cgroup)
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build
+        run: cargo build -p sugarbun-cli -p sugarbun-ffi
+      - name: Engine tests
+        run: cargo test -p sugarbun --lib
+      - name: CLI and C ABI tests (setrlimit + process-group kill + memory watchdog, no cgroup)
+        run: cargo test -p sugarbun-cli -p sugarbun-ffi --no-fail-fast

@@ -1,0 +1,149 @@
+# Implementation status
+
+This page tracks the first working version against the plan. The plan itself is [decisions](decisions.md), [architecture](architecture.md), and [security](security.md). Where this page and the plan disagree, the plan is the intent and this page says what the code does today.
+
+Luke answered every call this page used to list as open (2026-10-26). Those answers are now built. They are recorded under [Luke's answers](#lukes-answers), each with what the code does.
+
+## Platforms
+
+| Target | State |
+| --- | --- |
+| `x86_64-unknown-linux-gnu`, Ubuntu 24.04, `libjavascriptcoregtk-6.0` 2.52.6 | Built, tested, benchmarked. |
+| Debian 13 (the pin) | A CI job builds the CLI and runs the engine unit tests in a `debian:trixie` container. Not run by hand. |
+| `aarch64-apple-darwin` | The Rust test suite passes on GitHub's `macos-14` Apple Silicon runner. Nobody has run it by hand. There are no macOS benchmarks, and the Python tests have not run there. `scripts/check-macos.sh` type-checks it from Linux. |
+| `x86_64-apple-darwin`, `aarch64-unknown-linux-gnu` | Not attempted. |
+
+## What works
+
+- `sugarbun-sys`: hand-trimmed, checked-in bindings. GLib `jsc/jsc.h` on Linux, linked dynamically through `pkg-config javascriptcoregtk-6.0`. The JavaScriptCore C API on macOS. No bindgen at build time, no libclang. See `crates/sugarbun-sys/BINDINGS.md`.
+- `sugarbun::engine`: one safe API over both backends (context, eval, values, JSON, `Uint8Array`, host functions, exceptions). Not `Send`. Only the worker uses it to run guest code.
+- `sugarbun run` on `.ts`, `.js`, `.mjs`, `.cjs`, and `.sugar`; `sugarbun bundle`; `sugarbun check`; `sugarbun eval`.
+- The stdout/stderr contract: stdout is exactly `JSON.stringify` of the return value, with no trailing newline. `console.*` goes to stderr. A throw, a non-JSON value, or a promise that never settles means empty stdout and a non-zero exit. Guest stacks are mapped back to the original files through the source map.
+- Grants: `--allow-net=HOST[:PORT]`, `--allow-env=NAME`, `--allow-read=PATH`, and `--ca-cert=PEM`. Lists can be comma-separated or repeated, and flags go before or after the file. Default deny. A bare flag is a usage error.
+- The parent/worker split. The parent re-execs the same binary as `--worker` with an empty environment, its own process group, and the channel on fd 3.
+  - On Linux the worker joins a cgroup v2 leaf (`memory.max`, `memory.swap.max=0`, `cpu.max`) before exec. On the deadline the parent sends `SIGKILL` to the group. Runs fail closed when `SUGARBUN_CGROUP` is unset or unusable.
+  - The worker exits as soon as its channel closes, on both platforms.
+  - SIGTERM, SIGINT, or SIGHUP to the CLI kills the worker's group, reaps it, and removes its leaf.
+- `fetch` over the socketpair. The parent enforces:
+  - `https` only, and exact host and port (a bare host is port 443). An IP literal passes only when it is listed exactly.
+  - A re-check on every redirect (5 max).
+  - Refusal of loopback, private, link-local, CGNAT, and metadata addresses, for listed IP literals too, unless `--allow-private-net` is set. Its resolver only hands vetted addresses to the connector, so a DNS answer cannot swap one in later.
+  - Bodies capped at 1 MiB each way, methods GET/POST/PUT/PATCH/DELETE only, at most 8 requests in flight, and the run deadline.
+  - Trust in the Mozilla roots plus any `--ca-cert` files. No cookie jar. Proxy env vars are ignored.
+  - Each request has its own HTTP agent, so an `AbortSignal` abort, the deadline, or the worker exiting shuts that connection down in the parent.
+- `sugarbun.env.get`, `sugarbun.readText`, `sugarbun.readBytes`. Reads are canonicalized and checked against the granted prefix, so symlink and `..` escapes fail.
+- WebCrypto in Rust (RustCrypto + `getrandom`): `getRandomValues` (65536-byte cap), `randomUUID`, and `subtle` with `digest` (SHA-256/384/512), HMAC, AES-GCM (128/256), and ECDSA P-256. It covers `generateKey`, `importKey`, `exportKey` (raw/jwk, plus spki/pkcs8 for EC), `sign`, `verify`, `encrypt`, and `decrypt`. Anything else throws `NotSupportedError`.
+- Host globals:
+  - `console`, `fetch`, `Headers`, `Request`, `Response`, `AbortController`, `AbortSignal` (`abort`, `timeout`, `any`).
+  - Timers: `setTimeout`, `clearTimeout`, `setInterval`, `clearInterval`, bounded by the run deadline.
+  - `queueMicrotask`, `atob`, `btoa`, `structuredClone`.
+  - `TextEncoder`, `TextDecoder`, `URL`, `URLSearchParams`, `DOMException`, `crypto`, `CryptoKey`, `SubtleCrypto`, `sugarbun`.
+- The npm path. Next to the nearest `package.json`, the parent runs `npm ci --ignore-scripts --no-audit --no-fund` (which needs a lockfile), then rolldown bundles from `node_modules`.
+- Both Node built-in layers:
+  - Layer 1 is a rolldown resolve hook. It refuses every `node:*` specifier, URL imports, `jsr:`, `npm:`, and bare builtin names with no package of that name installed. Each error names the package, the file, the line, and the import. An installed package named after a builtin (`events`, `buffer`, ...) is bundled.
+  - Layer 2 is an SWC pass with scope resolution. It flags unbound `process`, `Buffer`, `require`, `__dirname`, `__filename`, `global`, and `setImmediate`.
+    - A `typeof` check, an `x?.` use, and any use in the guarded rest of that expression or statement are warnings. The guarded rest is the right side of `&&`/`||`/`??`, and both branches of `?:`/`if`, for the same name.
+    - An unguarded use is an error.
+    - A `.sugar` run repeats layer 2 on `code`.
+- `.sugar` format 1. The bytes are canonical JSON, with a SHA-256 returned by `bundle` and never checked by `run`. An unknown format is refused. The shape of `code` (an async wrapper around the bundle) is internal.
+- The C ABI (`crates/sugarbun-ffi`, header `include/sugarbun.h` generated by cbindgen and checked by a test, ABI version 1):
+  - `sugarbun_run` and `sugarbun_bundle`.
+  - `sugarbun_engine_new(config, limits)` and `sugarbun_eval`, which runs each eval in a sandboxed worker.
+  - The free functions, `sugarbun_last_error`, and a version field on every struct.
+- Python (`bindings/python`, PyO3 + maturin):
+  - `run`, `bundle`, `Context.eval`, and `Context.run`, plus `run_async`, `bundle_async`, and `AsyncContext`. Every call spawns the CLI. The GIL is released while it runs.
+  - Cancelling an asyncio task, or Ctrl-C on a blocking call, sends SIGTERM to the CLI, which kills the worker's group.
+  - Errors map to exception classes by exit code. A missing CLI raises `CliNotFoundError`. `ca_certs=[...]` adds trust roots.
+  - `scripts/build-wheel.sh` puts the CLI inside the wheel.
+- Benchmarks: `bench/run.sh`, with results in `bench/RESULTS.md`.
+
+## Open-question defaults this code takes
+
+Each of these is the default (or now the decision) from [Open questions](decisions.md#open-questions).
+
+| Question | What the code does |
+| --- | --- |
+| 3 soname | Links `javascriptcoregtk-6.0`. |
+| 6 promises / TLA | Decided. The bundle is wrapped in an async function, and the job pump runs until the result settles or no timer and no `fetch` is left. No native module loader. |
+| 7 syntax / source maps | Types are stripped by rolldown (oxc). Source maps are kept and used for guest stacks and diagnostics. JSX is not blocked if a `.jsx`/`.tsx` file is imported. |
+| 9 flag names | Deno names. Flags go before or after the file. Bare flags grant nothing (they error). |
+| 10 domain allowlist | Decided. Host and port (a bare host is 443), exact IP literals, private ranges blocked without `--allow-private-net`, and `--ca-cert` adds to the Mozilla roots. |
+| 13 file access | As written. |
+| 14 caps | 128 MiB, 1 CPU, 30 s, overridable. Fails closed without a delegated cgroup. `SUGARBUN_CGROUP`. |
+| 15 second process | Yes: the same binary, an internal `--worker` flag, and a process-group `SIGKILL`. |
+| 16 macOS caps | `RLIMIT_CPU` (timeout + 1 s) and the process-group kill. **Not `RLIMIT_AS`**: macOS rejects it with `EINVAL`, so memory is a 5 ms parent-side watchdog (see Known issues). |
+| 17 network | The guest has no socket API and the worker code path does no HTTP. No seccomp or network namespace. |
+| 19 OS file sandbox | Path checks only. |
+| 20–23 process model | A library plus the CLI. No daemon. One context, one script, one process. Guest code always runs in a worker (question 21, decided). |
+| 24 Python | Decided. PyO3 + maturin. No in-process eval. The wheel carries the CLI. |
+| 25 C ABI | cbindgen. ABI version 1 (bumped for the CA fields and the new `sugarbun_engine_new`). Unstable until 1.0. |
+| 26, 27 | No napi binding, no second language. |
+| 28 values | JSON only, across the CLI, the C ABI, and Python. |
+| 29 GIL | Decided. Released while any worker runs. Async API on asyncio. No pool or concurrency cap. |
+| 30 Tokio | None on the worker or in the public API. A current-thread runtime exists only inside the bundle step. |
+| 31 cancel | Decided. Kill the worker group: SIGTERM to the CLI, an asyncio task cancel, or Ctrl-C. No `cancel()` handle. |
+| 33 toolchain | Edition 2024, Rust 1.99.1 pinned in `rust-toolchain.toml`. |
+| 34 names | As proposed. The binary crate is `sugarbun-cli`, and its binary is `sugarbun`. |
+| 37 bundler | rolldown 1.2.15 through its Rust API (`Bundler::with_plugins` + `generate`), with `block_on` confined to the bundle step. SWC runs layer 2 and the ESM-to-classic-script wrap. |
+| 40 polyfills | Decided: none. `Buffer` comes from the `buffer` npm package when a tool needs it. |
+| 41 cache | Decided: none in v1. Every source `run` does `npm ci --ignore-scripts` and a fresh bundle. |
+| 42 errors vs warnings | Decided. Guarded uses (including the guarded rest of the expression) warn, and unguarded uses fail. |
+| 43 overrides | None. |
+| 44 check | Shipped. |
+| 49 format | Only format 1 is accepted. A different version or engine target is logged. |
+| 50 WebCrypto | As written (algorithms above). |
+| 51 framing | One socketpair. A 4-byte BE length, then a 4-byte BE header length, a JSON header, and the raw body. Worker messages are `fetch` and `abort`. The parent refuses a frame over 1 MiB + 64 KiB before reading it, then stops serving that worker. |
+| 52 HTTP client | Blocking (ureq 3 + rustls), one parent thread and one agent per request. |
+
+## Luke's answers
+
+The numbers are the ones this page used before the answers came in.
+
+| # | Call | Answer | What the code does |
+| --- | --- | --- | --- |
+| 1 | Exit codes | Accepted | 0 ok, 1 guest, 2 usage, 3 install/bundle/check, 4 limit, 5 sandbox setup. The worker also uses 70 (internal) and 71 (its parent went away). A cancelled CLI exits 128 + the signal number. |
+| 2 | No trailing newline | Accepted | stdout is exactly `JSON.stringify` of the value. |
+| 3, 4 | Ports and IP literals | Changed | A bare host means port 443, and `host:port` grants that port. An IP literal is allowed when listed exactly, in the grant and the URL. Private, loopback, link-local, CGNAT, and metadata addresses stay blocked without `--allow-private-net`. |
+| 5 | Header ownership | Accepted | The parent drops guest-set `Host`, `Content-Length`, `Transfer-Encoding`, `Connection`, `Upgrade`, `TE`, `Trailer`, `Expect`, and `Proxy-*`. It drops `Authorization` and `Cookie` on a cross-host redirect. 303 (and 301/302 after POST) become GET. |
+| 6 | Trust roots | Changed | The webpki Mozilla roots by default. `--ca-cert=PATH` (repeatable; Python `ca_certs`, C `ca_cert_paths`) adds PEM certificates to them. `SSL_CERT_FILE` is no longer read. |
+| 7 | `--allow-private-net` | Accepted | |
+| 8 | Bare `--allow-read` refused | Accepted | A prefix that does not exist is a usage error. |
+| 9 | `PermissionDenied` / `NotFound` | Accepted | |
+| 10 | Flag values | Accepted | `--timeout-s` fractional, `--memory-mb` ≥ 16, `--cpu` a whole number. |
+| 11, 22 | `eval` and in-process eval | Changed | `sugarbun eval`, Python `Context` / `AsyncContext`, and C `sugarbun_eval` all run in a sandboxed worker with the same grants and caps, so `fetch` works through the parent. There is no in-process execution path, and the old in-process `fetch` error is gone. Each eval is a fresh worker; nothing carries over. |
+| 12 | `bundle -o` | Accepted | |
+| 13 | npm install scripts | Changed | Always `npm ci --ignore-scripts --no-audit --no-fund`. No opt-in. |
+| 14 | CJS default export | Accepted | `module.exports`. |
+| 15 | Rolldown `browser` platform | Accepted | |
+| 16 | Builtin-named npm packages | Changed | Allowed when installed in `node_modules`, then resolved and inlined like any dependency. No manifest. `node:*` and uninstalled builtin names stay refused. |
+| 17 | Throwing getter on `globalThis.process` | Decided: none | Guarded uses warn (Q42, below). `globalThis['process']` is `undefined`. |
+| 18 | Extra globals | Changed | Added timers bounded by the deadline, `atob`/`btoa`, `structuredClone`, `queueMicrotask`, and `AbortController`/`AbortSignal`. The signal really cancels an in-flight `fetch`: the parent shuts that connection down. |
+| 19 | Default export call | Accepted | No `--args` means no argument. The result is awaited. |
+| 20 | Hardening | Accepted | `RLIMIT_CORE=0`, `PR_SET_PDEATHSIG` on Linux, the worker joining its leaf between fork and exec, and stale leaves swept. |
+| 21 | Cgroup layout | Accepted | |
+| 23 | GIL | Changed | Released while waiting on the worker. Added `run_async`, `bundle_async`, and `AsyncContext` (`await ctx.eval(...)`, `await ctx.run(...)`). No pool, queue, or concurrency cap. |
+| 24 | Cancel | Changed | Cancelling the asyncio task sends SIGTERM to the CLI, which kills the worker's process group, reaps it, and removes its leaf. SIGKILL follows after 5 s. No `cancel()` handle. |
+| 25 | FFI details | Accepted | Extended with `ca_cert_paths`/`ca_cert_count` and `sugarbun_engine_new(config, limits)`. ABI version 1. |
+| 26 | `.sugar` wrapper | Internal | The async wrapper and its `globalThis.__sugarbun_entry` stay internal. They are not part of the format contract, and no format surface was added. |
+| 27 | macOS orphan | Changed | The worker exits as soon as its fd 3 channel to the parent closes, on both platforms. The 5 ms memory watchdog's overshoot is documented as a known limitation. |
+| 28 | Python API shape | Accepted, extended | `run(path, *, allow_net, allow_env, allow_read, allow_private_net, ca_certs, args, timeout_s, memory_mb, cpu, cli)` returns `RunResult(value, json, stderr)`. `Context` / `AsyncContext` take the same options. `bundle` returns `Artifact(...)`. |
+| Q40 | `Buffer` polyfill | Dropped | Tools install the `buffer` npm package. |
+| Q41 | Bundle cache | Dropped for v1 | There was no cache code to remove. Documented. |
+| Q42 | Guarded globals | Changed | A guarded use, and the guarded rest of the expression (`typeof global == 'object' && global && ...`), is a warning. An unguarded use is an error. The lodash-es known issue is fixed. |
+
+## Stubbed or not built
+
+- seccomp, a network namespace, Landlock, and `sandbox-exec` (still open in questions 17 and 19).
+- Streaming request and response bodies (`Response.body` is `null`), `Blob`, `FormData`, `EventTarget`, and `Event` as globals.
+- RSA, AES-CBC/CTR/KW, PBKDF2, HKDF, `deriveBits`/`deriveKey`, and `wrapKey`/`unwrapKey` in WebCrypto.
+- Out of scope by request: hash locking, signing, verifying, and storage.
+
+## Known issues and limitations
+
+- **The macOS memory cap can overshoot.** It is a parent-side watchdog that polls the worker's physical footprint every 5 ms (`proc_pid_rusage`) and kills its group above `--memory-mb`. An allocation burst between two polls lands before the kill. Linux uses the cgroup `memory.max`, which has no such gap.
+- **Rolldown drops an empty top-level `while (true) {}`.** It treats the loop as side-effect free, so a script made only of that loop never spins. Loops with a body are kept. This is the bundler's behaviour, not sugarbun's.
+- **A supervisor killed with SIGKILL leaves its cgroup leaf** until the next run sweeps it. SIGTERM, SIGINT, and SIGHUP clean up properly, and that is what Python cancellation sends first.
+- **A finished result does not wait for pending timers.** Once the default export settles, the worker writes the result and exits, even if a `setInterval` is still scheduled. That differs from Deno, which waits for the event loop to drain.
+- **Library and FFI callers keep parent HTTP threads briefly after a run ends.** Every in-flight request is shut down when the worker's channel closes, and those threads exit soon after. The CLI exits, so this does not apply to it.
+- **The binary is 22 MB stripped.** rolldown, oxc, SWC, and rustls are all linked, because a source `run` needs the bundler.
+- **`memory.peak` is lower than the worker's RSS.** The cgroup does not charge shared library pages that were already in the page cache, while RSS counts them. Both numbers are in `bench/RESULTS.md`.

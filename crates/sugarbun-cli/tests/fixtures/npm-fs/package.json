@@ -1,0 +1,1 @@
+{ "name": "fs-tool", "private": true, "dependencies": { "fs-lib": "file:./vendor/fs-lib" } }

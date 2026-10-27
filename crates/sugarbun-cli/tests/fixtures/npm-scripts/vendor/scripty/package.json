@@ -1,0 +1,2 @@
+{ "name": "scripty", "version": "1.0.0", "type": "module", "main": "index.js",
+  "scripts": { "install": "node -e \"require('fs').writeFileSync('../../ran-dep-install', 'x')\"" } }

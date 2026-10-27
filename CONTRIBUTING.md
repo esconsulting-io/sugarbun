@@ -1,7 +1,33 @@
 # Contributing
 
-sugarbun is a plan. There is no runtime to patch yet.
+The plan is [docs/decisions.md](docs/decisions.md). Decisions in that file are settled. Anything marked **proposal** is a default, not a decision anyone has signed. If a default is wrong, the open question is the place to say so. What the code does today, and the calls it made that the plan does not cover, are in [docs/implementation.md](docs/implementation.md).
 
-The useful work is reading [docs/decisions.md](docs/decisions.md) and reacting to it. Decisions in that file are settled. Anything marked **proposal** is a default, not a decision anyone has signed. If a default is wrong, the open question is the place to say so.
+How a run is put together is in [docs/architecture.md](docs/architecture.md). The threat model is in [docs/security.md](docs/security.md).
 
-The planned commands are in [docs/getting-started.md](docs/getting-started.md). How a run is put together is in [docs/architecture.md](docs/architecture.md). The threat model is in [docs/security.md](docs/security.md). What a future build will need, once there is code, is in [Prerequisites](docs/decisions.md#prerequisites). There is no source build to follow today.
+## Build and test (Linux)
+
+```bash
+sudo apt-get install libjavascriptcoregtk-6.0-dev   # Debian 13 / Ubuntu 24.04
+cargo build                                        # rust-toolchain.toml pins the compiler
+scripts/setup-cgroup.sh -- cargo test              # isolated runs need a delegated cgroup v2
+scripts/ci.sh                                      # everything CI runs: fmt, clippy, tests, Python, macOS type-check
+```
+
+Isolated runs fail closed without `SUGARBUN_CGROUP`. `scripts/setup-cgroup.sh` creates `/sys/fs/cgroup/sugarbun` for your user (sudo once). With `--`, it runs the command from `/sys/fs/cgroup/sugarbun/host`, which is where a supervisor has to live.
+
+The npm tests need `npm` on `PATH`. They use `file:` dependencies, so they do not need the registry.
+
+Python bindings:
+
+```bash
+python3 -m venv .venv && .venv/bin/pip install maturin pytest
+(cd bindings/python && VIRTUAL_ENV=$PWD/../../.venv ../../.venv/bin/maturin develop)
+SUGARBUN_CLI=$PWD/target/debug/sugarbun scripts/setup-cgroup.sh -- .venv/bin/pytest bindings/python/tests
+scripts/build-wheel.sh                             # wheel with the CLI inside
+```
+
+macOS cannot be run from the Linux VM. The `macos` CI job builds and runs the Rust tests on a real Mac (GitHub `macos-14`). `scripts/check-macos.sh` type-checks the macOS backend from Linux (it needs `pip install ziglang`).
+
+The C header `crates/sugarbun-ffi/include/sugarbun.h` is generated. After changing the ABI, run `UPDATE_HEADER=1 cargo test -p sugarbun-ffi header`.
+
+Benchmarks: `bench/run.sh`, see [bench/README.md](bench/README.md).

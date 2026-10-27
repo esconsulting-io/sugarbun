@@ -1,0 +1,48 @@
+[package]
+name = "sugarbun"
+description = "sugarbun engine: bundle, run, permissions, host fetch, evaluation"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+sugarbun-sys.workspace = true
+libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+url = "2"
+base64 = "0.22"
+sourcemap = "9"
+
+# WebCrypto (question 50): RustCrypto plus getrandom.
+getrandom = "0.3"
+sha2 = "0.10"
+hmac = "0.12"
+aes-gcm = "0.10"
+p256 = { version = "0.13", features = ["ecdsa", "pkcs8"] }
+
+# The parent's HTTP client (question 52: blocking, on parent threads).
+ureq = { version = "3.5", default-features = false, features = ["rustls"] }
+webpki-root-certs = "1"
+
+# Bundler (question 37: rolldown) and the layer 2 checker (SWC).
+rolldown = "1.2.15"
+rolldown_common = "1.2.15"
+rolldown_error = "1.2.15"
+tokio = { version = "1", default-features = false, features = ["rt"] }
+anyhow = "1"
+swc_common = "26"
+swc_ecma_ast = "29"
+swc_ecma_parser = "46"
+swc_ecma_visit = "29"
+swc_ecma_transforms_base = "50"
+
+[dev-dependencies]
+tempfile = "3"
+criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support"] }
+
+[[bench]]
+name = "engine"
+harness = false

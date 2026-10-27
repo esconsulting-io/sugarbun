@@ -1,0 +1,202 @@
+//! Messages on the socketpair between the supervisor and the worker.
+//!
+//! Each frame is a 4-byte big-endian length, then that many bytes. The bytes
+//! are a 4-byte big-endian header length, a JSON header, and a raw body. The
+//! worker sees this channel as file descriptor [`WORKER_FD`]; stdout stays the
+//! JSON return value and stderr stays the logs.
+//!
+//! The parent treats every frame from the worker as hostile input and refuses
+//! a length above [`MAX_WORKER_FRAME`] before reading the rest.
+
+use std::io::{self, Read, Write};
+
+use serde::{Deserialize, Serialize};
+
+/// The inherited descriptor the worker reads and writes frames on.
+pub const WORKER_FD: i32 = 3;
+
+/// Request and response bodies are capped at 1 MiB each.
+pub const MAX_BODY: usize = 1024 * 1024;
+
+/// Header budget on top of the body cap.
+pub const HEADER_BUDGET: usize = 64 * 1024;
+
+/// The largest frame the parent will read from the worker.
+pub const MAX_WORKER_FRAME: usize = MAX_BODY + HEADER_BUDGET;
+
+/// At most this many `fetch` calls may be waiting on the parent.
+pub const MAX_IN_FLIGHT: usize = 8;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Mode {
+    /// A bundled tool: call the default export.
+    Module,
+    /// `sugarbun eval`: the completion value of the script is the result.
+    Eval,
+}
+
+/// First frame, parent to worker.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Init {
+    pub mode: Mode,
+    pub code: String,
+    pub source_url: String,
+    pub source_map: Option<String>,
+    /// The raw `--args` JSON, already validated by the parent.
+    pub args: Option<String>,
+    /// Granted names only. `None` means granted but unset.
+    pub env: Vec<(String, Option<String>)>,
+    /// Canonical absolute prefixes.
+    pub read_prefixes: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "t", rename_all = "lowercase")]
+pub enum WorkerMsg {
+    /// The guest aborted this request (`AbortSignal`). The parent stops the
+    /// HTTP call and sends no answer for it.
+    Abort { id: u32 },
+    Fetch {
+        id: u32,
+        method: String,
+        url: String,
+        headers: Vec<(String, String)>,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "t", rename_all = "lowercase")]
+pub enum ParentMsg {
+    Response {
+        id: u32,
+        status: u16,
+        status_text: String,
+        url: String,
+        redirected: bool,
+        headers: Vec<(String, String)>,
+    },
+    Error {
+        id: u32,
+        message: String,
+    },
+}
+
+#[derive(Debug)]
+pub enum FrameError {
+    Io(io::Error),
+    TooLarge(usize),
+    Malformed(String),
+}
+
+impl std::fmt::Display for FrameError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            FrameError::Io(e) => write!(f, "{e}"),
+            FrameError::TooLarge(n) => write!(f, "frame of {n} bytes is over the cap"),
+            FrameError::Malformed(m) => write!(f, "malformed frame: {m}"),
+        }
+    }
+}
+
+impl From<io::Error> for FrameError {
+    fn from(e: io::Error) -> Self {
+        FrameError::Io(e)
+    }
+}
+
+pub fn encode<H: Serialize>(header: &H, body: &[u8]) -> Vec<u8> {
+    let h = serde_json::to_vec(header).expect("headers serialize");
+    let total = 4 + h.len() + body.len();
+    let mut out = Vec::with_capacity(4 + total);
+    out.extend_from_slice(&(total as u32).to_be_bytes());
+    out.extend_from_slice(&(h.len() as u32).to_be_bytes());
+    out.extend_from_slice(&h);
+    out.extend_from_slice(body);
+    out
+}
+
+pub fn write_frame<W: Write, H: Serialize>(w: &mut W, header: &H, body: &[u8]) -> io::Result<()> {
+    w.write_all(&encode(header, body))?;
+    w.flush()
+}
+
+/// Read one frame. `Ok(None)` is a clean end of stream.
+pub fn read_frame<R: Read, H: for<'de> Deserialize<'de>>(
+    r: &mut R,
+    max: usize,
+) -> Result<Option<(H, Vec<u8>)>, FrameError> {
+    let mut len = [0u8; 4];
+    match r.read_exact(&mut len) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
+        Err(e) => return Err(e.into()),
+    }
+    let len = u32::from_be_bytes(len) as usize;
+    if len > max {
+        return Err(FrameError::TooLarge(len));
+    }
+    if len < 4 {
+        return Err(FrameError::Malformed("short frame".into()));
+    }
+    let mut buf = vec![0u8; len];
+    r.read_exact(&mut buf)?;
+    let hlen = u32::from_be_bytes(buf[..4].try_into().unwrap()) as usize;
+    if 4 + hlen > len {
+        return Err(FrameError::Malformed(
+            "header length past end of frame".into(),
+        ));
+    }
+    let header = serde_json::from_slice(&buf[4..4 + hlen])
+        .map_err(|e| FrameError::Malformed(e.to_string()))?;
+    let body = buf.split_off(4 + hlen);
+    Ok(Some((header, body)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn round_trip() {
+        let msg = WorkerMsg::Fetch {
+            id: 7,
+            method: "POST".into(),
+            url: "https://a.example/x".into(),
+            headers: vec![("a".into(), "b".into())],
+        };
+        let bytes = encode(&msg, b"hello");
+        let (back, body): (WorkerMsg, Vec<u8>) = read_frame(&mut &bytes[..], MAX_WORKER_FRAME)
+            .unwrap()
+            .unwrap();
+        let WorkerMsg::Fetch { id, method, .. } = back else {
+            panic!("not a fetch")
+        };
+        assert_eq!(
+            (id, method.as_str(), body.as_slice()),
+            (7, "POST", &b"hello"[..])
+        );
+    }
+
+    #[test]
+    fn oversize_length_refused_before_reading() {
+        let mut bytes = ((MAX_WORKER_FRAME + 1) as u32).to_be_bytes().to_vec();
+        // No body follows: a reader that tried to read it would hit EOF instead.
+        let r: Result<Option<(WorkerMsg, Vec<u8>)>, _> =
+            read_frame(&mut &bytes[..], MAX_WORKER_FRAME);
+        assert!(matches!(r, Err(FrameError::TooLarge(_))));
+        bytes.clear();
+        let r: Result<Option<(WorkerMsg, Vec<u8>)>, _> = read_frame(&mut &bytes[..], 10);
+        assert!(matches!(r, Ok(None)));
+    }
+
+    #[test]
+    fn malformed_header_rejected() {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&8u32.to_be_bytes());
+        bytes.extend_from_slice(&100u32.to_be_bytes());
+        bytes.extend_from_slice(b"{}{}");
+        let r: Result<Option<(WorkerMsg, Vec<u8>)>, _> = read_frame(&mut &bytes[..], 1000);
+        assert!(matches!(r, Err(FrameError::Malformed(_))));
+    }
+}
