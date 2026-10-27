@@ -2,6 +2,8 @@
 //! caller's process, so none of them may outlive `sugarbun_run`. This is its
 //! own test binary so no other test's threads are counted.
 
+#![cfg(target_os = "linux")]
+
 use std::ffi::CString;
 use std::io::Write;
 use std::ptr;
@@ -9,7 +11,6 @@ use std::ptr;
 use sugarbun_ffi::*;
 
 #[test]
-#[cfg(target_os = "linux")]
 fn no_fetch_thread_outlives_the_run() {
     if std::env::var_os("SUGARBUN_CGROUP").is_none() {
         panic!(
