@@ -17,9 +17,9 @@ Oh and did we mention it's a lot safer?
 
 ## Overview
 
-JavaScript/Typescript are unique languages in a developer's toolbox. Because of the unique browser ecosystem, there are these magic bundlers that allow you to essentially have one source file that includes any dependent library you want to pull in automatically. Imagine a python file, `analyze.py`,  that analyzes some data but it starts with the entire source code of pandas as a global at the top of the file and then executes. That would never work right but in JavaScript. Yea, that's really how it works. 
+JavaScript/Typescript are unique languages in a developer's toolbox. Because of the unique browser ecosystem, there are these magic bundlers that allow you to essentially have one source file that includes any dependent library you want to pull in automatically. Imagine a python file, `analyze.py`, that analyzes some data but it starts with the entire source code of pandas as a global at the top of the file and then executes. That would never work right but in JavaScript. Yea, that's really how it works. 
 
-So if you can run it securely it's a great way for you to just run a bunch of one-off code whether its an agent writing it on the fly or it's a developer shipping it to you. 
+So if you can run it securely it's a great way for you to just run a bunch of one-off code whether it's an agent writing it on the fly or it's a developer shipping it to you. 
 
 For years, we used the amazing Deno runtime to run this stuff and SugarBun is designed to be as much of a drop-in replacement for `deno run` as we could get.  If you need javascript/typescript tools to run, you need a sandbox to run them in.  SugarBun is that sandbox.
 
