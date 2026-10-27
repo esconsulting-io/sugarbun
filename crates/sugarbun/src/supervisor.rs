@@ -729,50 +729,65 @@ fn serve(sock: UnixStream, init: Init, grants: Grants, client: net::Client, dead
                         break;
                     }
                 };
-                let (writer, inflight, grants) = (writer.clone(), inflight.clone(), grants.clone());
-                threads.push(thread::spawn(move || {
-                    let res =
-                        net::perform(&agent, &grants, &method, &url, &headers, body, deadline);
-                    let aborted = inflight
-                        .lock()
-                        .unwrap()
-                        .slots
-                        .get(&id)
-                        .is_none_or(|s| s.aborted);
-                    // Past the deadline the worker is about to be killed. An
-                    // answer now would only let it finish a run that is over.
-                    if Instant::now() < deadline {
-                        let mut w = writer.lock().unwrap();
-                        let _ = match (aborted, res) {
-                            (true, _) => {
-                                protocol::write_frame(&mut *w, &ParentMsg::Aborted { id }, &[])
+                let (out, slots, grants) = (writer.clone(), inflight.clone(), grants.clone());
+                let spawned =
+                    thread::Builder::new()
+                        .name("sugarbun-fetch".into())
+                        .spawn(move || {
+                            let res = net::perform(
+                                &agent, &grants, &method, &url, &headers, body, deadline,
+                            );
+                            let aborted = slots
+                                .lock()
+                                .unwrap()
+                                .slots
+                                .get(&id)
+                                .is_none_or(|s| s.aborted);
+                            // Past the deadline the worker is about to be killed. An
+                            // answer now would only let it finish a run that is over.
+                            if Instant::now() < deadline {
+                                let mut w = out.lock().unwrap();
+                                let _ = match (aborted, res) {
+                                    (true, _) => protocol::write_frame(
+                                        &mut *w,
+                                        &ParentMsg::Aborted { id },
+                                        &[],
+                                    ),
+                                    (false, Ok(r)) => protocol::write_frame(
+                                        &mut *w,
+                                        &ParentMsg::Response {
+                                            id,
+                                            status: r.status,
+                                            status_text: r.status_text,
+                                            url: r.url,
+                                            redirected: r.redirected,
+                                            headers: r.headers,
+                                        },
+                                        &r.body,
+                                    ),
+                                    (false, Err(message)) => protocol::write_frame(
+                                        &mut *w,
+                                        &ParentMsg::Error { id, message },
+                                        &[],
+                                    ),
+                                };
                             }
-                            (false, Ok(r)) => protocol::write_frame(
-                                &mut *w,
-                                &ParentMsg::Response {
-                                    id,
-                                    status: r.status,
-                                    status_text: r.status_text,
-                                    url: r.url,
-                                    redirected: r.redirected,
-                                    headers: r.headers,
-                                },
-                                &r.body,
-                            ),
-                            (false, Err(message)) => protocol::write_frame(
-                                &mut *w,
-                                &ParentMsg::Error { id, message },
-                                &[],
-                            ),
-                        };
+                            // A DNS lookup that timed out is still running on its
+                            // helper thread; the slot stays taken until it is gone.
+                            while helpers.load(std::sync::atomic::Ordering::SeqCst) > 0 {
+                                thread::sleep(Duration::from_millis(10));
+                            }
+                            slots.lock().unwrap().slots.remove(&id);
+                        });
+                match spawned {
+                    Ok(t) => threads.push(t),
+                    Err(e) => {
+                        inflight.lock().unwrap().slots.remove(&id);
+                        let message = format!("could not start the request: {e}");
+                        let msg = ParentMsg::Error { id, message };
+                        let _ = protocol::write_frame(&mut *writer.lock().unwrap(), &msg, &[]);
                     }
-                    // A DNS lookup that timed out is still running on its
-                    // helper thread; the slot stays taken until it is gone.
-                    while helpers.load(std::sync::atomic::Ordering::SeqCst) > 0 {
-                        thread::sleep(Duration::from_millis(10));
-                    }
-                    inflight.lock().unwrap().slots.remove(&id);
-                }));
+                }
                 // Reap finished threads so the list stays short on long runs.
                 threads.retain(|t: &thread::JoinHandle<()>| !t.is_finished());
             }

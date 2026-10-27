@@ -25,7 +25,18 @@ fn no_fetch_thread_outlives_the_run() {
         .unwrap()
         .join("sugarbun");
     assert!(cli.is_file(), "build the CLI first: {}", cli.display());
-    let threads = || std::fs::read_dir("/proc/self/task").unwrap().count();
+    // Only the parent's own request threads count: the bundler's pools and
+    // the test harness start threads of their own.
+    let fetch_threads = || {
+        std::fs::read_dir("/proc/self/task")
+            .unwrap()
+            .flatten()
+            .filter(|t| {
+                std::fs::read_to_string(t.path().join("comm"))
+                    .is_ok_and(|c| c.starts_with("sugarbun-"))
+            })
+            .count()
+    };
 
     // A tarpit: accepts and never speaks, so every fetch stalls in TLS.
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -82,27 +93,19 @@ fn no_fetch_thread_outlives_the_run() {
         max_stderr_bytes: 0,
     };
     let path = CString::new(tool.to_str().unwrap()).unwrap();
-    // The first bundle in a process starts the bundler's (rolldown's) global
-    // thread pool, which stays for the life of the process. Start it first so
-    // only fetch threads are counted.
-    let warm = dir.path().join("warm.ts");
-    std::fs::write(&warm, "export default () => 1;").unwrap();
-    let warm = CString::new(warm.to_str().unwrap()).unwrap();
-    let (mut json, mut err) = (ptr::null_mut(), ptr::null_mut());
-    let rc = unsafe {
-        sugarbun_run(
-            warm.as_ptr(),
-            &cfg,
-            &limits,
-            ptr::null(),
-            &mut json,
-            &mut err,
-        )
+    let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let sampler = {
+        let done = done.clone();
+        std::thread::spawn(move || {
+            let mut peak = 0;
+            while !done.load(std::sync::atomic::Ordering::SeqCst) {
+                peak = peak.max(fetch_threads());
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            peak
+        })
     };
-    assert_eq!(rc, SUGARBUN_OK);
-    unsafe { sugarbun_string_free(json) };
-    std::thread::sleep(std::time::Duration::from_millis(100));
-    let before = threads();
+    let (mut json, mut err) = (ptr::null_mut(), ptr::null_mut());
     let rc = unsafe {
         sugarbun_run(
             path.as_ptr(),
@@ -118,11 +121,14 @@ fn no_fetch_thread_outlives_the_run() {
         "the never-settling tool should hit the deadline"
     );
     unsafe { sugarbun_string_free(err) };
-    // Every fetch thread (and every helper) has been joined before
+    // Every fetch thread (and every DNS helper) has been joined before
     // sugarbun_run returned.
-    let after = threads();
-    assert!(
-        after <= before,
-        "threads before {before}, after {after}: a fetch thread outlived the run"
+    let after = fetch_threads();
+    done.store(true, std::sync::atomic::Ordering::SeqCst);
+    let peak = sampler.join().unwrap();
+    assert!(peak > 0, "no sugarbun-fetch thread was ever seen");
+    assert_eq!(
+        after, 0,
+        "{after} fetch threads outlived the run (peak {peak})"
     );
 }
