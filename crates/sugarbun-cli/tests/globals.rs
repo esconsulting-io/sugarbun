@@ -171,3 +171,141 @@ fn abort_controller_and_signal() {
         })
     );
 }
+
+#[test]
+fn web_streams_are_globals() {
+    let v = value(
+        r#"export default async () => {
+  const names = ["ReadableStream", "WritableStream", "TransformStream", "TextEncoderStream", "TextDecoderStream",
+    "ReadableStreamDefaultReader", "WritableStreamDefaultWriter", "ByteLengthQueuingStrategy", "CountQueuingStrategy"];
+  const types = names.map((n) => typeof (globalThis as any)[n]);
+  const upper = new TransformStream<string, string>({ transform(c, ctl) { ctl.enqueue(c.toUpperCase()); } });
+  const seen: string[] = [];
+  const sink = new WritableStream<string>({ write(c) { seen.push(c); } });
+  const src = new ReadableStream<string>({ start(c) { c.enqueue("a"); c.enqueue("b"); c.close(); } });
+  await src.pipeThrough(upper).pipeTo(sink);
+  const [l, r] = new ReadableStream({ start(c) { c.enqueue(1); c.close(); } }).tee();
+  const tee = [(await l.getReader().read()).value, (await r.getReader().read()).value];
+  // A multi-byte character split across chunks decodes whole.
+  const bytes = new TextEncoder().encode("é😀");
+  const split = new ReadableStream({ start(c) { for (const b of bytes) c.enqueue(new Uint8Array([b])); c.close(); } });
+  let text = "";
+  for await (const s of split.pipeThrough(new TextDecoderStream())) text += s;
+  const enc: number[] = [];
+  for await (const u of new ReadableStream({ start(c) { c.enqueue("\ud83d"); c.enqueue("\ude00"); c.close(); } }).pipeThrough(new TextEncoderStream())) enc.push(...u);
+  const d = new TextDecoder();
+  const streamed = d.decode(new Uint8Array([0xe2, 0x82]), { stream: true }) + d.decode(new Uint8Array([0xac]));
+  let cloneErr = "";
+  try { structuredClone(new ReadableStream()); } catch (e) { cloneErr = e.name; }
+  return { types, seen, tee, text, enc, streamed, cloneErr };
+}"#,
+    );
+    assert!(
+        v["types"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|t| t == "function"),
+        "{v}"
+    );
+    assert_eq!(v["seen"], serde_json::json!(["A", "B"]));
+    assert_eq!(v["tee"], serde_json::json!([1, 1]));
+    assert_eq!(v["text"], "é😀");
+    assert_eq!(v["enc"], serde_json::json!([240, 159, 152, 128]));
+    assert_eq!(v["streamed"], "€");
+    assert_eq!(v["cloneErr"], "DataCloneError");
+}
+
+#[test]
+fn guest_responses_and_requests_have_stream_bodies() {
+    let v = value(
+        r#"export default async () => {
+  const r = new Response("hi");
+  const body = r.body!;
+  const same = r.body === body;
+  const reader = body.getReader();
+  let locked = "";
+  try { await r.text(); } catch (e) { locked = e.message; }
+  const first = await reader.read();
+  const end = await reader.read();
+  const src = new ReadableStream({ start(c) { c.enqueue(new TextEncoder().encode("from ")); c.enqueue(new TextEncoder().encode("a stream")); c.close(); } });
+  const sr = new Response(src);
+  const copy = sr.clone();
+  const both = [await sr.text(), await copy.text()];
+  const req = new Request("https://example.com/", { method: "POST", body: JSON.stringify({ a: 1 }) });
+  const reqBody = req.body instanceof ReadableStream;
+  const reqJson = await req.json();
+  let reqAgain = "";
+  try { await req.json(); } catch (e) { reqAgain = e.name; }
+  return {
+    nullBody: new Response(null).body, getBody: new Request("https://example.com/").body,
+    same, locked, first: Array.from(first.value!), done: end.done, used: r.bodyUsed, both, reqBody, reqJson, reqAgain,
+    blob: await (await new Response("xyz", { headers: { "content-type": "text/x" } }).blob()).type,
+    noBodyFor204: (() => { try { new Response("x", { status: 204 }); return "allowed"; } catch (e) { return e.name; } })(),
+  };
+}"#,
+    );
+    assert_eq!(v["nullBody"], serde_json::Value::Null);
+    assert_eq!(v["getBody"], serde_json::Value::Null);
+    assert_eq!(v["same"], true);
+    assert!(v["locked"].as_str().unwrap().contains("locked"), "{v}");
+    assert_eq!(v["first"], serde_json::json!([104, 105]));
+    assert_eq!(v["done"], true);
+    assert_eq!(v["used"], true);
+    assert_eq!(
+        v["both"],
+        serde_json::json!(["from a stream", "from a stream"])
+    );
+    assert_eq!(v["reqBody"], true);
+    assert_eq!(v["reqJson"], serde_json::json!({ "a": 1 }));
+    assert_eq!(v["reqAgain"], "TypeError");
+    assert_eq!(v["blob"], "text/x");
+    assert_eq!(v["noBodyFor204"], "TypeError");
+}
+
+#[test]
+fn blob_file_and_form_data() {
+    let v = value(
+        r#"export default async () => {
+  const b = new Blob(["ab", new Uint8Array([99]), new Blob(["d"])], { type: "Text/Plain" });
+  const f = new File([b], "x.txt", { type: "text/plain", lastModified: 5 });
+  const fd = new FormData();
+  fd.append("a", "1");
+  fd.append("a", "2");
+  fd.set("b", b);
+  fd.append("c", f, "renamed.txt");
+  const parsed = await new Response(fd).formData();
+  const url = await new Response(new URLSearchParams("x=1&y=two")).formData();
+  return {
+    size: b.size, type: b.type, text: await b.text(), slice: await b.slice(1, -1).text(),
+    bytes: Array.from(new Uint8Array(await b.arrayBuffer())), streamed: (await new Response(b.stream()).text()),
+    file: [f.name, f.size, f.lastModified, f instanceof Blob, Object.prototype.toString.call(f)],
+    all: fd.getAll("a"), bName: (fd.get("b") as File).name, cName: (fd.get("c") as File).name,
+    keys: [...fd.keys()],
+    parsed: [parsed.getAll("a"), (parsed.get("b") as File).name, await (parsed.get("c") as File).text(), (parsed.get("c") as File).type],
+    url: [url.get("x"), url.get("y")],
+    clone: await structuredClone(f).text(),
+  };
+}"#,
+    );
+    assert_eq!(v["size"], 4);
+    assert_eq!(v["type"], "text/plain");
+    assert_eq!(v["text"], "abcd");
+    assert_eq!(v["slice"], "bc");
+    assert_eq!(v["bytes"], serde_json::json!([97, 98, 99, 100]));
+    assert_eq!(v["streamed"], "abcd");
+    assert_eq!(
+        v["file"],
+        serde_json::json!(["x.txt", 4, 5, true, "[object File]"])
+    );
+    assert_eq!(v["all"], serde_json::json!(["1", "2"]));
+    assert_eq!(v["bName"], "blob");
+    assert_eq!(v["cName"], "renamed.txt");
+    assert_eq!(v["keys"], serde_json::json!(["a", "a", "b", "c"]));
+    assert_eq!(
+        v["parsed"],
+        serde_json::json!([["1", "2"], "blob", "abcd", "text/plain"])
+    );
+    assert_eq!(v["url"], serde_json::json!(["1", "two"]));
+    assert_eq!(v["clone"], "abcd");
+}

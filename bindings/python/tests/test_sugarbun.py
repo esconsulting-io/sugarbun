@@ -324,3 +324,12 @@ def test_bundle_never_runs_npm(tool, tmp_path):
         sugarbun.bundle(p)
     assert "does not install packages" in e.value.stderr
     assert not (tmp_path / "node_modules").exists()
+
+
+def test_max_body_mb_is_passed_and_checked():
+    big = "fetch('https://example.com/', { method: 'POST', body: new Uint8Array(1536 * 1024) }).catch(e => e.message)"
+    assert "the cap is 1048576" in sugarbun.Context().eval(big)
+    assert "not in --allow-net" in sugarbun.Context(max_body_mb=2).eval(big)
+    with pytest.raises(sugarbun.UsageError) as e:
+        sugarbun.Context(max_body_mb=0).eval("1")
+    assert "--max-body-mb" in e.value.stderr
