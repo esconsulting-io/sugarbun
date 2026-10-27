@@ -5,5 +5,7 @@
     "preinstall": "node -e \"require('fs').writeFileSync('ran-preinstall', 'x')\"",
     "postinstall": "node -e \"require('fs').writeFileSync('ran-postinstall', 'x')\""
   },
-  "dependencies": { "scripty": "file:./vendor/scripty" }
+  "dependencies": {
+    "scripty": "1.0.0"
+  }
 }
