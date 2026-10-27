@@ -22,7 +22,7 @@ use std::time::Duration;
 use sugarbun::{Error, Grants, Limits, RunConfig, StderrMode};
 
 /// Bumped on any incompatible change to the structs or functions below.
-pub const SUGARBUN_ABI_VERSION: u32 = 1;
+pub const SUGARBUN_ABI_VERSION: u32 = 2;
 
 pub const SUGARBUN_OK: i32 = 0;
 /// The guest threw, returned a non-JSON value, or never settled.
@@ -67,6 +67,13 @@ pub struct sugarbun_limits {
     /// The sugarbun CLI binary to exec as the worker. NULL means
     /// `$SUGARBUN_CLI`, then `sugarbun` on PATH.
     pub worker_path: *const c_char,
+    /// A JSON result longer than this is a limit failure
+    /// (`SUGARBUN_ERR_LIMIT`). Zero means the default, 1 MiB.
+    pub max_stdout_bytes: u64,
+    /// At most this much of the tool's stderr is kept in the error message;
+    /// the middle of anything longer is replaced by a marker. Zero means the
+    /// default, 1 MiB.
+    pub max_stderr_bytes: u64,
 }
 
 /// A prepared `.sugar` artifact. Free with `sugarbun_artifact_free`.
@@ -90,8 +97,28 @@ pub struct sugarbun_artifact {
 /// runs in a fresh sandboxed worker; nothing is shared between evals.
 pub struct sugarbun_engine {
     grants: Grants,
+    run: RunLimits,
+}
+
+/// What a `sugarbun_limits` turns into.
+struct RunLimits {
     limits: Limits,
     worker: PathBuf,
+    max_stdout: usize,
+    max_stderr: usize,
+}
+
+impl RunLimits {
+    /// Captured stderr, capped; diagnostics go to the caller's stderr.
+    fn config(&self) -> RunConfig {
+        RunConfig {
+            worker_exe: Some(self.worker.clone()),
+            stderr: StderrMode::Capture,
+            on_diagnostic: std::sync::Arc::new(|d| eprintln!("{d}")),
+            max_stdout_bytes: self.max_stdout,
+            max_stderr_bytes: self.max_stderr,
+        }
+    }
 }
 
 thread_local! {
@@ -201,9 +228,13 @@ fn find_worker(explicit: *const c_char) -> Result<PathBuf, (i32, String)> {
     ))
 }
 
-unsafe fn limits_from(limits: *const sugarbun_limits) -> Result<(Limits, PathBuf), (i32, String)> {
+unsafe fn limits_from(limits: *const sugarbun_limits) -> Result<RunLimits, (i32, String)> {
     let mut l = Limits::default();
     let mut worker = ptr::null();
+    let (mut max_stdout, mut max_stderr) = (
+        sugarbun::supervisor::DEFAULT_MAX_STDOUT,
+        sugarbun::supervisor::DEFAULT_MAX_STDERR,
+    );
     if !limits.is_null() {
         let lim = unsafe { &*limits };
         if lim.version != SUGARBUN_ABI_VERSION {
@@ -225,8 +256,19 @@ unsafe fn limits_from(limits: *const sugarbun_limits) -> Result<(Limits, PathBuf
             l.timeout = Duration::from_millis(lim.timeout_ms);
         }
         worker = lim.worker_path;
+        if lim.max_stdout_bytes > 0 {
+            max_stdout = usize::try_from(lim.max_stdout_bytes).unwrap_or(usize::MAX);
+        }
+        if lim.max_stderr_bytes > 0 {
+            max_stderr = usize::try_from(lim.max_stderr_bytes).unwrap_or(usize::MAX);
+        }
     }
-    Ok((l, find_worker(worker)?))
+    Ok(RunLimits {
+        limits: l,
+        worker: find_worker(worker)?,
+        max_stdout,
+        max_stderr,
+    })
 }
 
 /// The ABI version this library was built with.
@@ -278,18 +320,14 @@ pub unsafe extern "C" fn sugarbun_run(
         unsafe { *json_out = ptr::null_mut() };
         let path = unsafe { str_arg(path) }.map_err(|e| (SUGARBUN_ERR_INVALID, e))?;
         let g = unsafe { grants_from(grants) }?;
-        let (l, worker) = unsafe { limits_from(limits) }?;
+        let run = unsafe { limits_from(limits) }?;
         let args = if args_json.is_null() {
             None
         } else {
             Some(unsafe { str_arg(args_json) }.map_err(|e| (SUGARBUN_ERR_INVALID, e))?)
         };
-        let config = RunConfig {
-            worker_exe: Some(worker),
-            stderr: StderrMode::Capture,
-            on_diagnostic: std::sync::Arc::new(|d| eprintln!("{d}")),
-        };
-        let out = sugarbun::run_with(std::path::Path::new(path), &g, &l, args, &config)
+        let config = run.config();
+        let out = sugarbun::run_with(std::path::Path::new(path), &g, &run.limits, args, &config)
             .map_err(|e| (e.exit_code(), e.to_string()))?;
         unsafe { *json_out = cstring(&out.value_json) };
         Ok(())
@@ -373,12 +411,8 @@ pub unsafe extern "C" fn sugarbun_engine_new(
     let mut result = ptr::null_mut();
     guard(ptr::null_mut(), || {
         let grants = unsafe { grants_from(config) }?;
-        let (limits, worker) = unsafe { limits_from(limits) }?;
-        result = Box::into_raw(Box::new(sugarbun_engine {
-            grants,
-            limits,
-            worker,
-        }));
+        let run = unsafe { limits_from(limits) }?;
+        result = Box::into_raw(Box::new(sugarbun_engine { grants, run }));
         Ok(())
     });
     result
@@ -408,12 +442,7 @@ pub unsafe extern "C" fn sugarbun_eval(
         unsafe { *json_out = ptr::null_mut() };
         let src = unsafe { str_arg(source) }.map_err(|e| (SUGARBUN_ERR_INVALID, e))?;
         let e = unsafe { &*engine };
-        let config = RunConfig {
-            worker_exe: Some(e.worker.clone()),
-            stderr: StderrMode::Capture,
-            on_diagnostic: std::sync::Arc::new(|d| eprintln!("{d}")),
-        };
-        let out = sugarbun::eval(src, &e.grants, &e.limits, &config)
+        let out = sugarbun::eval(src, &e.grants, &e.run.limits, &e.run.config())
             .map_err(|err| (err.exit_code(), err.to_string()))?;
         unsafe { *json_out = cstring(&out.value_json) };
         Ok(())

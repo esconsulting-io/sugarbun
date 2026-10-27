@@ -30,10 +30,40 @@ fn cancel(child: &mut Child, grace: Duration) {
     let _ = child.wait();
 }
 
+/// Bytes Python keeps beyond the caps it passes to the CLI, for the CLI's
+/// own messages (diagnostics, the error line, the truncation marker).
+const SLACK: usize = 64 * 1024;
+
+/// Read `r` to EOF keeping at most `cap` bytes; true if there was more.
+fn read_capped(mut r: impl Read, cap: usize) -> (Vec<u8>, bool) {
+    let mut kept = Vec::new();
+    let mut over = false;
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        match r.read(&mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                let room = cap.saturating_sub(kept.len());
+                kept.extend_from_slice(&buf[..n.min(room)]);
+                over |= n > room;
+            }
+        }
+    }
+    (kept, over)
+}
+
 /// Spawn the CLI and wait with the GIL released, checking for Python
-/// signals every 50 ms. Returns (exit_code, stdout, stderr).
+/// signals every 50 ms. Both pipes are read continuously and neither is kept
+/// past its cap. Returns (exit_code, stdout, stderr, stdout_over_cap).
 #[pyfunction]
-fn spawn(py: Python<'_>, cli: &str, argv: Vec<String>) -> PyResult<(i32, Vec<u8>, String)> {
+#[pyo3(signature = (cli, argv, max_stdout_bytes = 1024 * 1024, max_stderr_bytes = 1024 * 1024))]
+fn spawn(
+    py: Python<'_>,
+    cli: &str,
+    argv: Vec<String>,
+    max_stdout_bytes: usize,
+    max_stderr_bytes: usize,
+) -> PyResult<(i32, Vec<u8>, String, bool)> {
     let mut child = Command::new(cli)
         .args(&argv)
         .stdin(Stdio::null())
@@ -43,18 +73,11 @@ fn spawn(py: Python<'_>, cli: &str, argv: Vec<String>) -> PyResult<(i32, Vec<u8>
         .map_err(|e| {
             PyFileNotFoundError::new_err(format!("could not start the sugarbun CLI {cli:?}: {e}"))
         })?;
-    let mut out = child.stdout.take().unwrap();
-    let mut err = child.stderr.take().unwrap();
-    let t_out = std::thread::spawn(move || {
-        let mut b = Vec::new();
-        let _ = out.read_to_end(&mut b);
-        b
-    });
-    let t_err = std::thread::spawn(move || {
-        let mut b = Vec::new();
-        let _ = err.read_to_end(&mut b);
-        b
-    });
+    let out = child.stdout.take().unwrap();
+    let err = child.stderr.take().unwrap();
+    let t_out = std::thread::spawn(move || read_capped(out, max_stdout_bytes));
+    let t_err =
+        std::thread::spawn(move || read_capped(err, max_stderr_bytes.saturating_add(SLACK)));
     let status = loop {
         let polled = py.detach(|| {
             let deadline = Instant::now() + Duration::from_millis(50);
@@ -77,18 +100,23 @@ fn spawn(py: Python<'_>, cli: &str, argv: Vec<String>) -> PyResult<(i32, Vec<u8>
             return Err(e);
         }
     };
-    let stdout = t_out.join().unwrap_or_default();
-    let stderr = t_err.join().unwrap_or_default();
+    let (stdout, stdout_over) = t_out.join().unwrap_or_default();
+    let (stderr, _) = t_err.join().unwrap_or_default();
     use std::os::unix::process::ExitStatusExt;
     let code = status
         .code()
         .unwrap_or_else(|| 128 + status.signal().unwrap_or(0));
-    Ok((code, stdout, String::from_utf8_lossy(&stderr).into_owned()))
+    Ok((
+        code,
+        stdout,
+        String::from_utf8_lossy(&stderr).into_owned(),
+        stdout_over,
+    ))
 }
 
 /// The CLI argv for `run` (target is a path) or `eval` (target is code).
 #[pyfunction]
-#[pyo3(signature = (command, target, allow_net, allow_env, allow_read, allow_private_net, ca_certs, args_json, timeout_s, memory_mb, cpu))]
+#[pyo3(signature = (command, target, allow_net, allow_env, allow_read, allow_private_net, ca_certs, args_json, timeout_s, memory_mb, cpu, max_stdout_bytes, max_stderr_bytes))]
 #[allow(clippy::too_many_arguments)]
 fn argv(
     command: &str,
@@ -102,6 +130,8 @@ fn argv(
     timeout_s: f64,
     memory_mb: u64,
     cpu: u32,
+    max_stdout_bytes: usize,
+    max_stderr_bytes: usize,
 ) -> PyResult<Vec<String>> {
     if command != "run" && command != "eval" {
         return Err(pyo3::exceptions::PyValueError::new_err(
@@ -130,6 +160,8 @@ fn argv(
     argv.push(format!("--timeout-s={timeout_s}"));
     argv.push(format!("--memory-mb={memory_mb}"));
     argv.push(format!("--cpu={cpu}"));
+    argv.push(format!("--max-stdout-bytes={max_stdout_bytes}"));
+    argv.push(format!("--max-stderr-bytes={max_stderr_bytes}"));
     Ok(argv)
 }
 
@@ -170,5 +202,6 @@ fn _sugarbun(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(bundle_argv, m)?)?;
     m.add_function(wrap_pyfunction!(artifact, m)?)?;
     m.add("VERSION", env!("CARGO_PKG_VERSION"))?;
+    m.add("SLACK", SLACK)?;
     Ok(())
 }
