@@ -3562,6 +3562,7 @@ name = "sugarbun-ffi"
 version = "0.0.0"
 dependencies = [
  "cbindgen",
+ "serde_json",
  "sugarbun",
  "tempfile",
 ]

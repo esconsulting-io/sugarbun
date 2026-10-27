@@ -425,7 +425,7 @@ fn c_program_links_against_the_header() {
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
-    assert_eq!(String::from_utf8_lossy(&out.stdout), "abi 3\n42\nerr 1\n");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "abi 4\n42\nerr 1\n");
 }
 
 #[test]
@@ -482,4 +482,192 @@ fn captured_output_is_capped() {
         "{e}"
     );
     unsafe { sugarbun_engine_free(engine) };
+}
+
+#[test]
+fn toolkits_and_warm_workers_through_the_abi() {
+    if cfg!(target_os = "linux") && std::env::var_os("SUGARBUN_CGROUP").is_none() {
+        panic!(
+            "SUGARBUN_CGROUP is not set. Run the tests with: scripts/setup-cgroup.sh -- cargo test"
+        );
+    }
+    let src = CString::new(
+        "let n = 0;\n/** Counts. */\nexport function count(step: number = 1) { n += step; console.log('n', n); return n; }\nexport function spin() { for (;;) {} }\n",
+    )
+    .unwrap();
+    let name = CString::new("kit.ts").unwrap();
+    let (mut json, mut err) = (ptr::null_mut(), ptr::null_mut());
+    assert_eq!(
+        unsafe { sugarbun_inspect_source(src.as_ptr(), name.as_ptr(), &mut json, &mut err) },
+        SUGARBUN_OK
+    );
+    let v: serde_json::Value = serde_json::from_str(&take(json)).unwrap();
+    assert_eq!(v["tools"][0]["description"], "Counts.");
+    let bad = CString::new("export const f = () => 1;").unwrap();
+    assert_eq!(
+        unsafe { sugarbun_inspect_source(bad.as_ptr(), name.as_ptr(), &mut json, &mut err) },
+        SUGARBUN_ERR_PREPARE
+    );
+    assert!(take(json).contains("No exported functions found in source"));
+    take(err);
+
+    let mut art = ptr::null_mut();
+    assert_eq!(
+        unsafe { sugarbun_bundle_source(src.as_ptr(), name.as_ptr(), true, &mut art, &mut err) },
+        SUGARBUN_OK
+    );
+    let (bytes, hash, tools) = unsafe {
+        let a = &*art;
+        let b = std::slice::from_raw_parts(a.bytes, a.bytes_len).to_vec();
+        let h = CStr::from_ptr(a.hash).to_str().unwrap().to_string();
+        let t = CStr::from_ptr(a.tools_json).to_str().unwrap().to_string();
+        sugarbun_artifact_free(art);
+        (b, h, t)
+    };
+    assert!(tools.contains("\"export_name\":\"count\""));
+
+    let dir = tempfile::tempdir().unwrap();
+    let sugar = dir.path().join("kit.sugar");
+    std::fs::write(&sugar, &bytes).unwrap();
+    let path = CString::new(sugar.to_str().unwrap()).unwrap();
+    let export = CString::new("count").unwrap();
+    let args = CString::new(r#"{"step":5}"#).unwrap();
+    let worker_path = CString::new(cli().to_str().unwrap()).unwrap();
+    let limits = sugarbun_limits {
+        version: SUGARBUN_ABI_VERSION,
+        memory_mb: 0,
+        cpus: 0,
+        timeout_ms: 0,
+        worker_path: worker_path.as_ptr(),
+        max_stdout_bytes: 0,
+        max_stderr_bytes: 0,
+        max_body_mb: 0,
+    };
+    let cfg = empty_config();
+    assert_eq!(
+        unsafe {
+            sugarbun_run_export(
+                path.as_ptr(),
+                export.as_ptr(),
+                &cfg,
+                &limits,
+                args.as_ptr(),
+                &mut json,
+                &mut err,
+            )
+        },
+        SUGARBUN_OK
+    );
+    assert_eq!(take(json), "5");
+
+    let w = unsafe { sugarbun_worker_spawn(&limits) };
+    assert!(!w.is_null());
+    let pid = unsafe { sugarbun_worker_pid(w) };
+    assert!(pid > 0);
+    let mut hash_out = ptr::null_mut();
+    assert_eq!(
+        unsafe {
+            sugarbun_worker_load_sugar(w, bytes.as_ptr(), bytes.len(), &mut hash_out, &mut err)
+        },
+        SUGARBUN_OK
+    );
+    assert_eq!(take(hash_out), hash);
+    // Loading the same file by path is the same bundle.
+    assert_eq!(
+        unsafe { sugarbun_worker_load(w, path.as_ptr(), ptr::null_mut(), &mut err) },
+        SUGARBUN_OK
+    );
+    let mut stderr = ptr::null_mut();
+    for _ in 0..3 {
+        assert_eq!(
+            unsafe {
+                sugarbun_worker_call(
+                    w,
+                    export.as_ptr(),
+                    args.as_ptr(),
+                    &cfg,
+                    0,
+                    &mut json,
+                    &mut stderr,
+                    &mut err,
+                )
+            },
+            SUGARBUN_OK
+        );
+        // No module state carries over: every call starts from n = 0.
+        assert_eq!(take(json), "5");
+        assert_eq!(take(stderr), "n 5\n");
+    }
+    assert_eq!(unsafe { sugarbun_worker_pid(w) }, pid);
+    let other = CString::new("export function other() {}").unwrap();
+    let mut other_art = ptr::null_mut();
+    unsafe {
+        sugarbun_bundle_source(
+            other.as_ptr(),
+            name.as_ptr(),
+            true,
+            &mut other_art,
+            &mut err,
+        )
+    };
+    let other_bytes = unsafe {
+        let a = &*other_art;
+        let b = std::slice::from_raw_parts(a.bytes, a.bytes_len).to_vec();
+        sugarbun_artifact_free(other_art);
+        b
+    };
+    assert_eq!(
+        unsafe {
+            sugarbun_worker_load_sugar(
+                w,
+                other_bytes.as_ptr(),
+                other_bytes.len(),
+                ptr::null_mut(),
+                &mut err,
+            )
+        },
+        SUGARBUN_ERR_USAGE
+    );
+    assert!(take(err).contains("bound to bundle"));
+    let spin = CString::new("spin").unwrap();
+    assert_eq!(
+        unsafe {
+            sugarbun_worker_call(
+                w,
+                spin.as_ptr(),
+                ptr::null(),
+                &cfg,
+                300,
+                &mut json,
+                ptr::null_mut(),
+                &mut err,
+            )
+        },
+        SUGARBUN_ERR_LIMIT
+    );
+    take(err);
+    assert!(!unsafe { sugarbun_worker_alive(w) });
+    assert_eq!(
+        unsafe {
+            sugarbun_worker_call(
+                w,
+                export.as_ptr(),
+                args.as_ptr(),
+                &cfg,
+                0,
+                &mut json,
+                ptr::null_mut(),
+                &mut err,
+            )
+        },
+        SUGARBUN_ERR_SANDBOX
+    );
+    assert!(take(err).contains("the worker is gone"));
+    unsafe { sugarbun_worker_close(w) };
+    assert_eq!(unsafe { libc_kill(pid as i32, 0) }, -1);
+}
+
+unsafe extern "C" {
+    #[link_name = "kill"]
+    fn libc_kill(pid: i32, sig: i32) -> i32;
 }
