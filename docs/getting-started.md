@@ -107,7 +107,7 @@ export default async function () {
 sugarbun run lookup.ts --allow-net=api.example.com
 ```
 
-`fetch("https://other.example.com")` fails in that run. The planned rule is hostnames, `https` only, and a redirect checked again against the same list. The full rule is still open: [question 10](decisions.md#open-questions). How the parent and the worker pass the request is in [architecture](architecture.md).
+`fetch("https://other.example.com")` fails in that run. The rule is `https` only, exact host and port (a bare host means port 443; write `--allow-net=api.example.com:8443` for another port), and a redirect checked again against the same list. An IP literal works only when that exact address is listed, and private, loopback, and metadata addresses stay blocked unless `--allow-private-net` is set. For a server with a private CA, `--ca-cert=ca.pem` adds that certificate to the built-in Mozilla roots. An `AbortSignal` passed to `fetch` cancels the request in the parent. The full rule is [question 10](decisions.md#open-questions). How the parent and the worker pass the request is in [architecture](architecture.md).
 
 ## WebCrypto
 
@@ -131,7 +131,7 @@ sugarbun run digest.ts
 
 ## An npm package
 
-Tools ship a normal `package.json` and a lockfile. No `npm:` specifiers, no `jsr:`, no URL imports. `sugarbun run` on a source file runs `npm ci` next to that file and resolves from `node_modules`. The install happens before the sandbox exists. The tool never sees the package tree.
+Tools ship a normal `package.json` and a lockfile. No `npm:` specifiers, no `jsr:`, no URL imports. `sugarbun run` on a source file runs `npm ci --ignore-scripts` next to that file and resolves from `node_modules`. Install scripts never run. The install happens before the sandbox exists. The tool never sees the package tree.
 
 ```json
 {
@@ -156,7 +156,7 @@ export default function () {
 sugarbun run tool.ts
 ```
 
-If `my-tool-lib` imports `node:fs`, or touches an unbound `process`, the run stops before the worker starts and names the package and the file. A pure JavaScript package works. A package that wants Node doesn't.
+If `my-tool-lib` imports `node:fs`, or touches an unbound `process`, the run stops before the worker starts and names the package and the file. A pure JavaScript package works. A package that wants Node doesn't. A tool that needs `Buffer` or `EventEmitter` installs the `buffer` or `events` npm package and imports it: a bare builtin name is bundled when a package of that name is installed. `node:` specifiers always fail.
 
 ## Check, then bundle
 
@@ -205,11 +205,19 @@ print(result.value)  # parsed JSON from stdout
 
 `sugarbun.bundle("lookup.ts")` returns the artifact, including a content hash for you to store if you want one. sugarbun does not store it. The fields are `hash`, `sugarbun_version`, `engine_target`, and `source_map`. You serialize the bytes to a `.sugar` file, or you use the CLI's `-o`.
 
-An in-process `Context` exists for trusted code in the same process. It does not get the cgroup or the kill. Untrusted tools use `run`.
+A `Context` holds grants and caps for repeated calls. Each `eval` runs in a fresh sandboxed worker, exactly like `run`, so `fetch` works through the parent and nothing carries over between calls. Nothing ever runs in the Python process.
 
 ```python
-ctx = sugarbun.Context()
+ctx = sugarbun.Context(allow_net=["api.example.com"])
 print(ctx.eval("1 + 1"))
+```
+
+The async forms let a caller fan out with asyncio. sugarbun adds no pool or concurrency cap. Cancelling the task kills that worker:
+
+```python
+actx = sugarbun.AsyncContext()
+results = await asyncio.gather(*(actx.eval(f"{i} * 2") for i in range(10)))
+result = await sugarbun.run_async("lookup.ts", allow_net=["api.example.com"])
 ```
 
 ## Coming from Deno

@@ -114,7 +114,7 @@ pub fn fixture(name: &str) -> PathBuf {
 }
 
 /// A local HTTPS server on 127.0.0.1 for `localhost`, signed by a throwaway
-/// CA. Pass `ca_file` as SSL_CERT_FILE to the parent.
+/// CA. Pass `ca_file` to the parent with `--ca-cert`.
 pub struct TlsServer {
     pub port: u16,
     pub ca_file: PathBuf,

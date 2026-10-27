@@ -3,7 +3,7 @@
 # does not depend on PATH. The wheel does not vendor libjavascriptcoregtk;
 # on Linux the distro package is a runtime dependency.
 #
-#   scripts/build-wheel.sh [extra maturin args, e.g. --features context]
+#   scripts/build-wheel.sh [extra maturin args]
 set -euo pipefail
 cd "$(dirname "$0")/.."
 

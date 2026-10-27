@@ -13,7 +13,7 @@ Planning notes for the sugarbun Rust core. The short introduction is the [README
 - Guest `fetch` is a message to the parent over an inherited pipe or socketpair. The worker does not do HTTP and does not link an HTTP client. The parent enforces the allowlist, redirects, private and metadata addresses, body caps, and the deadline, then performs the request. The worker has no need for network access. A later seccomp filter or an empty network namespace is enabled by that, and neither is decided.
 - The `.sugar` file is JSON format 1: `format`, `sugarbun`, `engine_target`, `code`, `source_map`. `bundle` may return a SHA-256 of those bytes. `run` does not check it. An unknown `format` is refused.
 - Hash locking, storage, submitter auth, signing, and trust between two machines belong to the host. sugarbun does not do them.
-- JavaScriptCore has no Node built-ins. A package that needs one fails while bundling, unless we polyfill it. A `.sugar` run still applies the SWC pass to the `code` field before the worker starts.
+- JavaScriptCore has no Node built-ins. A package that needs one fails while bundling, unless an npm package of that name is installed (sugarbun polyfills nothing). A `.sugar` run still applies the SWC pass to the `code` field before the worker starts.
 - The guest default is no network, no environment, no filesystem, with explicit grants, plus memory, CPU, and runtime caps.
 - Python has to be able to call the API. Other languages follow from a C ABI and from the CLI.
 - Deno compatibility is the CLI shape only: `sugarbun run` and `--allow-*`. There is no `Deno` namespace. Granted environment names are read with `sugarbun.env.get`.
@@ -42,7 +42,7 @@ Untrusted evaluation uses two processes for either file. The parent applies the 
 
 Bundling is not inside the guest. It needs the network for `npm ci` and it needs the source tree. That is the opposite of the worker. `sugarbun bundle` is that prepare step with no worker afterwards. After the fork, the network stays with the parent. The worker does not keep a way to open a connection.
 
-In-process evaluation skips the supervisor. The engine library runs inside the caller. That path is for trusted code. [Security](security.md) explains why the OS limits cannot move in-process with a Python host.
+There is no in-process evaluation. `eval`, Python's `Context`, and C `sugarbun_eval` go through the same supervisor and worker as `run`. [Security](security.md) explains why the OS limits cannot move in-process with a Python host.
 
 There is no daemon in this layout. A warm process that evaluated each tool in-process would share the fate of every tool. A daemon that spawned a worker per tool would be the CLI with extra steps.
 
@@ -55,7 +55,7 @@ crates/sugarbun-sys     FFI only. Unsafe lives here.
 crates/sugarbun         Safe Rust engine. No CLI parsing.
 crates/sugarbun-cli     Binary. Supervisor, worker, flags. stdout is the JSON return value.
 crates/sugarbun-ffi     C ABI over the engine. cbindgen header.
-bindings/python         PyO3 + maturin over the CLI, plus an optional in-process Context.
+bindings/python         PyO3 + maturin over the CLI: run, eval, bundle, and asyncio forms.
 ```
 
 Dependency direction:
@@ -64,7 +64,6 @@ Dependency direction:
 sugarbun-cli  -->  sugarbun  -->  sugarbun-sys
 sugarbun-ffi  -->  sugarbun
 bindings/python  -->  sugarbun-cli (ships the binary)
-                 \->  sugarbun      (optional, trusted in-process feature)
 ```
 
 `sugarbun-ffi` and the Python binding are wrappers. They do not reimplement bundling, permissions, or `fetch`.
@@ -183,7 +182,7 @@ One worker, one script. Parallel tools are parallel processes.
 
 ### `sugarbun-ffi`
 
-A C header for the two hooks, plus trusted in-process embedding. Sketch, not a frozen ABI:
+A C header for `bundle`, `run`, and `eval`. The real header is `crates/sugarbun-ffi/include/sugarbun.h` (ABI version 1). Original sketch:
 
 ```c
 typedef struct sugarbun_engine sugarbun_engine;
@@ -214,7 +213,7 @@ void sugarbun_artifact_free(sugarbun_artifact *artifact);
 void sugarbun_string_free(char *s);
 ```
 
-`sugarbun_bundle` runs `npm ci`, the bundler, and both Node checks. It does not fork a sandbox. `sugarbun_run` takes a path. A source path bundles in the caller, then forks. A `.sugar` path skips the install and forks. The cgroup or the rlimits land on the worker, not on the caller, for either file. The artifact struct carries the format version, sugarbun version, engine target, hash, code, and source map. The hash is informational. `sugarbun_eval` on raw source stays the trusted in-process escape hatch. It does not take a path.
+`sugarbun_bundle` runs `npm ci`, the bundler, and both Node checks. It does not fork a sandbox. `sugarbun_run` takes a path. A source path bundles in the caller, then forks. A `.sugar` path skips the install and forks. The cgroup or the rlimits land on the worker, not on the caller, for either file. The artifact struct carries the format version, sugarbun version, engine target, hash, code, and source map. The hash is informational. `sugarbun_eval` evaluates raw source in a sandboxed worker under the engine's grants and limits. It does not take a path.
 
 cbindgen generates the header from the Rust types so the two cannot drift quietly. `version` starts at 0. `sugarbun_config` is grants only. It does not carry a cgroup, because `sugarbun_eval` runs in the caller. Limits for `sugarbun_run` are a separate argument in the real header, applied to the worker.
 
@@ -226,7 +225,7 @@ cbindgen generates the header from the Rust types so the two cannot drift quietl
 | --- | --- |
 | `sugarbun.bundle(entry)` | `npm ci`, bundle, both checks. Returns the artifact, including a convenience hash. No sandbox. |
 | `sugarbun.run(path, ...)` | Source or `.sugar`. Spawns the CLI. Full sandbox either way. |
-| `sugarbun.Context.eval(...)` | Trusted, in-process. Guest grants only. Not a file runner. |
+| `sugarbun.Context.eval(...)` | One expression in a sandboxed worker, with the context's grants and caps. `AsyncContext` and `run_async` are the asyncio forms. |
 
 `run` releases the GIL while the child runs. The wheel carries the CLI binary so a caller does not depend on `PATH`. One wheel has both `bundle` and `run`.
 
@@ -249,7 +248,7 @@ npm packages are in. `bundle` and `run` of a source file install them. `run` of 
 
 Two layers while bundling. The bundler provides the first. SWC provides the second, including when the bundler is rolldown. The visitor does not depend on which bundler won question 37. A `.sugar` run repeats only the SWC layer, on the `code` field, because that is the script about to be evaluated.
 
-**Resolve hook.** Any `import` or `require` of a Node core module fails. The diagnostic names the builtin, the package, and the file. The list is the whole Node builtin set, not a handful of examples: `fs`, `fs/promises`, `node:fs`, `path`, `net`, `http`, `crypto`, `node:crypto`, `child_process`, `os`, `stream`, `util`, `buffer`, and the rest, with and without the `node:` prefix. A module on the polyfill list resolves to that polyfill instead. Node's `crypto` module is not on that list. The Web Crypto global is installed later, by the worker, and is a different object.
+**Resolve hook.** Any `import` or `require` of a Node core module fails. The diagnostic names the builtin, the package, and the file. The list is the whole Node builtin set, not a handful of examples: `fs`, `fs/promises`, `node:fs`, `path`, `net`, `http`, `crypto`, `node:crypto`, `child_process`, `os`, `stream`, `util`, `buffer`, and the rest, with and without the `node:` prefix. A bare name with an npm package of that name installed in `node_modules` resolves to that package instead. `node:*` never does. The Web Crypto global is installed later, by the worker, and is a different object.
 
 **SWC visitor.** Over the final bundle, flag unbound references to:
 
@@ -304,7 +303,7 @@ fetch()                         read a frame
 - **In flight.** At most 8 requests at once. Another `fetch` fails until one of them finishes. The cap is there so a guest cannot pile unbounded work on the parent.
 - **Cancellation.** Killing the worker closes the parent's end of the channel and aborts every request with that worker's ids. The parent does not wait out a slow server after the deadline. A late response is discarded. The parent is not in the worker's process group.
 
-Trusted in-process `Context.eval` has no worker and no channel. A `fetch` there runs in the caller, which is already trusted and already allowed to have a network. The isolated `run` path is the one that splits the HTTP out.
+`Context.eval` and `sugarbun_eval` use the same worker and channel, so their `fetch` goes through the parent too. An `AbortSignal` abort sends an `Abort` frame, and the parent shuts that request's connection down.
 
 ## Proposal: threads
 

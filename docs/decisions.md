@@ -21,7 +21,7 @@ Decisions below are settled. Anything marked **Proposal** is a default to argue 
 ## Non-goals
 
 - A general JavaScript toolchain. No package manager of our own, no test runner, no bundler you publish packages with. Bundling a tool's dependencies is part of `bundle` and of `run` on a source file. Publishing packages is not sugarbun's job. Storing, signing, and hash-locking a `.sugar` file are not either. That is the host's job.
-- Node compatibility. JavaScriptCore has no Node built-ins (`fs`, `Buffer`, `process`, `net`, `crypto`, and the rest). A package that needs one fails unless sugarbun polyfills that name. Node's `crypto` module is not polyfilled. WebCrypto is a host global, not that module. The guest never installs packages and never resolves modules.
+- Node compatibility. JavaScriptCore has no Node built-ins (`fs`, `Buffer`, `process`, `net`, `crypto`, and the rest). A package that needs one fails, unless an npm package of that name (`buffer`, `events`, and so on) is installed in `node_modules`, in which case it is bundled like any other dependency. sugarbun polyfills nothing. A `node:` specifier always fails. WebCrypto is a host global, not that module. The guest never installs packages and never resolves modules.
 - Writing a VMM. A microVM guest is a later milestone. The image installs `libjavascriptcoregtk`. sugarbun does not implement Firecracker or gVisor.
 - Windows. Luke scoped this to macOS and Linux.
 - musl. Linux is glibc.
@@ -37,7 +37,7 @@ Decisions below are settled. Anything marked **Proposal** is a default to argue 
 sugarbun run <file> [--allow-*] [--args JSON]
         |
         +-- .ts .js .mjs .cjs
-        |     parent: npm ci, bundle, both Node checks
+        |     parent: npm ci --ignore-scripts, bundle, both Node checks
         |
         +-- .sugar
         |     parent: parse the file, refuse an unknown format,
@@ -53,7 +53,7 @@ A source run bundles on the fly from the local `package.json` and lockfile. A `.
 
 `sugarbun bundle <entry> -o tool.sugar` is the same prepare step without the worker. It writes the artifact.
 
-Python and any other host call `run` for untrusted code, and that call is the supervisor. Loading JavaScriptCore into the host process is a separate, trusted path. cgroups and process-group kill cannot be applied to a library that lives inside a Python process without also applying them to Python. That embed split is a **proposal**, and it is the main sandbox question in this plan. [Architecture](architecture.md) has the crate layout. [Security](security.md) has the threat model and the embed rules.
+Python and any other host call `run` or `eval`, and that call is the supervisor. **Decided:** there is no in-process execution path. Python's `Context` and the C ABI's `sugarbun_eval` run each evaluation in a sandboxed worker with the same grants and caps as `run`, so `fetch` works through the parent proxy there too. cgroups and process-group kill cannot be applied to a library inside a Python process without also applying them to Python, so the engine never runs inside the caller. [Architecture](architecture.md) has the crate layout. [Security](security.md) has the threat model and the embed rules.
 
 ## Integrating with a host like AgentFlow
 
@@ -95,9 +95,9 @@ These are settled. They are not in [Open questions](#open-questions).
 
 **Locking, storage, signing, and trust are the host's job.** sugarbun does not hash-lock a file, store it, authenticate a submitter, sign a bundle, or compare a hash claim. A host such as AgentFlow does that around `bundle` and `run`. See [Integrating with a host like AgentFlow](#integrating-with-a-host-like-agentflow).
 
-**npm packages are ordinary.** A tool ships a normal `package.json` and a lockfile. `sugarbun bundle`, and `sugarbun run` of a source entry, run a normal `npm ci` next to that file and resolve from that `node_modules`. `sugarbun run` of a `.sugar` does not. Nothing curated, nothing vendored, no private installer. URL imports, `jsr:` specifiers, and `npm:` specifiers are rejected. sugarbun does not keep a registry allowlist. The bundler is Rust, linked into the binary because a source `run` needs it. Which library is question 37. The hard limit stays: JavaScriptCore is not Node, so a package that needs a Node built-in fails unless that built-in is one we polyfill.
+**npm packages are ordinary.** A tool ships a normal `package.json` and a lockfile. `sugarbun bundle`, and `sugarbun run` of a source entry, run `npm ci --ignore-scripts` next to that file and resolve from that `node_modules`. Install scripts never run: a package's `preinstall` or `postinstall` would be arbitrary code on the host, outside the sandbox. There is no opt-in for them. `sugarbun run` of a `.sugar` does not. Nothing curated, nothing vendored, no private installer. URL imports, `jsr:` specifiers, and `npm:` specifiers are rejected. sugarbun does not keep a registry allowlist. The bundler is Rust, linked into the binary because a source `run` needs it. Which library is question 37. The hard limit stays: JavaScriptCore is not Node, so a package that needs a Node built-in fails. The exception is a bare builtin name (`events`, `buffer`, `util`, `url`, `punycode`, `assert`, `string_decoder`, `process`, ...) when an npm package of that name is installed: it is resolved and inlined at bundle time like any other dependency. There is no manifest of such packages. `node:*` specifiers, and builtin names with no installed package, are always refused.
 
-**Node built-ins are caught before the script runs.** Two layers, whenever sugarbun is bundling. A resolve hook rejects `import` / `require` of a Node core module (`fs`, `node:crypto`, `node:*`, and the rest of the builtin list) and names the importing package and file, unless sugarbun polyfills that module. Node's `crypto` module is not one we polyfill. An SWC visitor then walks the finished script and flags unbound `process`, `Buffer`, `require`, `__dirname`, `__filename`, `global`, and `setImmediate`. `bundle` and a source `run` do both layers. A `.sugar` `run` has no package tree, so it skips the resolve hook and runs the SWC visitor on the `code` field before the worker starts. That is sugarbun checking the script it is about to evaluate. It is not a judgment about who wrote the file. `typeof process !== "undefined"` and other guarded checks are a warning under the proposal in question 42, not a failed bundle. What static analysis cannot see (`require(expr)`, `globalThis['process']`, `eval`) is still absent at runtime, and that use fails loudly.
+**Node built-ins are caught before the script runs.** Two layers, whenever sugarbun is bundling. A resolve hook rejects `import` / `require` of a Node core module (`fs`, `node:crypto`, `node:*`, and the rest of the builtin list) and names the importing package and file, unless the specifier is a bare name with an npm package of that name installed. sugarbun polyfills nothing. `node:*` is always refused. An SWC visitor then walks the finished script and flags unbound `process`, `Buffer`, `require`, `__dirname`, `__filename`, `global`, and `setImmediate`. `bundle` and a source `run` do both layers. A `.sugar` `run` has no package tree, so it skips the resolve hook and runs the SWC visitor on the `code` field before the worker starts. That is sugarbun checking the script it is about to evaluate. It is not a judgment about who wrote the file. `typeof process !== "undefined"` and other guarded checks, and the guarded rest of that expression, are warnings, not a failed bundle (question 42, decided). What static analysis cannot see (`require(expr)`, `globalThis['process']`, `eval`) is still absent at runtime: a bare use throws a `ReferenceError`, and a computed lookup is `undefined`.
 
 **WebCrypto is a host global.** The worker installs `crypto.subtle`, `crypto.getRandomValues`, and `crypto.randomUUID` on both backends. A bare JavaScriptCore context does not have them. WebKit's implementation lives in WebCore, which we do not link. The global name `crypto` is this API. It is not Node's module, and layer 2 does not treat it as a Node global. Which Rust crates implement it is question 50.
 
@@ -125,8 +125,8 @@ These are settled. They are not in [Open questions](#open-questions).
 | `sugarbun-sys` | FFI. GLib API on Linux, system framework C API on macOS. Unsafe stays here. |
 | `sugarbun` | The library. `bundle` writes a `.sugar` artifact. `run` accepts a source path or a `.sugar` path. Permissions, host `fetch`, evaluation. |
 | `sugarbun-cli` | The `sugarbun` binary. Supervisor and worker. This is the `deno run` stand-in and the sandbox boundary. |
-| `sugarbun-ffi` | A small C ABI, generated with cbindgen. `sugarbun_bundle` and `sugarbun_run` match the CLI. `sugarbun_eval` is the trusted in-process path. |
-| `bindings/python` | PyO3 and maturin. `bundle` and `run`. `run` spawns the CLI. |
+| `sugarbun-ffi` | A small C ABI, generated with cbindgen. `sugarbun_bundle` and `sugarbun_run` match the CLI. `sugarbun_eval` evaluates one expression in a sandboxed worker. |
+| `bindings/python` | PyO3 and maturin. `bundle`, `run`, `Context.eval`, and their async forms. Every call spawns the CLI. |
 
 **Proposal.** Those crate names and the split above. The Rust core, the GLib-on-Linux / framework-on-macOS FFI split, and a Python-reachable API are decisions. The crate boundaries are a layout proposal.
 
@@ -155,11 +155,11 @@ No Node binding directory in the first cut. No WebKit tree. Linux builds link th
 
 ## Language bindings
 
-Three ways out of the Rust core. They do not all have the same security properties.
+Three ways out of the Rust core. All of them evaluate guest code in a sandboxed worker. None of them runs it in the caller's process.
 
 1. **CLI.** `sugarbun bundle <entry> -o tool.sugar` writes an artifact. `sugarbun run <file>` is the sandboxed API, for a `.ts` or `.js` entry or for a `.sugar` file. Permissions, memory, CPU, and the timeout belong to that process, whichever file it was given.
-2. **Python.** PyO3 and maturin. **Proposal:** `sugarbun.bundle(...)` returns the artifact. `sugarbun.run(path, ...)` spawns the CLI and accepts either kind of path. An in-process `Context` exists for trusted code and is documented as sharing the caller's process.
-3. **C ABI.** cbindgen emits a versioned header so other languages can call the engine without writing Rust. **Proposal:** `sugarbun_bundle` and `sugarbun_run` match the CLI. `sugarbun_run` takes a path and forks a worker. `sugarbun_eval` is the trusted in-process escape hatch and is not a second sandbox.
+2. **Python.** PyO3 and maturin. `sugarbun.bundle(...)` returns the artifact. `sugarbun.run(path, ...)` spawns the CLI and accepts either kind of path. `sugarbun.Context(...).eval(code)` runs one expression in a sandboxed worker with the context's grants and caps; nothing carries over between calls. `run_async`, `bundle_async`, and `AsyncContext` are the asyncio forms. The GIL is released while a worker runs. sugarbun adds no pool, queue, or concurrency cap; the embedder (AgentFlow) owns concurrency policy. Cancelling an asyncio task kills that worker's process group.
+3. **C ABI.** cbindgen emits a versioned header so other languages can call the engine without writing Rust. `sugarbun_bundle` and `sugarbun_run` match the CLI. `sugarbun_run` takes a path and forks a worker. `sugarbun_eval` evaluates one expression in a sandboxed worker under the engine's grants and limits.
 
 **Proposal.** No Node-API (`napi`) binding in the first cut. The guest is JavaScript. The hosts we are aiming at are Python and, after that, anything that can call a C ABI or a subprocess. A Node host that appears later can spawn the CLI.
 
@@ -210,9 +210,9 @@ The `.sugar` file is that JSON, format version 1:
 }
 ```
 
-sugarbun refuses a `format` value it does not know. The sugarbun version and `engine_target` are recorded. They do not by themselves reject the file. Question 49 is the compatibility rule.
+sugarbun refuses a `format` value it does not know. The sugarbun version and `engine_target` are recorded. They do not by themselves reject the file. Question 49 is the compatibility rule. What `code` looks like inside (today, an async wrapper around the bundle) is internal to sugarbun and not part of the format contract. Only sugarbun writes and reads it.
 
-`sugarbun eval` stays a local shortcut for a one-off expression. It is not a way to pass a file, and it is not a `.sugar` file.
+`sugarbun eval` is the one-off expression command. It runs in a sandboxed worker under the same grants and caps as `run`. It is not a way to pass a file, and it is not a `.sugar` file.
 
 ## Getting started
 
@@ -224,7 +224,7 @@ A few notes that belong next to the decisions:
 - Luke called the network grant `allow`. The flag is Deno's `--allow-net`, so the name says what it grants. The same flags apply to a source file and to a `.sugar` file. `--allow-env` with no names grants nothing.
 - **Proposal:** there is no write API in the first cut. Luke described reading a file, not writing one. A read outside the granted prefix fails.
 - stdout is the function's return value, JSON, and nothing else. stderr is `console.log`, `console.error`, and sugarbun's own errors. A thrown exception is a non-zero exit, a message on stderr, and an empty stdout. Hosts and humans use that same contract. There is no `--call` and no wrapper document.
-- **Proposal.** Python `run` is isolated by default. It spawns the CLI. `bundle()` returns the artifact, including a content hash for the caller. sugarbun does not lock that hash. A trusted in-process `Context.eval` shares the caller's process: no cgroup and no process-group kill. The examples are in [getting-started.md](getting-started.md). The embed rules are in [security](security.md).
+- Python `run` and `Context.eval` are always isolated. They spawn the CLI. `bundle()` returns the artifact, including a content hash for the caller. sugarbun does not lock that hash. There is no in-process evaluation. The examples are in [getting-started.md](getting-started.md). The embed rules are in [security](security.md).
 
 ## JavaScript and TypeScript
 
@@ -232,7 +232,7 @@ A Rust bundler compiles a `.ts` or `.js` entry, the modules it imports, and the 
 
 This is still not Node.js. JavaScriptCore does not have `fs`, `Buffer`, `process`, `net`, or the rest of the Node built-ins. sugarbun looks for those uses while it bundles, and again with the SWC pass on whatever script is about to enter the worker.
 
-**Layer 1, resolve hook. Only while bundling.** While the bundler is resolving, an import or `require` of a Node core module fails the bundle. The error names the builtin, the package, and the file. `node:fs`, `fs`, and `fs/promises` are the same kind of failure. The hook covers the full builtin list, not a sample. A module sugarbun polyfills (question 40) is resolved to that polyfill instead of failing. A `.sugar` file has already been bundled, so `run` does not repeat this hook.
+**Layer 1, resolve hook. Only while bundling.** While the bundler is resolving, an import or `require` of a Node core module fails the bundle. The error names the builtin, the package, and the file. `node:fs`, `fs`, and `fs/promises` are the same kind of failure. The hook covers the full builtin list, not a sample. A bare builtin name with an npm package of that name installed in `node_modules` is resolved to that package and bundled. `node:*` is never resolved. A `.sugar` file has already been bundled, so `run` does not repeat this hook.
 
 ```
 src/index.ts:1  error  package "my-tool" imports node:fs
@@ -246,17 +246,17 @@ node_modules/some-pkg/index.js:4  error  unbound Node global "process"
   const env = process.env.NODE_ENV
 ```
 
-**Proposal.** A guarded check does not fail the bundle. Isomorphic packages write `typeof process !== "undefined"` and sometimes `process?.version`. Those are warnings. A bare use is an error. Warnings still print the package and the file. Question 42 is whether that split is right.
+**Decided (question 42).** A guarded check does not fail the bundle. Isomorphic packages write `typeof process !== "undefined"` and sometimes `process?.version`. Those are warnings. So is a use in the guarded rest of the expression or statement: the right side of `&&`, `||`, or `??` after a `typeof X` test, and both branches of a `?:` or an `if` whose test has `typeof X`, for the same `X`. lodash's `typeof global == 'object' && global && global.Object === Object && global` is all warnings. An unguarded use is an error. Warnings still print the package and the file.
 
-**What the two layers miss.** `require(someVariable)`, `globalThis['process']`, and `eval` are not visible statically. The bundle is allowed to contain them. At runtime those names still do not exist. A bare slip-through throws. A computed lookup does not become a Node object. **Proposal:** a get of `process`, `Buffer`, `require`, `__dirname`, `__filename`, `global`, or `setImmediate` on the global object fails loudly, so the computed form is not a silent `undefined`.
+**What the two layers miss.** `require(someVariable)`, `globalThis['process']`, and `eval` are not visible statically. The bundle is allowed to contain them. At runtime those names still do not exist. A bare slip-through throws. A computed lookup does not become a Node object: `globalThis['process']` is `undefined`. **Decided:** there is no throwing getter on the global object for these names, because it would also make `typeof process` throw and break the guarded checks above.
 
 Either layer failing during a bundle means no `.sugar` file is written, and a source `run` does not start the worker. The SWC pass failing on a `.sugar` file means that `run` does not start the worker either.
 
-**Proposal.** The bundled script is a classic script, not a native JavaScriptCore module graph. We would have to write the module loader ourselves, and the bundle exists so we don't. Top-level `await` is handled by wrapping the bundle in an async function and pumping the job queue on the worker thread until it is idle. A `fetch` promise settles when the parent writes a response, not when the worker finishes an HTTP call.
+**Proposal.** The bundled script is a classic script, not a native JavaScriptCore module graph. We would have to write the module loader ourselves, and the bundle exists so we don't. Top-level `await` is handled by wrapping the bundle in an async function and pumping the job queue on the worker thread until the result settles or nothing is left to wait for (no pending timer and no pending `fetch`). The wrapper is internal to sugarbun. It is not part of the `.sugar` format contract. A `fetch` promise settles when the parent writes a response, not when the worker finishes an HTTP call.
 
 The language surface is whatever JavaScriptCore that binary linked. On macOS that follows the OS. On Linux it follows `libjavascriptcoregtk` in the pinned base image. They can differ by a version, and we test both. sugarbun does not add Node globals.
 
-**Proposal** for the host globals in the first cut:
+The host globals:
 
 | Global | Present |
 | --- | --- |
@@ -266,9 +266,12 @@ The language surface is whatever JavaScriptCore that binary linked. On macOS tha
 | `sugarbun.env.get(name)` | Yes, and it only sees allowed names |
 | `sugarbun.readText(path)`, `sugarbun.readBytes(path)` | Yes, and only under an allowed prefix |
 | `crypto.subtle`, `crypto.getRandomValues`, `crypto.randomUUID` | Yes. Host global, not a Node module. Implementation is question 50 |
-| `setTimeout`, `setInterval` | No |
+| `setTimeout`, `clearTimeout`, `setInterval`, `clearInterval` | Yes, on the worker's job pump, bounded by the run deadline. A throw in a callback fails the run. A finished result does not wait for pending timers |
+| `queueMicrotask`, `atob`, `btoa`, `structuredClone` | Yes |
+| `AbortController`, `AbortSignal` | Yes. Aborting a `fetch` rejects it and makes the parent stop that HTTP request |
+| `Headers`, `Request`, `Response`, `TextEncoder`, `TextDecoder`, `URL`, `URLSearchParams`, `DOMException` | Yes, because the bare engine has none of them |
 | `Deno.*`, `process`, `require`, `fs`, `net`, Node's `crypto` | No. `require("crypto")` and `node:crypto` fail the bundle |
-| `Buffer` | No in the engine. The likely first polyfill, still an open question |
+| `Buffer` | No. A tool that needs it installs the `buffer` npm package and imports it (question 40, decided: no polyfill) |
 
 ## Security model
 
@@ -276,7 +279,7 @@ The guest is untrusted. The host process that launches sugarbun is trusted. suga
 
 | Resource | Default | Grant |
 | --- | --- | --- |
-| Network | Off | `--allow-net=<host>[,<host>...]` |
+| Network | Off | `--allow-net=<host>[:<port>][,...]` (a bare host is port 443; `--ca-cert=<pem>` adds trust roots) |
 | Environment | Off | `--allow-env=<NAME>[,<NAME>...]` |
 | Filesystem read | Off | `--allow-read=<path>[,<path>...]` |
 | Filesystem write | Off | No grant in the first cut |
@@ -287,15 +290,16 @@ The guest is untrusted. The host process that launches sugarbun is trusted. suga
 **Proposal** for how the caps are enforced:
 
 - Linux (the glibc binary): cgroup v2 `memory.max` and `cpu.max` on the worker, then `SIGKILL` to the worker's process group when time runs out.
-- macOS CLI: `setrlimit` plus the same process-group kill. macOS has no cgroups, so the cap is coarser. The macOS CLI is still a real target, not a toy.
+- macOS CLI: `setrlimit` for CPU time plus the same process-group kill. Memory is a parent-side watchdog, because macOS rejects `RLIMIT_AS`: it polls the worker's physical footprint every 5 ms and kills the process group over the cap, so a fast allocation can overshoot between polls. macOS has no cgroups, so the cap is coarser. The macOS CLI is still a real target, not a toy.
+- Both: the worker exits as soon as its fd 3 channel to the parent closes, so a killed supervisor never leaves a worker running.
 - Both: the JavaScriptCore watchdog stays unused. Private SPI.
 - MicroVM: later. The guest image installs `libjavascriptcoregtk` and runs the same glibc binary. It is not required for the caps above.
 
-If the worker is inside the Python process, none of those OS controls are safe to apply. [Security](security.md) is the long version, including what is left unprotected on purpose.
+The worker is never inside the Python process, because none of those OS controls would be safe to apply there. [Security](security.md) is the long version, including what is left unprotected on purpose.
 
 ## Benchmarks
 
-This section is the plan for measurements. It is not the measurements. sugarbun is not built yet, and this plan does not set a performance budget.
+This section is the plan for measurements. The measurements are in `bench/RESULTS.md`. This plan does not set a performance budget.
 
 The numbers, when they exist, come from running sugarbun itself. They are not copied from another writeup. Each one is the same case under `deno run`, so the comparison Luke asked for is Deno.
 
@@ -309,7 +313,7 @@ Measured results are in [bench/RESULTS.md](../bench/RESULTS.md), and `bench/run.
 
 ## Open questions
 
-Grouped so they can be answered in a pass. The default under each one is the recommendation, not a decision. Questions 1, 2, 4, 5, 8, 11, 12, 18, 22, 35, 38, 39, 45, 46, 47, and 48 are decisions now and have been taken off this list. Their numbers are not reused, so the rest still line up. Question 8 is benchmarks: no numbers in this plan, and the set above is what we will measure from sugarbun once it runs. Question 35 was the license. sugarbun is MIT. Question 39 was a registry allowlist. sugarbun does not keep one. `npm ci` runs when a source file is bundled, and a `.sugar` run does not install. Question 45 is the `.sugar` file. Question 46 is a SHA-256 returned as metadata and not checked. Question 47 is that a `.sugar` run does not re-bundle. Question 48 is signing, storage, and submitter auth, which belong to the host. The migration notes at `kindofluke/Js-deno-benchmark` (`results/MIGRATION.md`) were not readable from here (the repo returns 404), so nothing in this list was taken from that benchmark.
+Grouped so they can be answered in a pass. The default under each one is the recommendation, not a decision. Questions 1, 2, 4, 5, 8, 11, 12, 18, 22, 35, 38, 39, 45, 46, 47, and 48 are decisions now and have been taken off this list. Luke answered questions 6, 10, 21, 24, 29, 31, 40, 41, and 42 on 2026-10-26; they stay below, marked **Decided**, so the numbering holds. The calls the first implementation made beyond this list, and Luke's answers to them, are in [implementation.md](implementation.md). Their numbers are not reused, so the rest still line up. Question 8 is benchmarks: no numbers in this plan, and the set above is what we will measure from sugarbun once it runs. Question 35 was the license. sugarbun is MIT. Question 39 was a registry allowlist. sugarbun does not keep one. `npm ci` runs when a source file is bundled, and a `.sugar` run does not install. Question 45 is the `.sugar` file. Question 46 is a SHA-256 returned as metadata and not checked. Question 47 is that a `.sugar` run does not re-bundle. Question 48 is signing, storage, and submitter auth, which belong to the host. The migration notes at `kindofluke/Js-deno-benchmark` (`results/MIGRATION.md`) were not readable from here (the repo returns 404), so nothing in this list was taken from that benchmark.
 
 ### JavaScriptCore and FFI
 
@@ -323,7 +327,7 @@ Debian 13 ships both. The current public GLib API is 6.0: headers in `jsc/jsc.h`
 
 **6. How do promises and top-level `await` finish?**
 
-**Default:** wrap the bundle so top-level `await` works, and pump the JavaScriptCore job queue on the worker thread until it is idle or the deadline hits. A `fetch` promise settles when a response arrives from the parent on the inherited channel. The worker thread does not perform HTTP. No native JSC module loader.
+**Decided:** wrap the bundle so top-level `await` works, and pump the JavaScriptCore job queue on the worker thread until the result settles, nothing is left to wait for (no timer, no `fetch`), or the deadline hits. Timers (`setTimeout`, `setInterval`) run on that pump. A `fetch` promise settles when a response arrives from the parent on the inherited channel. The worker thread does not perform HTTP. No native JSC module loader. The async wrapper is internal, not part of the `.sugar` format.
 
 **7. Which non-standard syntax, and do we keep source maps?**
 
@@ -343,9 +347,9 @@ The bundler is a library inside `bundle`, and inside `run` when the path is a so
 
 **40. Which Node built-ins do we polyfill?**
 
-The resolve hook and the SWC visitor treat a polyfill as the allow. Everything else on the builtin list is an error. JavaScriptCore will not grow `fs`, `net`, `process`, `child_process`, or `require`.
+The resolve hook allows a bare builtin name only when a package of that name is installed. Everything else on the builtin list is an error. JavaScriptCore will not grow `fs`, `net`, `process`, `child_process`, or `require`.
 
-**Default:** polyfill `Buffer`, because packages touch it without doing I/O. Use JavaScriptCore's own `URL`, `URLSearchParams`, `TextEncoder`, and `TextDecoder` when the engine has them, and polyfill only the ones it lacks. Do not polyfill `fs`, `net`, `process`, `child_process`, or Node's `crypto` module. WebCrypto is not this list. It is a host global (question 50), and `require("crypto")` still fails. Web APIs the engine already has are not polyfills. A polyfilled module is resolved by layer 1. A polyfilled global is bound before layer 2 runs, so it is not an unbound reference.
+**Decided:** none. The `Buffer` polyfill is dropped. A tool that needs `Buffer` installs the `buffer` npm package and imports it; bare builtin names are allowed when a package of that name is installed (see the npm decision above). The Web APIs the engine lacks (`URL`, `URLSearchParams`, `TextEncoder`, `TextDecoder`, and the others in the host globals table) are host globals, not Node polyfills. WebCrypto is not this list either. It is a host global (question 50), and `require("crypto")` still fails unless a `crypto` npm package is installed.
 
 **50. Who implements WebCrypto?**
 
@@ -357,19 +361,19 @@ The API is decided: `crypto.subtle`, `crypto.getRandomValues`, and `crypto.rando
 
 The machine that bundles the same lockfile twice is the case that can skip work. `run` of a `.sugar` file has nothing to rebuild.
 
-**Default:** the machine that runs `bundle`, or `run` on a source file, may reuse an artifact when the lockfile, entry path, bundler version, polyfill set, and checker policy are unchanged. `SUGARBUN_CACHE` overrides that directory. A hit still has to be an artifact that passed both Node-builtin layers. `run` of a `.sugar` file does not read this cache. sugarbun does not treat a cache hit as a lock.
+**Decided:** no cache in v1. Every `bundle`, and every `run` of a source file, does `npm ci --ignore-scripts` and a fresh bundle. There is no `SUGARBUN_CACHE`. A host that runs the same tool repeatedly bundles once and runs the `.sugar` file.
 
 **42. Which Node-builtin hits are errors, and which are warnings?**
 
 Layer 1 is an import of a core module. Layer 2 is an unbound global. Guarded checks are the awkward case: `typeof process !== "undefined"` is how isomorphic packages detect Node, and they are fine on JavaScriptCore if the answer is "undefined".
 
-**Default:** layer 1 is always an error, unless that module is polyfilled. Layer 2 bare identifiers and bare property use (`process.env`) are errors. `typeof` guards and optional chaining (`process?.version`) are warnings. Warnings go to stderr and do not fail the bundle. Errors fail it and the worker does not start. One run, one policy. No flag to demote errors to warnings in the first cut.
+**Decided:** layer 1 is an error, unless the specifier is a bare name with a package of that name installed; `node:*` is always an error. In layer 2, `typeof` guards, optional chaining (`process?.version`), and uses in the guarded rest of the expression or statement are warnings. That covers the right side of `&&`, `||`, and `??` after a `typeof X` test, and both branches of a `?:` or an `if` whose test contains `typeof X`. So `typeof global == 'object' && global && ...` passes with warnings. An unguarded use (`process.env.X` on its own) is an error. There is no throwing getter on `globalThis.process`. Warnings go to stderr and do not fail the bundle. Errors fail it and the worker does not start. One run, one policy. No flag to demote errors to warnings.
 
 **43. Is there a per-package allowlist?**
 
 A false positive in a dependency the caller cannot edit will want an escape hatch.
 
-**Default:** no per-package override in the first cut. The polyfill list is the only allow. If a real package cannot be bundled without one, add a host-side override later that names the package and the builtin, and print that the override fired. The guest cannot set it. Do not build the override until a package forces it.
+**Default:** no per-package override in the first cut. An installed package of a builtin's name is the only allow. If a real package cannot be bundled without one, add a host-side override later that names the package and the builtin, and print that the override fired. The guest cannot set it. Do not build the override until a package forces it.
 
 **44. Do we ship `sugarbun check`?**
 
@@ -381,7 +385,7 @@ The two layers are the same work whether or not we then evaluate.
 
 The artifact records a format version, a sugarbun version, and an engine target. The bundle is JavaScript source, not JavaScriptCore bytecode, so a Mac can produce a `.sugar` file a Linux machine runs.
 
-**Default:** sugarbun executes a `.sugar` file only when `format` is a version it knows. A newer format is a hard error, not a best effort. The sugarbun version and `engine_target` are recorded and logged. They do not by themselves reject the file. `engine_target` stays `javascriptcore` until a second engine exists. Polyfill and checker changes bump `format` when they would make one copy's SWC pass disagree with another's. WebCrypto is installed at execute time, so a difference in supported algorithms does not bump `format`.
+**Default:** sugarbun executes a `.sugar` file only when `format` is a version it knows. A newer format is a hard error, not a best effort. The sugarbun version and `engine_target` are recorded and logged. They do not by themselves reject the file. `engine_target` stays `javascriptcore` until a second engine exists. Checker changes bump `format` when they would make one copy's SWC pass disagree with another's. WebCrypto is installed at execute time, so a difference in supported algorithms does not bump `format`.
 
 ### Host API and permissions
 
@@ -395,7 +399,7 @@ The dictation says to document `allow` and `allow-env`, and to show a file read 
 
 The parent enforces this. The worker forwards the method, the URL, the headers, and the body, and does not resolve or connect.
 
-**Default:** hostnames only, `https` only, no wildcards. Parse the URL, compare the host, and run the same check on every redirect (cap five). Reject loopback, link-local, private ranges, and cloud metadata addresses unless a separate opt-in flag is set. Cap request and response bodies at 1 MiB each. Methods: GET, POST, PUT, PATCH, DELETE. No cookies. The script can set headers itself, including `Authorization`. A frame bigger than the cap is rejected before the parent reads the rest of it (question 51).
+**Decided:** `https` only, no wildcards. An entry is a host and a port: a bare `host` means port 443, and `host:port` grants that port. An IP literal (`93.184.215.14`, `[2606:4700::1111]:8443`) is allowed when that exact address is listed, in the grant and in the URL. Parse the URL, compare the host and the port, and run the same check on every redirect (cap five). Reject loopback, link-local, private, CGNAT, and cloud metadata addresses, both as IP literals and as resolved addresses, unless `--allow-private-net` is set. Trust roots are the built-in Mozilla set; `--ca-cert=PATH` (repeatable; `ca_certs` in Python, `ca_cert_paths` in the C ABI) adds PEM certificates to it. Cap request and response bodies at 1 MiB each. Methods: GET, POST, PUT, PATCH, DELETE. No cookies. The script can set headers itself, including `Authorization`. A frame bigger than the cap is rejected before the parent reads the rest of it (question 51).
 
 **13. What can file access do?**
 
@@ -437,7 +441,7 @@ Path checks in the host function still leave a bug in our own code as a way out,
 
 cgroups and `kill(-pgid)` target a process. Applied to an in-process engine, they target the Python host too. A tight loop or a memory bomb in a tool would take down the host.
 
-**Default:** untrusted code always runs in the worker process, including when the caller is Python. `sugarbun.run(path)` spawns the CLI, whether `path` is source or a `.sugar` file. `sugarbun.Context` is in-process, trusted, and documented as sharing the host's fate. `sugarbun_eval` has the same rule: in-process means trusted. `sugarbun_run` forks.
+**Decided:** guest code always runs in a worker process, including when the caller is Python. There is no in-process execution path. `sugarbun.run(path)` spawns the CLI, whether `path` is source or a `.sugar` file. `sugarbun.Context.eval` and C `sugarbun_eval` also run in a sandboxed worker with the same grants and caps, so `fetch` works through the parent proxy. `sugarbun_run` forks.
 
 **23. How many scripts share a process?**
 
@@ -449,11 +453,11 @@ cgroups and `kill(-pgid)` target a process. Applied to an in-process engine, the
 
 Linux wheel shape is decided: manylinux, CLI included, `libjavascriptcoregtk` not vendored, runtime dependency documented. macOS wheels link the system framework. The sdist does not build WebKit.
 
-**Default:** yes, PyO3 and maturin, under `bindings/python`. `sugarbun.bundle(...)` returns the artifact. `sugarbun.run(path)` calls the CLI shipped in the wheel and accepts a source path or a `.sugar` path. In-process `Context` stays a build feature, off in the default wheel, because it would link JavaScriptCore into CPython. If the CLI is missing, `run()` fails with an error that says so.
+**Decided:** PyO3 and maturin, under `bindings/python`. `sugarbun.bundle(...)` returns the artifact. `sugarbun.run(path)` calls the CLI shipped in the wheel and accepts a source path or a `.sugar` path. There is no in-process eval in any wheel: `Context.eval` spawns a worker too. `run_async`, `bundle_async`, and `AsyncContext` are the asyncio API. If the CLI is missing, the call fails with an error that says so.
 
 **25. A stable C ABI via cbindgen?**
 
-**Default:** yes. `sugarbun-ffi` exports a small C API: `sugarbun_bundle`, `sugarbun_run`, and `sugarbun_eval`, plus free and last-error. Integer error codes, caller-owned buffers, a version field on every struct. cbindgen writes the header. The ABI is unstable until 1.0 and carries its version so we can see a mismatch. `sugarbun_run` takes a path, source or `.sugar`, and forks a worker. `sugarbun_eval` is the trusted in-process embed.
+**Default:** yes. `sugarbun-ffi` exports a small C API: `sugarbun_bundle`, `sugarbun_run`, and `sugarbun_eval`, plus free and last-error. Integer error codes, caller-owned buffers, a version field on every struct. cbindgen writes the header. The ABI is unstable until 1.0 and carries its version so we can see a mismatch. `sugarbun_run` takes a path, source or `.sugar`, and forks a worker. `sugarbun_eval` evaluates one expression in a sandboxed worker (decided with question 21). The ABI version is 1.
 
 **26. Node-API bindings?**
 
@@ -467,9 +471,9 @@ Linux wheel shape is decided: manylinux, CLI included, `libjavascriptcoregtk` no
 
 **Default:** JSON values only: null, bool, number, string, array, object. That is the set a tool function may return on stdout. Functions, bigints, `undefined`, and host objects stay inside the guest and fail the run if returned. The same set crosses the C ABI and Python. Inside the guest, full ECMAScript values exist.
 
-**29. Does in-process Python eval hold the GIL?**
+**29. Does Python hold the GIL while a tool runs?**
 
-**Default:** release the GIL for the duration of a trusted `eval`. JavaScriptCore is not re-entrant on that context. Isolated `run()` does not hold the GIL while the worker is alive, because it is waiting on a subprocess. `bundle()`, and the prepare step inside `run()` of a source file, do not hold it across `npm ci` either.
+**Decided:** no. Every call waits on a worker subprocess with the GIL released, and the async API waits on the event loop. sugarbun adds no pool, queue, or concurrency cap; callers fan out with threads or `asyncio.gather`, and the embedder owns concurrency policy. `bundle()`, and the prepare step inside `run()` of a source file, do not hold it across `npm ci` either.
 
 ### Async
 
@@ -493,7 +497,7 @@ When the parent kills the worker, it closes its end of the channel and aborts ev
 
 **31. How does a caller cancel a run?**
 
-**Default:** kill the worker process group. From Python, closing the `run` handle or calling cancel does that. The parent also closes the `fetch` channel and aborts the requests it was making (question 51). No cooperative cancellation signal into JavaScript in the first cut. In-process trusted eval has no kill switch that spares the host. Document that, and keep untrusted work on the worker. Stopping `bundle`, or the prepare step of a source `run`, is stopping that process. It is not a guest kill.
+**Decided:** kill the worker process group. From Python, cancelling the asyncio task (or Ctrl-C on a blocking call) does that: the CLI gets SIGTERM, sends SIGKILL to the worker's group, reaps it, and removes its cgroup leaf. There is no separate `cancel()` handle. The parent also closes the `fetch` channel and aborts the requests it was making (question 51). If the supervisor itself is killed, the worker exits as soon as its channel closes. No cooperative cancellation signal into JavaScript. Stopping `bundle`, or the prepare step of a source `run`, is stopping that process. It is not a guest kill.
 
 ### Platforms and packaging
 

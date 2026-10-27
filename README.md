@@ -23,9 +23,9 @@ You hand it a `.ts`, `.js`, `.mjs`, or `.cjs` file, or a `.sugar` file you alrea
 
 A few boundaries, so nobody has to guess.
 
-- **Not Node.** No `fs`, no `process`, no `require("crypto")`. A package that needs a Node built-in fails the bundle. WebCrypto is a separate host API, and that one is in: `crypto.subtle`, `crypto.getRandomValues`, `crypto.randomUUID`.
+- **Not Node.** No `fs`, no `process`, no `require("crypto")`. A package that needs a Node built-in fails the bundle, unless an npm package of that name (such as `buffer` or `events`) is installed. WebCrypto is a separate host API, and that one is in: `crypto.subtle`, `crypto.getRandomValues`, `crypto.randomUUID`.
 - **Not a Deno clone.** The flags look familiar. There is no `Deno` namespace. `Deno.env.get` becomes `sugarbun.env.get`.
-- **Not a browser.** No DOM. No `setTimeout` in the first cut.
+- **Not a browser.** No DOM. Timers, `AbortController`, `atob`/`btoa`, and `structuredClone` are there; the run deadline still bounds them.
 - **Not a host, and not a trust platform.** sugarbun runs a file. It does not store it, sign it, or decide who was allowed to submit it. Hash locking and signing belong to whatever calls sugarbun. AgentFlow is the first of those.
 - **Not Windows, and not a daemon.** macOS and Linux. One run, then exit.
 

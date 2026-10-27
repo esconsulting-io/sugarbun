@@ -10,7 +10,7 @@ The host is trusted. The shell user, the Python process, and whatever launches `
 
 What the sandbox is for:
 
-- The guest does not open network connections. `fetch` is a message to the parent, and the parent connects only to a hostname the host listed. The worker itself has no HTTP client.
+- The guest does not open network connections. `fetch` is a message to the parent, and the parent connects only to a host and port the host listed. The worker itself has no HTTP client.
 - The guest does not read environment variables except names the host listed.
 - The guest does not read files except under prefixes the host listed, and does not write files.
 - A guest that loops, allocates, or hangs dies inside a memory cap, a CPU cap, and a wall-clock cap, and the host survives.
@@ -21,7 +21,6 @@ What the sandbox is not for:
 - Supply-chain compromise of sugarbun, SWC, the crypto crates, or the JavaScriptCore we link. On Linux that is the pinned build. On macOS that is the system framework.
 - CPU speculation bugs, and other hardware attacks that need a kernel boundary. A microVM is the later milestone for that, after the macOS CLI and the glibc Linux CLI exist. sugarbun does not implement Firecracker or gVisor.
 - A malicious package installed while bundling a source file. The sandbox still contains the script that runs. sugarbun does not review the registry. A host that only runs `.sugar` files never contacts one.
-- Hiding one trusted in-process eval from another inside the same process. They share an address space.
 
 ## Grants
 
@@ -46,10 +45,12 @@ Recommended starting cap for an agent tool: 128 MiB, one CPU, 30 seconds. Those 
 The parent is the process that connects. For each request, including each redirect:
 
 1. Parse the URL. Require `https`.
-2. Compare the hostname to the allowlist. Exact match. No wildcards in the first cut.
-3. Resolve and connect only if the address is not loopback, link-local, a private range, or a cloud metadata address. An opt-in flag can relax that for a lab.
+2. Compare the host and the port to the allowlist. Exact match. No wildcards. A bare host in `--allow-net` means port 443; `host:port` grants that port. An IP literal matches only when that exact address is listed.
+3. Resolve and connect only if the address is not loopback, link-local, a private range, CGNAT, or a cloud metadata address. The same rule applies to a listed IP literal. `--allow-private-net` relaxes it for a lab. The connection goes only to an address that passed, so a second DNS answer cannot swap in a private one.
 4. Cap redirects (five), and cap the request body and the response body (1 MiB each). Refuse an oversize frame before reading it.
-5. Stop when the run's deadline hits, even if the peer is slow. Closing the channel aborts the request. The killed worker is not around to read a late response.
+5. Stop when the run's deadline hits, even if the peer is slow, or when the guest aborts the request (`AbortSignal`). The parent shuts the connection down; it does not leave the request running. Closing the channel aborts every request. The killed worker is not around to read a late response.
+
+Trust roots are the Mozilla set built into the binary. `--ca-cert=PATH` (repeatable) adds PEM certificates to that set for a private CA. It never replaces it. Proxy environment variables are ignored, so a proxy cannot route around the address checks.
 
 No cookies are stored. The script may set request headers. The message layout, the in-flight cap, and what happens on kill are the proposal in the architecture note (questions 51 and 52).
 
@@ -57,7 +58,7 @@ The parent treats that channel as hostile. A worker can ask for anything. The ch
 
 This is an application allowlist. It holds on the parent. The worker no longer needs a network of its own, which is what makes two later walls possible: a seccomp filter that denies `socket` and `connect`, and an empty network namespace. Neither is decided. Landlock for files is in the same state (question 19). The later microVM milestone is still the kernel boundary beyond those. The guest image there installs `libjavascriptcoregtk` and runs the glibc binary. The CLIs do not wait on it.
 
-npm runs in the parent, and only when sugarbun is bundling a source file, which is before the worker exists. `sugarbun bundle` and `sugarbun run` of a `.ts` or `.js` file run `npm ci` there. A `.sugar` run does not install and does not resolve. sugarbun does not keep a registry allowlist. The guest still cannot `fetch` a registry unless that host was granted. The SWC pass on a `.sugar` file does not use the network.
+npm runs in the parent, and only when sugarbun is bundling a source file, which is before the worker exists. `sugarbun bundle` and `sugarbun run` of a `.ts` or `.js` file run `npm ci --ignore-scripts` there. Install scripts (`preinstall`, `install`, `postinstall`) never run, for the tool's package or any dependency, and there is no flag to turn them on: they would be arbitrary code on the host, outside the sandbox. A `.sugar` run does not install and does not resolve. sugarbun does not keep a registry allowlist. The guest still cannot `fetch` a registry unless that host was granted. The SWC pass on a `.sugar` file does not use the network.
 
 ## WebCrypto
 
@@ -65,13 +66,13 @@ npm runs in the parent, and only when sugarbun is bundling a source file, which 
 
 `getRandomValues` uses the operating system's CSPRNG. It is not `Math.random`, and it is not a seed the guest can set. `randomUUID` is formatted from those bytes. `subtle` work dies when the worker does. It does not outlive the deadline and it does not run in the parent.
 
-Node's `crypto` module is still missing. `require("crypto")` and `node:crypto` fail at bundle time. A bug in the host implementation is a bug in the worker, bounded by the same caps as the rest of the guest. It is not a second sandbox.
+Node's `crypto` module is still missing. `node:crypto` fails at bundle time, and so does `require("crypto")` unless an npm package named `crypto` is installed. A bug in the host implementation is a bug in the worker, bounded by the same caps as the rest of the guest. It is not a second sandbox.
 
 ## Proposal: environment
 
 The worker process is started with an empty environment. Granted names are not copied into the process environment. The guest reads them through `sugarbun.env.get`, and that function only returns names passed to `--allow-env`. There is no `Deno.env` and no `process.env`. A name that was not granted reads as missing.
 
-The trusted in-process engine applies the same filter in the `sugarbun.env` binding. It does not install the host's `environ` as a JavaScript object.
+The same holds for `eval`, Python's `Context`, and C `sugarbun_eval`: they run in a worker too.
 
 ## Proposal: files
 
@@ -96,7 +97,11 @@ The JavaScriptCore watchdog timer is private SPI. The plan does not call it. Tim
 
 ### macOS worker
 
-No cgroups. The parent sets `setrlimit` for address space and CPU time, and uses the same process-group `SIGKILL` for wall clock. Address-space rlimits are a blunt instrument (they count more than the JS heap, and they fail allocations in our own code too). The macOS CLI ships with that coarser cap anyway. It is a real target. The hard cgroup cap is the glibc Linux binary.
+No cgroups. The parent sets `setrlimit` for CPU time and uses the same process-group `SIGKILL` for wall clock. macOS rejects `RLIMIT_AS` (`EINVAL`), because a process already maps far more address space than any useful cap. So memory is a watchdog in the parent instead: it polls the worker's physical footprint every 5 ms and sends `SIGKILL` to the process group when it passes `--memory-mb`. **Known limitation:** an allocation burst between two polls can overshoot the cap before the kill lands. The macOS CLI ships with that coarser cap anyway. It is a real target. The hard cgroup cap is the glibc Linux binary.
+
+### Both platforms
+
+The worker exits as soon as its fd 3 channel to the parent closes, from a thread of its own, even while guest code spins. A supervisor that is killed outright (a cancelled caller, a `SIGKILL`) therefore never leaves a worker running. On Linux `PR_SET_PDEATHSIG` is a second way out. The CLI turns SIGTERM, SIGINT, and SIGHUP into a `SIGKILL` of the worker's group, then reaps it and removes its cgroup leaf.
 
 ### Why this is a second process
 
@@ -110,25 +115,22 @@ So `sugarbun run` forks. The parent never enters JavaScriptCore. The child's pro
 
 ## Embedding into Python
 
-This is the sharp edge of the bindings plan.
+There is no in-process path. Every call that evaluates guest code runs it in a worker process, with the grants and caps the caller passed.
 
 | Call | Where JS runs | Memory and CPU cap | Timeout | Host dies if the guest goes feral |
 | --- | --- | --- | --- | --- |
-| `sugarbun.run(path)` on a source file or a `.sugar` file | Worker process | cgroup or rlimit on the worker | Process-group kill | No |
+| `sugarbun.run(path)` / `run_async` on a source file or a `.sugar` file | Worker process | cgroup or rlimit on the worker | Process-group kill | No |
+| `sugarbun.Context.eval(...)` / `AsyncContext.eval(...)` | Worker process | cgroup or rlimit on the worker | Process-group kill | No |
 | C ABI `sugarbun_run` | Worker process | cgroup or rlimit on the worker | Process-group kill | No |
-| `sugarbun.Context.eval(...)` | The Python process | None that spare Python | None that spare Python | Yes |
-| C ABI `sugarbun_eval` | The caller process | Same as `Context` | Same as `Context` | Yes |
+| C ABI `sugarbun_eval` | Worker process | cgroup or rlimit on the worker | Process-group kill | No |
 
-`run` is the sandboxed path for both kinds of file. It forks. Preparing a source file (`npm ci`, bundle, checks) happens in the parent before that fork and is not the guest. `Context` and `sugarbun_eval` exist so a trusted tool, a test, or a same-trust extension can evaluate JavaScript without a process hop. They are the wrong API for AgentFlow tools and for any other guest we do not trust. The Python default is `run`, which spawns the CLI shipped in the wheel. `bundle` is not in this table: it does not evaluate the guest.
+Preparing a source file (`npm ci --ignore-scripts`, bundle, checks) happens in the parent before the fork and is not the guest. `bundle` is not in this table: it does not evaluate the guest. Python calls spawn the CLI shipped in the wheel; the C ABI forks the CLI binary as the worker.
 
-Practical consequences for an in-process caller:
+Practical consequences for a Python or C caller:
 
-- Do not put the Python pid in the sugarbun cgroup.
-- Do not point the process-group kill at the interpreter.
-- Expect a runaway script to pin a core and to allocate until the host is in trouble.
-- There is no cancellation that saves the host. Cancellation of `run` is `SIGKILL` on the worker, and the parent aborts the HTTP it was doing for that worker. Cancellation of `Context.eval` is not a feature in the first cut.
-
-The worker's grants still apply in-process: env and file reads honor the same allowlists. A trusted in-process `fetch` runs in the caller, because there is no worker channel to send it on. The caller is already allowed to have a network. What you lose in-process is the hard stop, not the permission checks. Both matter. The hard stop is the one that cannot be faked inside the host address space.
+- Do not put the caller's pid in a worker cgroup leaf. Run it in a sibling inside the delegated tree (`scripts/setup-cgroup.sh` makes `<root>/host` for that).
+- The GIL is released while a worker runs. sugarbun adds no pool, queue, or concurrency cap. The embedder (AgentFlow) owns concurrency policy, and each concurrent call is one more worker under its own caps.
+- Cancelling an asyncio task, or Ctrl-C on a blocking call, sends SIGTERM to the CLI, which kills the worker's process group and cleans up. `fetch` works in `Context.eval` the same way as in `run`: through the parent, under the same allowlist.
 
 ## Residual risk, stated plainly
 
@@ -142,13 +144,13 @@ The worker's grants still apply in-process: env and file reads honor the same al
 
 `bundle`, and `run` of a source file, install packages and read `node_modules` in the parent. That tree does not enter the worker. The worker receives one script. A `.sugar` run never sees the tree. sugarbun does not store the file, recompute a hash to compare with a claim, or decide whether the submitter was allowed to send it. A host that wants a lock keeps the bytes itself.
 
-The cache of build products, if we keep one (question 41), stays on the machine that bundled. The guest cannot write it. A content hash on the artifact is a convenience for that host. sugarbun does not treat it as a lock.
+There is no cache of build products in v1 (question 41). A content hash on the artifact is a convenience for the host. sugarbun does not treat it as a lock.
 
 A package that runs code at import time runs later, inside the worker, under the same grants as the tool. Bundling does not give it network, environment, or files. Those grants are the ones on `run`, and they are the same for a source file and a `.sugar` file.
 
-Node built-ins are rejected before that. The resolve hook and the SWC visitor fail a bundle on `fs`, `node:fs`, a bare `process`, and the other names in the architecture note. A `.sugar` run repeats the SWC visitor on `code`. A package that needed a forbidden builtin to load does not enter the worker.
+Node built-ins are rejected before that. The resolve hook and the SWC visitor fail a bundle on `fs`, `node:fs`, a bare `process`, and the other names in the architecture note. A `.sugar` run repeats the SWC visitor on `code`. A package that needed a forbidden builtin to load does not enter the worker. A package named after a builtin (`events`, `buffer`, ...) that is installed in `node_modules` is ordinary code, bundled and run under the same grants as the tool. A guarded check (`typeof process !== 'undefined' && process.env...`) is a warning; the guarded code finds no `process` at runtime.
 
-The check is static. `require(expr)`, `globalThis['process']`, and `eval` can hide a use. Those names are still missing at runtime, and the use fails loudly instead of behaving like Node. The sandbox does not grow an `fs` to make the miss softer. The resolve hook runs only while bundling. The SWC pass is the part a `.sugar` file can still run, because it does not need the package tree.
+The check is static. `require(expr)`, `globalThis['process']`, and `eval` can hide a use. Those names are still missing at runtime: a bare use throws, and a computed lookup is `undefined`, instead of behaving like Node. The sandbox does not grow an `fs` to make the miss softer. The resolve hook runs only while bundling. The SWC pass is the part a `.sugar` file can still run, because it does not need the package tree.
 
 ## Outer wall, later
 

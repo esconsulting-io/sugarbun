@@ -4,7 +4,7 @@
     bench/https_server.py --cert DIR --port 8443
 
 Generates a throwaway CA and a localhost certificate in DIR (with openssl)
-if they are not there yet. Point sugarbun at the CA with SSL_CERT_FILE and
+if they are not there yet. Point sugarbun at the CA with --ca-cert and
 Deno with --cert. Routes:
 
     /json            small JSON body

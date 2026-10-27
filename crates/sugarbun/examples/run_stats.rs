@@ -1,7 +1,7 @@
 //! Run one file through the library and print its result and RunStats as
 //! JSON. Used by the benchmark harness for per-run memory.
 //!
-//!   SUGARBUN_CLI=target/release/sugarbun cargo run --release -p sugarbun --example run_stats -- tool.sugar [args-json] [--allow-net=HOST] [--allow-private-net]
+//!   SUGARBUN_CLI=target/release/sugarbun cargo run --release -p sugarbun --example run_stats -- tool.sugar [args-json] [--allow-net=HOST[:PORT]] [--allow-private-net] [--ca-cert=PEM]
 
 use std::path::PathBuf;
 
@@ -15,6 +15,8 @@ fn main() {
     for a in argv {
         if let Some(h) = a.strip_prefix("--allow-net=") {
             grants.add_net_host(h).unwrap();
+        } else if let Some(c) = a.strip_prefix("--ca-cert=") {
+            grants.add_ca_cert(c).unwrap();
         } else if a == "--allow-private-net" {
             grants.allow_private_net = true;
         } else {

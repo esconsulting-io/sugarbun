@@ -161,7 +161,7 @@ def main():
     sb = str(Path(a.sugarbun).resolve())
     tmp = Path(tempfile.mkdtemp(prefix="sugarbun-bench-"))
     env = {k: v for k, v in os.environ.items()}
-    env_tls = dict(env, SSL_CERT_FILE=a.ca)
+    env_tls = env
     url = f"https://localhost:{a.port}/json"
     fetch_args = json.dumps({"url": url})
 
@@ -183,7 +183,7 @@ def main():
         ("eval_1_plus_1", [sb, "eval", "1 + 1"], env, N, "deno_eval", None),
         ("cpu_primes_2e6", [sb, "run", str(tmp / "cpu.sugar")], env, H, "deno_cpu", None),
         ("json_20k_records_x20", [sb, "run", str(tmp / "json.sugar")], env, H, "deno_json", None),
-        ("fetch_round_trip", [sb, "run", str(tmp / "fetch.sugar"), "--args", fetch_args, "--allow-net=localhost", "--allow-private-net"], env_tls, N, "deno_fetch", fetch_args),
+        ("fetch_round_trip", [sb, "run", str(tmp / "fetch.sugar"), "--args", fetch_args, f"--allow-net=localhost:{a.port}", "--allow-private-net", f"--ca-cert={a.ca}"], env_tls, N, "deno_fetch", fetch_args),
     ]
     deno_argv = {}
     if DENO:
@@ -212,7 +212,7 @@ def main():
     for w in ["hello", "cpu", "json", "fetch"]:
         argv = [a.run_stats, str(tmp / f"{w}.sugar")]
         if w == "fetch":
-            argv += [fetch_args, "--allow-net=localhost", "--allow-private-net"]
+            argv += [fetch_args, f"--allow-net=localhost:{a.port}", "--allow-private-net", f"--ca-cert={a.ca}"]
         peaks, rsss = [], []
         for _ in range(5):
             out = subprocess.run(argv, capture_output=True, text=True, env=dict(env_tls, SUGARBUN_CLI=sb))
