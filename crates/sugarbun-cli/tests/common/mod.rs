@@ -107,6 +107,31 @@ impl Tool {
     }
 }
 
+/// A TCP tarpit: it accepts connections and holds them open without ever
+/// speaking TLS, so each `fetch` sits in the handshake until the connect
+/// timeout. Returns its port and a live count of held connections.
+pub fn tarpit() -> (u16, Arc<AtomicUsize>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let held = Arc::new(AtomicUsize::new(0));
+    let h = held.clone();
+    std::thread::spawn(move || {
+        let mut keep = Vec::new();
+        for stream in listener.incoming().flatten() {
+            h.fetch_add(1, Ordering::SeqCst);
+            keep.push(stream); // never read, never write, never close
+        }
+    });
+    (port, held)
+}
+
+/// Threads in a process, from `/proc/<pid>/task`.
+pub fn thread_count(pid: u32) -> usize {
+    std::fs::read_dir(format!("/proc/{pid}/task"))
+        .map(|d| d.count())
+        .unwrap_or(0)
+}
+
 pub fn fixture(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures")
