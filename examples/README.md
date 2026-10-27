@@ -1,0 +1,58 @@
+# Examples
+
+Each example is a sugarbun tool: a module whose default export is a function. Examples that need npm packages share a directory with one `package.json` and one `package-lock.json`.
+
+sugarbun does not install packages. Run `npm ci` in the example's directory yourself before you run or bundle it, and sugarbun bundles from the `node_modules` you installed. Every lockfile here pins registry tarballs with integrity hashes.
+
+Commands below run from the repository root, with a built `sugarbun` on `PATH` (`cargo build --release` puts it in `target/release/`). On Linux a run also needs a delegated cgroup; see [CONTRIBUTING.md](../CONTRIBUTING.md).
+
+| Example | What it shows | Grants |
+| --- | --- | --- |
+| [`agents/vercel-ai-sdk.ts`](agents/vercel-ai-sdk.ts) | The Vercel AI SDK (`ai` v6) against OpenRouter: `generateText` with a tool call, `generateObject`, and `streamText` | `--allow-net=openrouter.ai --allow-env=OPENROUTER_API_TOKEN` |
+
+## agents/vercel-ai-sdk.ts
+
+Uses `ai` 6, `@ai-sdk/openai` 3 (`createOpenAI` with the OpenRouter base URL `https://openrouter.ai/api/v1`), and `zod` 4. The API key comes from `sugarbun.env.get("OPENROUTER_API_TOKEN")`. The default model is `openai/gpt-4o-mini`.
+
+```bash
+(cd examples/agents && npm ci --ignore-scripts)
+export OPENROUTER_API_TOKEN=...   # your OpenRouter key
+
+sugarbun run --allow-net=openrouter.ai --allow-env=OPENROUTER_API_TOKEN examples/agents/vercel-ai-sdk.ts
+```
+
+Pick a mode, a prompt, or a model with `--args`:
+
+```bash
+sugarbun run --allow-net=openrouter.ai --allow-env=OPENROUTER_API_TOKEN examples/agents/vercel-ai-sdk.ts --args='{"mode":"object"}'
+sugarbun run --allow-net=openrouter.ai --allow-env=OPENROUTER_API_TOKEN examples/agents/vercel-ai-sdk.ts --args='{"mode":"stream","prompt":"Name three rivers."}'
+sugarbun run --allow-net=openrouter.ai --allow-env=OPENROUTER_API_TOKEN examples/agents/vercel-ai-sdk.ts --args='{"model":"google/gemini-2.0-flash-001"}'
+```
+
+| `mode` | Calls | Returns |
+| --- | --- | --- |
+| `text` (default) | `generateText` with an `add` tool, up to three steps | `text`, the tool calls the model made, the step count, and usage |
+| `object` | `generateObject` with a zod schema | the parsed `object` and usage |
+| `stream` | `streamText`, reading `textStream` | the joined `text`, the number of chunks, and usage |
+
+You can also bundle it once and run the `.sugar` file. It needs no `node_modules` at run time:
+
+```bash
+sugarbun bundle examples/agents/vercel-ai-sdk.ts -o agent.sugar
+sugarbun run --allow-net=openrouter.ai --allow-env=OPENROUTER_API_TOKEN agent.sugar --args='{"mode":"text"}'
+```
+
+The bundle reports two warnings, and both are expected:
+
+- `@ai-sdk/gateway` calls `Buffer.from` without a guard when it inlines file parts. sugarbun reports a bare `Buffer` in `node_modules` as a warning. That path only runs for the Vercel AI Gateway provider with file inputs, and this example does not use it.
+- `ai` reads `globalThis.Buffer` behind a check. That read is guarded.
+
+`fetch` responses arrive whole: `streamText` gets every server-sent event at once when the response finishes, not token by token. Bodies are capped at 1 MiB each way. Raise the cap with `--max-body-mb=N` for long generations or large file inputs.
+
+## Adding an example
+
+1. Put the tool in a directory under `examples/` by topic (`agents/`, ...). Tools in one directory can share its `package.json`.
+2. Pin exact versions in `package.json` and commit the `package-lock.json` that `npm install --ignore-scripts` writes. Do not commit `node_modules`.
+3. Read secrets with `sugarbun.env.get`, never from a file in the repository, and name the grant in the header comment and in the table above.
+4. Add a row to the table and a section with the exact `npm ci` and `sugarbun run` commands.
+5. Add a test in `crates/sugarbun-cli/tests/` that at least bundles the example, so CI notices when a dependency starts touching a Node built-in. A test that needs a secret must skip when the secret is missing.
