@@ -35,6 +35,11 @@ use crypto::{CryptoError, Hash};
 
 const PRELUDE: &str = include_str!("prelude.js");
 
+/// web-streams-polyfill 4.3.0 (MIT, see web-streams-polyfill.LICENSE),
+/// `dist/ponyfill.js` unmodified. The prelude loads it on first use.
+const WEB_STREAMS: &str = include_str!("web-streams-polyfill.js");
+const WEB_STREAMS_URL: &str = "sugarbun:web-streams";
+
 pub const EXIT_OK: i32 = 0;
 pub const EXIT_GUEST: i32 = 1;
 pub const EXIT_INTERNAL: i32 = 70;
@@ -356,7 +361,7 @@ pub fn format_error(
     };
     for line in stack.lines() {
         let line = line.trim();
-        if line.is_empty() || line.contains("sugarbun:prelude") {
+        if line.is_empty() || line.contains("sugarbun:prelude") || line.contains(WEB_STREAMS_URL) {
             continue;
         }
         let (func, loc) = match line.rsplit_once('@') {
@@ -723,6 +728,14 @@ fn install_host(ctx: &Context, host: &Value<'_>, state: &Rc<RefCell<State>>) {
         })?;
         s.pending.insert(id);
         Ok(ctx.number(id as f64))
+    });
+
+    ctx.set_function(host, "loadStreams", |ctx, _| {
+        let code = format!(
+            "(function () {{ var exports = {{}}, module = {{ exports: exports }};\n{WEB_STREAMS}\nreturn exports; }})()"
+        );
+        ctx.eval(&code, WEB_STREAMS_URL)
+            .map_err(|e| Throw::error(format!("loading web streams: {e}")))
     });
 
     let st = state.clone();
