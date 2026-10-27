@@ -131,7 +131,14 @@ sugarbun run digest.ts
 
 ## An npm package
 
-Tools ship a normal `package.json` and a lockfile. No `npm:` specifiers, no `jsr:`, no URL imports. `sugarbun run` on a source file runs `npm ci --ignore-scripts` next to that file and resolves from `node_modules`. Install scripts never run. The install happens before the sandbox exists. The tool never sees the package tree.
+Tools ship a normal `package.json`, and usually a lockfile. No `npm:` specifiers, no `jsr:`, no URL imports. **sugarbun never installs packages and never runs npm.** You install the dependencies yourself, next to the entry file, and sugarbun bundles from that `node_modules`:
+
+```bash
+npm ci --ignore-scripts      # or your package manager; sugarbun does not do this step
+sugarbun run tool.ts
+```
+
+If `package.json` declares dependencies and there is no `node_modules`, the run stops and says to install. If there is a `package-lock.json`, every package in it must come from an `https` registry tarball with an `integrity` hash. `git+`, `github:`, `file:`, `link:`, and `http:` sources fail the bundle. The tool never sees the package tree.
 
 ```json
 {
@@ -156,11 +163,13 @@ export default function () {
 sugarbun run tool.ts
 ```
 
+The bundler reads only inside the entry file's own directory (the project root), so keep `tool.ts` next to `package.json` and `node_modules`. sugarbun never looks in a parent directory, and refuses `/` or `$HOME` as the root. It reads only `.ts`, `.tsx`, `.js`, `.mjs`, `.cjs`, and `.json`. Anything outside the root fails the bundle with an error naming the import, the importing file, and the resolved path. That covers an absolute path, a `../` path, and a symlink. So does any other file type, such as `.txt`, `.env`, or `.pem`. Reading a file at run time is `sugarbun.readText` with `--allow-read`.
+
 If `my-tool-lib` imports `node:fs`, or touches an unbound `process`, the run stops before the worker starts and names the package and the file. A pure JavaScript package works. A package that wants Node doesn't. A tool that needs `Buffer` or `EventEmitter` installs the `buffer` or `events` npm package and imports it: a bare builtin name is bundled when a package of that name is installed. `node:` specifiers always fail.
 
 ## Check, then bundle
 
-`sugarbun check` does the same install and the same Node-builtin checks, and it writes nothing. Shipping `check` is still [question 44](decisions.md#open-questions). The default in that question is yes.
+`sugarbun check` does the same lockfile check, confined bundle, and Node-builtin checks, and it writes nothing. Shipping `check` is still [question 44](decisions.md#open-questions). The default in that question is yes.
 
 ```bash
 sugarbun check tool.ts
@@ -181,6 +190,12 @@ The caps we're planning for an agent tool are 128 MiB, one CPU, and 30 seconds. 
 
 ```bash
 sugarbun run tool.ts --memory-mb=128 --cpu=1 --timeout-s=30
+```
+
+Output is capped too. A result over `--max-stdout-bytes` (1 MiB by default) fails the run with exit 4. At most `--max-stderr-bytes` (1 MiB by default) of the tool's logs are kept: the first half and the last half, with a `[sugarbun: N bytes of stderr truncated]` marker between them. Python takes the same caps as `max_stdout_bytes` and `max_stderr_bytes`.
+
+```bash
+sugarbun run tool.ts --max-stdout-bytes=4194304 --max-stderr-bytes=65536
 ```
 
 On Linux the memory and CPU caps are a cgroup on the worker. On macOS they are `setrlimit` plus a process-group kill for the clock. (In this first version, macOS memory is a parent-side watchdog, because macOS rejects `RLIMIT_AS`. See [implementation](implementation.md).) The flag names are the current default in the plan ([question 14](decisions.md#open-questions)).

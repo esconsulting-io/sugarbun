@@ -12,7 +12,8 @@ What the sandbox is for:
 
 - The guest does not open network connections. `fetch` is a message to the parent, and the parent connects only to a host and port the host listed. The worker itself has no HTTP client.
 - The guest does not read environment variables except names the host listed.
-- The guest does not read files except under prefixes the host listed, and does not write files.
+- The guest does not read files except under prefixes the host listed, and does not write files. That includes bundling: the bundler reads only source files under the tool's own directory.
+- The guest cannot exhaust the host through output or fetch: its stdout and stderr are capped, and the parent's fetch threads are bounded.
 - A guest that loops, allocates, or hangs dies inside a memory cap, a CPU cap, and a wall-clock cap, and the host survives.
 
 What the sandbox is not for:
@@ -20,7 +21,7 @@ What the sandbox is not for:
 - A hostile host. If the caller is malicious, the game is already over.
 - Supply-chain compromise of sugarbun, SWC, the crypto crates, or the JavaScriptCore we link. On Linux that is the pinned build. On macOS that is the system framework.
 - CPU speculation bugs, and other hardware attacks that need a kernel boundary. A microVM is the later milestone for that, after the macOS CLI and the glibc Linux CLI exist. sugarbun does not implement Firecracker or gVisor.
-- A malicious package installed while bundling a source file. The sandbox still contains the script that runs. sugarbun does not review the registry. A host that only runs `.sugar` files never contacts one.
+- A malicious package the developer installed into `node_modules`. sugarbun installs nothing and runs no package manager, so the tool's project cannot make it run anything on the host. The package's code is bundled and runs inside the worker, under the tool's grants. sugarbun does not review the registry.
 
 ## Grants
 
@@ -58,7 +59,7 @@ The parent treats that channel as hostile. A worker can ask for anything. The ch
 
 This is an application allowlist. It holds on the parent. The worker no longer needs a network of its own, which is what makes two later walls possible: a seccomp filter that denies `socket` and `connect`, and an empty network namespace. Neither is decided. Landlock for files is in the same state (question 19). The later microVM milestone is still the kernel boundary beyond those. The guest image there installs `libjavascriptcoregtk` and runs the glibc binary. The CLIs do not wait on it.
 
-npm runs in the parent, and only when sugarbun is bundling a source file, which is before the worker exists. `sugarbun bundle` and `sugarbun run` of a `.ts` or `.js` file run `npm ci --ignore-scripts` there. Install scripts (`preinstall`, `install`, `postinstall`) never run, for the tool's package or any dependency, and there is no flag to turn them on: they would be arbitrary code on the host, outside the sandbox. A `.sugar` run does not install and does not resolve. sugarbun does not keep a registry allowlist. The guest still cannot `fetch` a registry unless that host was granted. The SWC pass on a `.sugar` file does not use the network.
+sugarbun never runs npm or any other package manager. The PR #2 security review (C2) showed that `npm ci --ignore-scripts` still runs host binaries the tool's own project chooses, through its `.npmrc` (`git=`, `script-shell=`) and lockfile sources. So the developer installs dependencies, and sugarbun only reads the `node_modules` that is already next to the entry. If `package.json` declares dependencies and `node_modules` is missing, the bundle fails and says to install. A `package-lock.json` or `npm-shrinkwrap.json`, when present, must list only `https` registry tarballs with an `integrity` hash: `git+`, `github:`, `file:`, `link:`, and `http:` sources are refused before bundling. A `.sugar` run does not resolve anything. sugarbun does not keep a registry allowlist. The guest still cannot `fetch` a registry unless that host was granted. The SWC pass on a `.sugar` file does not use the network.
 
 ## WebCrypto
 
@@ -79,6 +80,8 @@ The same holds for `eval`, Python's `Context`, and C `sugarbun_eval`: they run i
 `sugarbun.readText` and `sugarbun.readBytes` canonicalize the path and require the result to sit under a granted prefix. A symlink that hops out of the prefix fails. `..` fails the same way, because canonicalization happens first.
 
 There is no write, delete, or directory listing function in the first cut.
+
+Bundling a source file reads files in the parent, with the user's rights, so the bundler is confined too (the PR #2 security review, C1 and M2). The project root is the entry file's own directory. sugarbun never walks above it, and `/` and `$HOME` cannot be the root. Every path the bundler resolves is canonicalized (following symlinks and `..`) and must stay under the root. Only `.ts`, `.tsx`, `.js`, `.mjs`, `.cjs`, and `.json` are read. An absolute import of a host file, `../secret.txt`, a `.env`, `.pem`, or `.txt` file, or a `node_modules` symlink pointing out of the root fails the bundle, before anything reaches the guest. The error names the import, the importing file, and the resolved path, and never the file's contents. The check runs in a resolve hook and again on every file the bundler loads. Without it, an import inlined a host file into the bundle, and `--allow-read` meant nothing.
 
 The worker process itself still has whatever filesystem rights the OS user has. The guarantee is "guest JavaScript has no API for it," plus careful path checks on the API we do expose. A bug in those checks is a sandbox bug. Landlock (Linux) and `sandbox-exec` (macOS) on the worker are the follow-up, and they are worth doing once the worker process exists, because they wrap the worker without wrapping the Python host. They are not decided. `fetch` moving to the parent means that follow-up does not also have to let the worker connect.
 
@@ -124,7 +127,7 @@ There is no in-process path. Every call that evaluates guest code runs it in a w
 | C ABI `sugarbun_run` | Worker process | cgroup or rlimit on the worker | Process-group kill | No |
 | C ABI `sugarbun_eval` | Worker process | cgroup or rlimit on the worker | Process-group kill | No |
 
-Preparing a source file (`npm ci --ignore-scripts`, bundle, checks) happens in the parent before the fork and is not the guest. `bundle` is not in this table: it does not evaluate the guest. Python calls spawn the CLI shipped in the wheel; the C ABI forks the CLI binary as the worker.
+Preparing a source file (the lockfile check, the confined bundle, both checks) happens in the parent before the fork and is not the guest. `bundle` is not in this table: it does not evaluate the guest. Python calls spawn the CLI shipped in the wheel; the C ABI forks the CLI binary as the worker.
 
 Practical consequences for a Python or C caller:
 
@@ -138,11 +141,13 @@ Practical consequences for a Python or C caller:
 - The worker may still read files that the OS user can read if there is a bug in our code, because the first cut does not add a kernel file policy.
 - On Linux the worker loads the distro `libjavascriptcoregtk`. A bug there is a base-image bump. On macOS the worker uses the system framework, and the OS update is the bump.
 - The parent treats stdout as the JSON return value. `console.log` is on stderr and is not parsed as the result. A killed child may leave a partial write. The parent treats a partial or missing JSON value as a failure.
-- Denial of service against the parent (a huge `--args` value, a huge `.sugar` file, or a runaway `npm ci` while preparing a source file) is a host-side limit. Cap the argument and the artifact. The worker is the same either way. sugarbun does not install when the path is a `.sugar` file.
+- Denial of service against the parent (a huge `--args` value or a huge `.sugar` file) is a host-side limit. Cap the argument and the artifact. The worker is the same either way.
+- The guest's output is capped in the host (the PR #2 security review, H2). Both pipes are read continuously, so the worker never stalls on a full pipe. Stdout is the result: anything over `--max-stdout-bytes` (1 MiB by default) kills the worker and fails the run with exit 4. Stderr keeps at most `--max-stderr-bytes` (1 MiB by default): the first half, a `[sugarbun: N bytes of stderr truncated]` marker, and the last half, so the guest's final error survives. The same caps apply in the CLI, the library's capture mode, the C ABI (`max_stdout_bytes`, `max_stderr_bytes`), and Python sync and async (`max_stdout_bytes`, `max_stderr_bytes`), which also caps its own reads.
+- The parent's fetch threads are bounded (the PR #2 security review, H1). At most 8 are in flight, and a slot is held until its thread has exited, so fetch-and-abort churn cannot grow them. DNS and connect plus TLS each have a hard 5 s timeout. A run makes at most 1024 requests. Every request thread is joined before `run` returns, so none outlives a run in an embedding host. The exception is a DNS lookup that has timed out: `getaddrinfo` cannot be interrupted, so its helper thread holds the slot until it returns, and that bounds the wait.
 
 ## Packages and the sandbox
 
-`bundle`, and `run` of a source file, install packages and read `node_modules` in the parent. That tree does not enter the worker. The worker receives one script. A `.sugar` run never sees the tree. sugarbun does not store the file, recompute a hash to compare with a claim, or decide whether the submitter was allowed to send it. A host that wants a lock keeps the bytes itself.
+`bundle`, and `run` of a source file, read the installed `node_modules` in the parent, confined to the project root. They install nothing. That tree does not enter the worker. The worker receives one script. A `.sugar` run never sees the tree. sugarbun does not store the file, recompute a hash to compare with a claim, or decide whether the submitter was allowed to send it. A host that wants a lock keeps the bytes itself.
 
 There is no cache of build products in v1 (question 41). A content hash on the artifact is a convenience for the host. sugarbun does not treat it as a lock.
 

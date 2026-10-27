@@ -37,7 +37,9 @@ Decisions below are settled. Anything marked **Proposal** is a default to argue 
 sugarbun run <file> [--allow-*] [--args JSON]
         |
         +-- .ts .js .mjs .cjs
-        |     parent: npm ci --ignore-scripts, bundle, both Node checks
+        |     parent: lockfile check, bundle from the installed
+        |             node_modules (confined to the entry's directory),
+        |             both Node checks
         |
         +-- .sugar
         |     parent: parse the file, refuse an unknown format,
@@ -49,7 +51,7 @@ sugarbun run <file> [--allow-*] [--args JSON]
               parent checks the allowlist and performs the HTTP
 ```
 
-A source run bundles on the fly from the local `package.json` and lockfile. A `.sugar` run does not install, does not resolve, and does not re-bundle. The worker is the same either way: one process group, cgroups or rlimits, process-group kill on the deadline, JSON on stdout. The install for a source file stays in the parent, before the fork, because `npm ci` needs the network and the source tree. The guest never sees that. The worker never sees the network either. Guest `fetch` is a message to the parent.
+A source run bundles on the fly from the `node_modules` the developer already installed next to the tool. sugarbun never installs anything. A `.sugar` run does not resolve and does not re-bundle. The worker is the same either way: one process group, cgroups or rlimits, process-group kill on the deadline, JSON on stdout. Bundling a source file stays in the parent, before the fork, because it needs the source tree. The guest never sees that. The worker never sees the network either. Guest `fetch` is a message to the parent.
 
 `sugarbun bundle <entry> -o tool.sugar` is the same prepare step without the worker. It writes the artifact.
 
@@ -61,11 +63,11 @@ Hash locking, storage, submitter auth, signing, and the trust policy between a d
 
 A host that wants those phases calls sugarbun twice, on whatever machines it chooses:
 
-1. `sugarbun bundle tool.ts -o tool.sugar` where the source and the lockfile are. `bundle()` returns the file's bytes and a SHA-256 of them as a convenience. sugarbun does not store that hash or compare it to anything later.
+1. `sugarbun bundle tool.ts -o tool.sugar` where the source and its installed `node_modules` are. `bundle()` returns the file's bytes and a SHA-256 of them as a convenience. sugarbun does not store that hash or compare it to anything later.
 2. The host stores the `.sugar` file, authenticates whoever submitted it, and locks the bytes under its own hash if it wants to.
 3. `sugarbun run tool.sugar` wherever the tool should execute, with the same `--allow-*` flags and caps a source file would get.
 
-A host that instead calls `sugarbun run tool.ts` gets an on-the-fly bundle on that machine, including `npm ci`. AgentFlow can choose to pass only `.sugar` files. That choice is AgentFlow's. sugarbun will run the source file if it is given one.
+A host that instead calls `sugarbun run tool.ts` gets an on-the-fly bundle on that machine, from the `node_modules` already installed there. sugarbun does not install it. AgentFlow can choose to pass only `.sugar` files. That choice is AgentFlow's. sugarbun will run the source file if it is given one.
 
 ## Decisions
 
@@ -89,13 +91,13 @@ These are settled. They are not in [Open questions](#open-questions).
 
 **`fetch` runs in the parent.** The worker does not do HTTP and does not link an HTTP client. Guest `fetch` serializes the request and writes it on a pipe or socketpair inherited from the parent. That channel is not stdout. The parent enforces `--allow-net`, rechecks every redirect, rejects private and metadata addresses, enforces the body caps and the deadline, performs the request, and sends the response back. The worker needs no network access. That split is what makes a later seccomp filter denying `socket` and `connect`, and an empty network namespace, possible on the worker. Neither is decided. The message layout is a proposal (questions 51 and 52).
 
-**`run` accepts a source file or a `.sugar` file.** The extension is the whole dispatch. `.ts`, `.js`, `.mjs`, and `.cjs` are source. `.sugar` is the artifact. sugarbun does not sniff a magic header, so a renamed file is whatever its extension says, and any other extension is an error. A source `run` bundles on the fly: `npm ci` from the local `package.json` and lockfile, both Node checks, then the worker. A `.sugar` `run` parses the file and does not install or re-bundle. Grants, memory, CPU, and the timeout apply to that worker in both cases. There is no `--bundle` flag.
+**`run` accepts a source file or a `.sugar` file.** The extension is the whole dispatch. `.ts`, `.js`, `.mjs`, and `.cjs` are source. `.sugar` is the artifact. sugarbun does not sniff a magic header, so a renamed file is whatever its extension says, and any other extension is an error. A source `run` bundles on the fly: from the installed `node_modules` next to the entry (sugarbun installs nothing), both Node checks, then the worker. A `.sugar` `run` parses the file and does not install or re-bundle. Grants, memory, CPU, and the timeout apply to that worker in both cases. There is no `--bundle` flag.
 
 **The artifact is a `.sugar` file.** `sugarbun bundle <entry> -o tool.sugar` writes one JSON file, format version 1, with `format`, `sugarbun`, `engine_target`, `code`, and `source_map`. Not a directory of loose files. `bundle()` also returns a SHA-256 of the canonical file bytes. That hash is metadata for the caller. It is not a field inside the file, and `run` does not check it. sugarbun refuses a `format` it does not know (question 49).
 
 **Locking, storage, signing, and trust are the host's job.** sugarbun does not hash-lock a file, store it, authenticate a submitter, sign a bundle, or compare a hash claim. A host such as AgentFlow does that around `bundle` and `run`. See [Integrating with a host like AgentFlow](#integrating-with-a-host-like-agentflow).
 
-**npm packages are ordinary.** A tool ships a normal `package.json` and a lockfile. `sugarbun bundle`, and `sugarbun run` of a source entry, run `npm ci --ignore-scripts` next to that file and resolve from that `node_modules`. Install scripts never run: a package's `preinstall` or `postinstall` would be arbitrary code on the host, outside the sandbox. There is no opt-in for them. `sugarbun run` of a `.sugar` does not. Nothing curated, nothing vendored, no private installer. URL imports, `jsr:` specifiers, and `npm:` specifiers are rejected. sugarbun does not keep a registry allowlist. The bundler is Rust, linked into the binary because a source `run` needs it. Which library is question 37. The hard limit stays: JavaScriptCore is not Node, so a package that needs a Node built-in fails. The exception is a bare builtin name (`events`, `buffer`, `util`, `url`, `punycode`, `assert`, `string_decoder`, `process`, ...) when an npm package of that name is installed: it is resolved and inlined at bundle time like any other dependency. There is no manifest of such packages. `node:*` specifiers, and builtin names with no installed package, are always refused.
+**npm packages are ordinary, and sugarbun never installs them.** A tool ships a normal `package.json`, and usually a lockfile. The developer installs dependencies themselves, for example with `npm ci --ignore-scripts`. `sugarbun bundle` and `sugarbun run` of a source entry only read the `node_modules` next to the entry. **Decided (Luke, after the PR #2 security review, C2):** sugarbun runs no package manager, so a project's `.npmrc` (`git=`, `script-shell=`), its lifecycle scripts, and its lockfile sources never execute anything on the host. There is no `SUGARBUN_NPM`. If `package.json` declares dependencies and there is no `node_modules`, the bundle fails and says to install. When a `package-lock.json` or `npm-shrinkwrap.json` is present, every `resolved` source in it must be an `https` registry tarball with an `integrity` hash. `git+`, `github:`, `file:`, `link:`, and `http:` sources are refused before bundling. `sugarbun run` of a `.sugar` reads none of this. Nothing curated, nothing vendored, no private installer. URL imports, `jsr:` specifiers, and `npm:` specifiers are rejected. sugarbun does not keep a registry allowlist. The bundler is Rust, linked into the binary because a source `run` needs it. Which library is question 37. The hard limit stays: JavaScriptCore is not Node, so a package that needs a Node built-in fails. The exception is a bare builtin name (`events`, `buffer`, `util`, `url`, `punycode`, `assert`, `string_decoder`, `process`, ...) when an npm package of that name is installed: it is resolved and inlined at bundle time like any other dependency. There is no manifest of such packages. `node:*` specifiers, and builtin names with no installed package, are always refused.
 
 **Node built-ins are caught before the script runs.** Two layers, whenever sugarbun is bundling. A resolve hook rejects `import` / `require` of a Node core module (`fs`, `node:crypto`, `node:*`, and the rest of the builtin list) and names the importing package and file, unless the specifier is a bare name with an npm package of that name installed. sugarbun polyfills nothing. `node:*` is always refused. An SWC visitor then walks the finished script and flags unbound `process`, `Buffer`, `require`, `__dirname`, `__filename`, `global`, and `setImmediate`. `bundle` and a source `run` do both layers. A `.sugar` `run` has no package tree, so it skips the resolve hook and runs the SWC visitor on the `code` field before the worker starts. That is sugarbun checking the script it is about to evaluate. It is not a judgment about who wrote the file. `typeof process !== "undefined"` and other guarded checks, and the guarded rest of that expression, are warnings, not a failed bundle (question 42, decided). What static analysis cannot see (`require(expr)`, `globalThis['process']`, `eval`) is still absent at runtime: a bare use throws a `ReferenceError`, and a computed lookup is `undefined`.
 
@@ -228,7 +230,9 @@ A few notes that belong next to the decisions:
 
 ## JavaScript and TypeScript
 
-A Rust bundler compiles a `.ts` or `.js` entry, the modules it imports, and the npm packages named in its lockfile, and emits one script. `sugarbun bundle` writes that script into a `.sugar` file. `sugarbun run` of a source file does that work and then evaluates. `sugarbun run` of a `.sugar` file evaluates the `code` field. JavaScriptCore runs that script in the worker. Bare specifiers are already gone by then. A `.sugar` run does not open the lockfile or `node_modules`.
+A Rust bundler compiles a `.ts` or `.js` entry, the modules it imports, and the npm packages installed in its `node_modules`, and emits one script.
+
+**Decided (C1 and M2 of the PR #2 security review): the bundler is confined.** It runs on the host with the user's file rights, so it may read only inside one project root: the entry file's own directory. sugarbun never walks above it, and `/` and `$HOME` cannot be the root. Every resolved path is canonicalized, following symlinks and `..`, and must stay under that root. Only `.ts`, `.tsx`, `.js`, `.mjs`, `.cjs`, and `.json` files are read. Anything else is refused, including an absolute import of a host file, `../secret.txt`, a `.env` or `.pem` file, and a `node_modules` symlink that points out of the root. The error names the import, the importing file, and the resolved path, like a layer 1 error. Keep the entry next to `package.json` and `node_modules`. `sugarbun bundle` writes that script into a `.sugar` file. `sugarbun run` of a source file does that work and then evaluates. `sugarbun run` of a `.sugar` file evaluates the `code` field. JavaScriptCore runs that script in the worker. Bare specifiers are already gone by then. A `.sugar` run does not open the lockfile or `node_modules`.
 
 This is still not Node.js. JavaScriptCore does not have `fs`, `Buffer`, `process`, `net`, or the rest of the Node built-ins. sugarbun looks for those uses while it bundles, and again with the SWC pass on whatever script is about to enter the worker.
 
@@ -284,6 +288,8 @@ The guest is untrusted. The host process that launches sugarbun is trusted. suga
 | Filesystem read | Off | `--allow-read=<path>[,<path>...]` |
 | Filesystem write | Off | No grant in the first cut |
 | Memory, CPU, wall clock | Capped | Flags to raise the cap, with a default |
+| Result and log size | Capped | `--max-stdout-bytes` (a larger result fails with exit 4) and `--max-stderr-bytes` (the middle is dropped, with a marker); 1 MiB each |
+| Parent fetch threads | Capped | No grant: 8 in flight (a slot is held until the parent's thread exits, even after an abort), 1024 per run, 5 s for DNS and for connect plus TLS |
 
 **Proposal** for the default cap on an agent tool: 128 MiB, one CPU, 30 seconds. Overridable per run.
 
@@ -313,7 +319,7 @@ Measured results are in [bench/RESULTS.md](../bench/RESULTS.md), and `bench/run.
 
 ## Open questions
 
-Grouped so they can be answered in a pass. The default under each one is the recommendation, not a decision. Questions 1, 2, 4, 5, 8, 11, 12, 18, 22, 35, 38, 39, 45, 46, 47, and 48 are decisions now and have been taken off this list. Luke answered questions 6, 10, 21, 24, 29, 31, 40, 41, and 42 on 2026-10-26; they stay below, marked **Decided**, so the numbering holds. The calls the first implementation made beyond this list, and Luke's answers to them, are in [implementation.md](implementation.md). Their numbers are not reused, so the rest still line up. Question 8 is benchmarks: no numbers in this plan, and the set above is what we will measure from sugarbun once it runs. Question 35 was the license. sugarbun is MIT. Question 39 was a registry allowlist. sugarbun does not keep one. `npm ci` runs when a source file is bundled, and a `.sugar` run does not install. Question 45 is the `.sugar` file. Question 46 is a SHA-256 returned as metadata and not checked. Question 47 is that a `.sugar` run does not re-bundle. Question 48 is signing, storage, and submitter auth, which belong to the host. The migration notes at `kindofluke/Js-deno-benchmark` (`results/MIGRATION.md`) were not readable from here (the repo returns 404), so nothing in this list was taken from that benchmark.
+Grouped so they can be answered in a pass. The default under each one is the recommendation, not a decision. Questions 1, 2, 4, 5, 8, 11, 12, 18, 22, 35, 38, 39, 45, 46, 47, and 48 are decisions now and have been taken off this list. Luke answered questions 6, 10, 21, 24, 29, 31, 40, 41, and 42 on 2026-10-26; they stay below, marked **Decided**, so the numbering holds. The calls the first implementation made beyond this list, and Luke's answers to them, are in [implementation.md](implementation.md). Their numbers are not reused, so the rest still line up. Question 8 is benchmarks: no numbers in this plan, and the set above is what we will measure from sugarbun once it runs. Question 35 was the license. sugarbun is MIT. Question 39 was a registry allowlist. sugarbun does not keep one. sugarbun never runs `npm`; a source file is bundled from the `node_modules` the developer installed, and a `.sugar` run reads none of it. Question 45 is the `.sugar` file. Question 46 is a SHA-256 returned as metadata and not checked. Question 47 is that a `.sugar` run does not re-bundle. Question 48 is signing, storage, and submitter auth, which belong to the host. The migration notes at `kindofluke/Js-deno-benchmark` (`results/MIGRATION.md`) were not readable from here (the repo returns 404), so nothing in this list was taken from that benchmark.
 
 ### JavaScriptCore and FFI
 
@@ -361,7 +367,7 @@ The API is decided: `crypto.subtle`, `crypto.getRandomValues`, and `crypto.rando
 
 The machine that bundles the same lockfile twice is the case that can skip work. `run` of a `.sugar` file has nothing to rebuild.
 
-**Decided:** no cache in v1. Every `bundle`, and every `run` of a source file, does `npm ci --ignore-scripts` and a fresh bundle. There is no `SUGARBUN_CACHE`. A host that runs the same tool repeatedly bundles once and runs the `.sugar` file.
+**Decided:** no cache in v1. Every `bundle`, and every `run` of a source file, does a fresh bundle from the installed `node_modules`. There is no `SUGARBUN_CACHE`. A host that runs the same tool repeatedly bundles once and runs the `.sugar` file.
 
 **42. Which Node-builtin hits are errors, and which are warnings?**
 
@@ -473,7 +479,7 @@ Linux wheel shape is decided: manylinux, CLI included, `libjavascriptcoregtk` no
 
 **29. Does Python hold the GIL while a tool runs?**
 
-**Decided:** no. Every call waits on a worker subprocess with the GIL released, and the async API waits on the event loop. sugarbun adds no pool, queue, or concurrency cap; callers fan out with threads or `asyncio.gather`, and the embedder owns concurrency policy. `bundle()`, and the prepare step inside `run()` of a source file, do not hold it across `npm ci` either.
+**Decided:** no. Every call waits on a worker subprocess with the GIL released, and the async API waits on the event loop. sugarbun adds no pool, queue, or concurrency cap; callers fan out with threads or `asyncio.gather`, and the embedder owns concurrency policy. `bundle()`, and the prepare step inside `run()` of a source file, do not hold it while bundling either.
 
 ### Async
 
@@ -487,7 +493,7 @@ The worker does not perform HTTP. Whether the parent's client is blocking or asy
 
 The channel is decided. It is a pipe or socketpair the worker inherits, not a connection the worker opens. stdout stays the JSON return value, and stderr stays the logs, so `fetch` does not ride either of those. The byte layout is not decided.
 
-**Default:** one inherited socketpair. Each message is a 4-byte big-endian length and then a body. The parent refuses a length above the body cap plus a small budget for the headers, and it refuses before reading the rest. A request carries an id, a method, a URL, headers, and a body. A response carries the same id, a status, headers, and a body, or an error. The parent follows redirects, so the worker sees the final response. Up to 8 requests may be in flight. A further `fetch` fails until one finishes. Two pipes, or newline-delimited JSON, are the alternatives. One response frame is enough while the body cap is 1 MiB. Chunked streaming is the alternative if that cap grows.
+**Default:** one inherited socketpair. Each message is a 4-byte big-endian length and then a body. The parent refuses a length above the body cap plus a small budget for the headers, and it refuses before reading the rest. A request carries an id, a method, a URL, headers, and a body. A response carries the same id, a status, headers, and a body, or an error. The parent follows redirects, so the worker sees the final response. Up to 8 requests may be in flight. A further `fetch` fails until one finishes. **Decided (H1 of the PR #2 security review):** a slot is held until the parent's thread for that request has exited, so aborting a request does not free its slot early. The parent sends an `aborted` frame when that thread ends, and only then does the worker release its slot too. DNS and connect plus TLS have hard 5 s timeouts. A run makes at most 1024 requests. A worker that reuses a live request id is treated as hostile. Every request thread is joined before a run returns, so none outlives it in an embedding host. Two pipes, or newline-delimited JSON, are the alternatives. One response frame is enough while the body cap is 1 MiB. Chunked streaming is the alternative if that cap grows.
 
 When the parent kills the worker, it closes its end of the channel and aborts every request it was making for that id. A response that shows up after the kill is discarded. The parent is not in the worker's process group, so the `SIGKILL` does not hit the parent.
 
