@@ -9,7 +9,7 @@ sugarbun runs one sandboxed TypeScript or JavaScript tool and gives you JSON bac
 - The CLI is shaped like `deno run`, for tools that already live behind a sandbox.
 - The engine is JavaScriptCore, the one already on the machine. Apple's framework on macOS. The distro `libjavascriptcoregtk` on Linux.
 - Permissions start at deny. You name the host, the env var, or the file. Everything else stays off.
-- Packages are a normal `package.json` and a lockfile. No `npm:` specifiers, no `jsr:`, no URL imports.
+- Packages are a normal `package.json` and a lockfile, installed by you. sugarbun never runs npm. It bundles from your `node_modules`, reads only inside the tool's own directory, and refuses lockfile sources that aren't `https` registry tarballs. No `npm:` specifiers, no `jsr:`, no URL imports.
 - The result is JSON on stdout. Logs stay on stderr. One run, one worker, then it exits.
 - The core is Rust. Python can call it. The license is MIT.
 

@@ -9,7 +9,7 @@ Planning notes for the sugarbun Rust core. The short introduction is the [README
 - The first binary is a macOS CLI. The Linux binary is glibc and dynamically links the distro `libjavascriptcoregtk`. No musl build, no WebKit source build, no static GLib or ICU.
 - A microVM guest comes after those two CLIs. The image installs `libjavascriptcoregtk`. sugarbun does not implement the VMM.
 - `sugarbun-sys` is ours. Hand-trimmed, checked-in bindings for both backends. JavaScriptCore moves slowly enough that those files are not regenerated on every build.
-- `sugarbun run <file>` runs a source entry or a `.sugar` artifact. The extension decides. A source run bundles on the fly (`npm ci`, both Node checks) and then evaluates. A `.sugar` run does not install or re-bundle. Grants and limits apply to the worker either way.
+- `sugarbun run <file>` runs a source entry or a `.sugar` artifact. The extension decides. A source run bundles on the fly (from the installed `node_modules`, confined to the entry's directory, both Node checks) and then evaluates. sugarbun never runs npm. A `.sugar` run does not re-bundle. Grants and limits apply to the worker either way.
 - Guest `fetch` is a message to the parent over an inherited pipe or socketpair. The worker does not do HTTP and does not link an HTTP client. The parent enforces the allowlist, redirects, private and metadata addresses, body caps, and the deadline, then performs the request. The worker has no need for network access. A later seccomp filter or an empty network namespace is enabled by that, and neither is decided.
 - The `.sugar` file is JSON format 1: `format`, `sugarbun`, `engine_target`, `code`, `source_map`. `bundle` may return a SHA-256 of those bytes. `run` does not check it. An unknown `format` is refused.
 - Hash locking, storage, submitter auth, signing, and trust between two machines belong to the host. sugarbun does not do them.
@@ -18,7 +18,7 @@ Planning notes for the sugarbun Rust core. The short introduction is the [README
 - Python has to be able to call the API. Other languages follow from a C ABI and from the CLI.
 - Deno compatibility is the CLI shape only: `sugarbun run` and `--allow-*`. There is no `Deno` namespace. Granted environment names are read with `sugarbun.env.get`.
 - A tool's default export is a function. Its return value is JSON on stdout. `console.log` and `console.error` go to stderr.
-- npm install happens when sugarbun bundles a source entry. A normal `package.json` and lockfile, `npm ci`, then resolve from `node_modules`. No URL imports, no `jsr:`, no `npm:` specifiers, no curated set. A `.sugar` run does not install. sugarbun has no registry allowlist.
+- sugarbun installs nothing. The developer installs dependencies, and sugarbun bundles from the `node_modules` next to the entry. A lockfile, when present, may only list `https` registry tarballs with an `integrity` hash. No URL imports, no `jsr:`, no `npm:` specifiers, no curated set. sugarbun has no registry allowlist.
 - sugarbun itself is MIT, copyright 2026 esconsulting-io. `libjavascriptcoregtk` (LGPL-2.1 and BSD) and GLib (LGPL-2.1) stay dynamic shared libraries. This repo does not vendor them. macOS uses the system framework, which this repo does not distribute.
 - The guest gets WebCrypto: `crypto.subtle`, `crypto.getRandomValues`, `crypto.randomUUID`. Node's `crypto` module is still rejected. A bare JavaScriptCore context does not provide the API. WebCore is where WebKit implements it, and we do not link WebCore.
 - This plan has no performance numbers. Benchmarks come from sugarbun itself, once it runs: cold start, a `.ts` run against a `.sugar` run, per-run process and cgroup overhead, `fetch`, and memory, each compared with Deno.
@@ -28,7 +28,7 @@ Planning notes for the sugarbun Rust core. The short introduction is the [README
 ```
 sugarbun run <file>
   .ts .js .mjs .cjs          .sugar
-  npm ci                     parse JSON
+  lockfile check             parse JSON
   resolve hook + SWC pass    refuse an unknown format
   one script                 SWC pass on code
         \                    /
@@ -38,9 +38,9 @@ sugarbun run <file>
          same grants, same caps
 ```
 
-Untrusted evaluation uses two processes for either file. The parent applies the cgroup or the rlimits and kills the process group on the deadline. The parent does not create a JavaScriptCore context. When the path is source, the parent runs `npm ci` and the bundler first, then forks. When the path is a `.sugar` file, the parent parses it and skips the install. The worker only evaluates. Guest `fetch` writes a request on a channel inherited from the parent. The parent does the HTTP. A bug in the guest takes the worker down. The parent reports the exit.
+Untrusted evaluation uses two processes for either file. The parent applies the cgroup or the rlimits and kills the process group on the deadline. The parent does not create a JavaScriptCore context. When the path is source, the parent runs the confined bundler first, then forks. When the path is a `.sugar` file, the parent parses it and skips the bundle. The worker only evaluates. Guest `fetch` writes a request on a channel inherited from the parent. The parent does the HTTP. A bug in the guest takes the worker down. The parent reports the exit.
 
-Bundling is not inside the guest. It needs the network for `npm ci` and it needs the source tree. That is the opposite of the worker. `sugarbun bundle` is that prepare step with no worker afterwards. After the fork, the network stays with the parent. The worker does not keep a way to open a connection.
+Bundling is not inside the guest. It needs the source tree. That is the opposite of the worker. `sugarbun bundle` is that prepare step with no worker afterwards. After the fork, the network stays with the parent. The worker does not keep a way to open a connection.
 
 There is no in-process evaluation. `eval`, Python's `Context`, and C `sugarbun_eval` go through the same supervisor and worker as `run`. [Security](security.md) explains why the OS limits cannot move in-process with a Python host.
 
@@ -129,7 +129,7 @@ pub fn run(
 
 Preparing a source file:
 
-1. Run `npm ci` from `package.json` and the lockfile.
+1. Check the lockfile (https registry tarballs with integrity only) and that `node_modules` exists when `package.json` declares dependencies. Run no package manager.
 2. Bundle from `node_modules` to one script and a source map. The resolve hook rejects Node core imports.
 3. Run the SWC visitor. Errors produce no script and, for `bundle`, no file.
 4. Return the artifact and the metadata: hash, sugarbun version, engine target, source map. `bundle` stops here. `run` continues into the worker with that script.
@@ -169,7 +169,7 @@ Internal path: the parent re-execs the same binary as the worker. `--worker` is 
 Startup sequence for `run`:
 
 1. Parse flags. Reject bare `--allow-net` and bare `--allow-env`. Dispatch on the extension.
-2. Source: `npm ci`, bundle, both Node checks. Stop on failure. Do not fork.
+2. Source: lockfile check, confined bundle, both Node checks. Stop on failure. Do not fork.
 3. `.sugar`: parse, refuse an unknown format, run the SWC pass on `code`. Do not install. Do not compare a hash.
 4. Create the supervisor channel. **Proposal:** a socketpair. One end will belong to the parent. The other is inherited across the fork and is not stdout or stderr.
 5. Fork. The child and the parent both call `setpgid`, so the worker is in its own process group before either side proceeds. The child applies rlimits, then execs the same binary as `--worker` with a cleared environment, the inherited channel, and the script.
@@ -213,7 +213,7 @@ void sugarbun_artifact_free(sugarbun_artifact *artifact);
 void sugarbun_string_free(char *s);
 ```
 
-`sugarbun_bundle` runs `npm ci`, the bundler, and both Node checks. It does not fork a sandbox. `sugarbun_run` takes a path. A source path bundles in the caller, then forks. A `.sugar` path skips the install and forks. The cgroup or the rlimits land on the worker, not on the caller, for either file. The artifact struct carries the format version, sugarbun version, engine target, hash, code, and source map. The hash is informational. `sugarbun_eval` evaluates raw source in a sandboxed worker under the engine's grants and limits. It does not take a path.
+`sugarbun_bundle` runs the lockfile check, the confined bundler, and both Node checks. It does not fork a sandbox. `sugarbun_run` takes a path. A source path bundles in the caller, then forks. A `.sugar` path skips the bundle and forks. The cgroup or the rlimits land on the worker, not on the caller, for either file. The artifact struct carries the format version, sugarbun version, engine target, hash, code, and source map. The hash is informational. `sugarbun_eval` evaluates raw source in a sandboxed worker under the engine's grants and limits. It does not take a path.
 
 cbindgen generates the header from the Rust types so the two cannot drift quietly. `version` starts at 0. `sugarbun_config` is grants only. It does not carry a cgroup, because `sugarbun_eval` runs in the caller. Limits for `sugarbun_run` are a separate argument in the real header, applied to the worker.
 
@@ -223,7 +223,7 @@ cbindgen generates the header from the Rust types so the two cannot drift quietl
 
 | Function | What it does |
 | --- | --- |
-| `sugarbun.bundle(entry)` | `npm ci`, bundle, both checks. Returns the artifact, including a convenience hash. No sandbox. |
+| `sugarbun.bundle(entry)` | Lockfile check, confined bundle, both checks. Returns the artifact, including a convenience hash. Runs no package manager. |
 | `sugarbun.run(path, ...)` | Source or `.sugar`. Spawns the CLI. Full sandbox either way. |
 | `sugarbun.Context.eval(...)` | One expression in a sandboxed worker, with the context's grants and caps. `AsyncContext` and `run_async` are the asyncio forms. |
 
@@ -235,9 +235,9 @@ On Linux the wheel is manylinux. It ships the CLI and does not vendor `libjavasc
 
 ## Bundling
 
-npm packages are in. `bundle` and `run` of a source file install them. `run` of a `.sugar` file does not.
+npm packages are in. The developer installs them. `bundle` and `run` of a source file bundle from that `node_modules`, read only inside the entry's own directory, and read only `.ts`, `.tsx`, `.js`, `.mjs`, `.cjs`, and `.json`. `run` of a `.sugar` file reads none of it.
 
-1. The tool is a normal package: `package.json` and a lockfile. sugarbun runs `npm ci` when it bundles. No URL imports, no `jsr:`, no `npm:` specifiers.
+1. The tool is a normal package: `package.json` and a lockfile, with its dependencies already installed by the developer. sugarbun never runs `npm`. No URL imports, no `jsr:`, no `npm:` specifiers.
 2. Bare specifiers resolve from that `node_modules`. A resolve hook rejects Node core modules.
 3. The bundler emits one classic script plus a source map. `bundle` wraps that in a `.sugar` file.
 4. An SWC visitor walks that script for unbound Node globals.

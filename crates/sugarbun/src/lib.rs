@@ -127,7 +127,7 @@ pub fn file_kind(path: &Path) -> Result<FileKind> {
     }
 }
 
-/// `npm ci` (when there is a package.json), bundle, both Node checks.
+/// Lockfile and install checks, confined bundle, both Node checks.
 /// Warnings are returned in the artifact's diagnostics. No sandbox.
 pub fn bundle(entry: &Path) -> Result<BundleArtifact> {
     match file_kind(entry)? {
