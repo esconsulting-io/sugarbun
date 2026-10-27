@@ -8,7 +8,8 @@
 //!    refused unless the lab opt-in is set, both for IP literals and for
 //!    every address a name resolves to. The connection only goes to an
 //!    address that passed, so a DNS answer cannot swap in a private one later.
-//! 4. Five redirects at most. Request and response bodies capped at 1 MiB.
+//! 4. Five redirects at most. Request and response bodies capped (1 MiB by
+//!    default, `--max-body-mb`).
 //! 5. The request dies at the run's deadline, or when the guest aborts it.
 //!
 //! Trust roots are the built-in Mozilla set plus any `--ca-cert` files. No
@@ -24,7 +25,6 @@ use ureq::unversioned::resolver::{DefaultResolver, ResolvedSocketAddrs, Resolver
 use ureq::unversioned::transport::{DefaultConnector, NextTimeout};
 
 use crate::permissions::{Grants, is_forbidden_ip};
-use crate::protocol::MAX_BODY;
 
 pub const MAX_REDIRECTS: usize = 5;
 pub const ALLOWED_METHODS: &[&str] = &["GET", "POST", "PUT", "PATCH", "DELETE"];
@@ -245,6 +245,7 @@ pub fn check_url(grants: &Grants, raw: &str) -> Result<url::Url, String> {
     Ok(u)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn perform(
     agent: &ureq::Agent,
     grants: &Grants,
@@ -253,6 +254,7 @@ pub fn perform(
     headers: &[(String, String)],
     body: Vec<u8>,
     deadline: Instant,
+    max_body: usize,
 ) -> Result<FetchResponse, String> {
     let mut method = method.to_ascii_uppercase();
     if !ALLOWED_METHODS.contains(&method.as_str()) {
@@ -260,9 +262,9 @@ pub fn perform(
             "method {method} is not allowed (GET, POST, PUT, PATCH, DELETE)"
         ));
     }
-    if body.len() > MAX_BODY {
+    if body.len() > max_body {
         return Err(format!(
-            "request body is {} bytes; the cap is {MAX_BODY}",
+            "request body is {} bytes; the cap is {max_body} (--max-body-mb)",
             body.len()
         ));
     }
@@ -297,7 +299,7 @@ pub fn perform(
                     .max(Duration::from_millis(1)),
             ))
             .build();
-        let mut resp = agent.run(req).map_err(describe)?;
+        let mut resp = agent.run(req).map_err(|e| describe(e, max_body))?;
         let status = resp.status().as_u16();
 
         if matches!(status, 301 | 302 | 303 | 307 | 308)
@@ -339,13 +341,13 @@ pub fn perform(
         let data = resp
             .body_mut()
             .with_config()
-            .limit(MAX_BODY as u64)
+            .limit(max_body as u64)
             .read_to_vec()
             .map_err(|e| match e {
                 ureq::Error::BodyExceedsLimit(_) => {
-                    format!("response body is over the {MAX_BODY}-byte cap")
+                    format!("response body is over the {max_body}-byte cap (--max-body-mb)")
                 }
-                other => describe(other),
+                other => describe(other, max_body),
             })?;
         return Ok(FetchResponse {
             status,
@@ -358,7 +360,7 @@ pub fn perform(
     }
 }
 
-fn describe(e: ureq::Error) -> String {
+fn describe(e: ureq::Error, max_body: usize) -> String {
     let s = e.to_string();
     if let Some(i) = s.find("SUGARBUN_BLOCKED: ") {
         return format!("denied: {}", &s[i + "SUGARBUN_BLOCKED: ".len()..]);
@@ -369,7 +371,9 @@ fn describe(e: ureq::Error) -> String {
             CONNECT_TIMEOUT.as_secs()
         ),
         ureq::Error::Timeout(_) => "the run's deadline passed".into(),
-        ureq::Error::BodyExceedsLimit(_) => format!("body is over the {MAX_BODY}-byte cap"),
+        ureq::Error::BodyExceedsLimit(_) => {
+            format!("body is over the {max_body}-byte cap (--max-body-mb)")
+        }
         _ => s,
     }
 }
@@ -377,6 +381,7 @@ fn describe(e: ureq::Error) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::protocol::MAX_BODY;
 
     fn grants(hosts: &[&str]) -> Grants {
         let mut g = Grants::default();
@@ -457,6 +462,7 @@ mod tests {
             &[],
             vec![],
             far,
+            MAX_BODY,
         )
         .unwrap_err();
         assert!(e.contains("not allowed"), "{e}");
@@ -468,9 +474,22 @@ mod tests {
             &[],
             vec![0; MAX_BODY + 1],
             far,
+            MAX_BODY,
         )
         .unwrap_err();
         assert!(e.contains("cap"), "{e}");
+        let e = perform(
+            &a,
+            &g,
+            "POST",
+            "https://api.example.com/",
+            &[],
+            vec![0; 11],
+            far,
+            10,
+        )
+        .unwrap_err();
+        assert!(e.contains("the cap is 10"), "{e}");
         let e = perform(
             &a,
             &g,
@@ -479,6 +498,7 @@ mod tests {
             &[],
             vec![],
             Instant::now(),
+            MAX_BODY,
         )
         .unwrap_err();
         assert!(e.contains("deadline"), "{e}");
@@ -496,6 +516,7 @@ mod tests {
             &[],
             vec![],
             Instant::now() + Duration::from_secs(5),
+            MAX_BODY,
         )
         .unwrap_err();
         assert!(e.contains("denied") && e.contains("loopback"), "{e}");

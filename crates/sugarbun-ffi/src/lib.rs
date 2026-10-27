@@ -22,7 +22,7 @@ use std::time::Duration;
 use sugarbun::{Error, Grants, Limits, RunConfig, StderrMode};
 
 /// Bumped on any incompatible change to the structs or functions below.
-pub const SUGARBUN_ABI_VERSION: u32 = 2;
+pub const SUGARBUN_ABI_VERSION: u32 = 3;
 
 pub const SUGARBUN_OK: i32 = 0;
 /// The guest threw, returned a non-JSON value, or never settled.
@@ -57,7 +57,8 @@ pub struct sugarbun_config {
     pub ca_cert_count: usize,
 }
 
-/// Caps for `sugarbun_run`. Zero means the default (128 MiB, 1 CPU, 30 s).
+/// Caps for `sugarbun_run` and `sugarbun_eval`. Zero means the default
+/// (128 MiB, 1 CPU, 30 s, 1 MiB bodies).
 #[repr(C)]
 pub struct sugarbun_limits {
     pub version: u32,
@@ -74,6 +75,9 @@ pub struct sugarbun_limits {
     /// the middle of anything longer is replaced by a marker. Zero means the
     /// default, 1 MiB.
     pub max_stderr_bytes: u64,
+    /// Cap on each fetch request and response body, in MiB (1 to 1024).
+    /// Zero means the default, 1 MiB.
+    pub max_body_mb: u64,
 }
 
 /// A prepared `.sugar` artifact. Free with `sugarbun_artifact_free`.
@@ -254,6 +258,9 @@ unsafe fn limits_from(limits: *const sugarbun_limits) -> Result<RunLimits, (i32,
         }
         if lim.timeout_ms > 0 {
             l.timeout = Duration::from_millis(lim.timeout_ms);
+        }
+        if lim.max_body_mb > 0 {
+            l.max_body_mb = lim.max_body_mb;
         }
         worker = lim.worker_path;
         if lim.max_stdout_bytes > 0 {

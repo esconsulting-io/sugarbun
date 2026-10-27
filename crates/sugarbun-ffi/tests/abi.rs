@@ -104,6 +104,7 @@ fn eval_runs_in_a_sandboxed_worker() {
         worker_path: worker.as_ptr(),
         max_stdout_bytes: 0,
         max_stderr_bytes: 0,
+        max_body_mb: 0,
     };
     unsafe { std::env::set_var("FFI_EVAL_TOKEN", "tok") };
     let engine = unsafe { sugarbun_engine_new(&cfg, &limits) };
@@ -158,6 +159,41 @@ fn eval_runs_in_a_sandboxed_worker() {
         SUGARBUN_ERR_GUEST
     );
     assert!(take(err).contains("not in --allow-net"));
+    // The worker refuses a body over the default 1 MiB cap before it asks the parent.
+    let big = CString::new(
+        "fetch('https://example.com/', { method: 'POST', body: new Uint8Array(1536 * 1024) }).then(() => 'sent')",
+    )
+    .unwrap();
+    assert_eq!(
+        unsafe { sugarbun_eval(engine, big.as_ptr(), &mut json, &mut err) },
+        SUGARBUN_ERR_GUEST
+    );
+    assert!(take(err).contains("the cap is 1048576"));
+    unsafe { sugarbun_engine_free(engine) };
+    // With max_body_mb = 2 it reaches the parent, which refuses the host instead.
+    let roomy = sugarbun_limits {
+        max_body_mb: 2,
+        ..limits
+    };
+    let engine = unsafe { sugarbun_engine_new(&cfg, &roomy) };
+    assert!(!engine.is_null());
+    assert_eq!(
+        unsafe { sugarbun_eval(engine, big.as_ptr(), &mut json, &mut err) },
+        SUGARBUN_ERR_GUEST
+    );
+    assert!(take(err).contains("not in --allow-net"));
+    unsafe { sugarbun_engine_free(engine) };
+    let too_big = sugarbun_limits {
+        max_body_mb: 4096,
+        ..limits
+    };
+    let engine = unsafe { sugarbun_engine_new(&cfg, &too_big) };
+    assert!(!engine.is_null());
+    assert_eq!(
+        unsafe { sugarbun_eval(engine, big.as_ptr(), &mut json, &mut err) },
+        SUGARBUN_ERR_USAGE
+    );
+    take(err);
     unsafe { sugarbun_engine_free(engine) };
 }
 
@@ -248,6 +284,7 @@ fn run_and_bundle_through_the_abi() {
         worker_path: worker.as_ptr(),
         max_stdout_bytes: 0,
         max_stderr_bytes: 0,
+        max_body_mb: 0,
     };
     let args = CString::new(r#"{"n":7}"#).unwrap();
     unsafe { std::env::set_var("FFI_TEST_TOKEN", "t0k") };
@@ -388,7 +425,7 @@ fn c_program_links_against_the_header() {
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
-    assert_eq!(String::from_utf8_lossy(&out.stdout), "abi 2\n42\nerr 1\n");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "abi 3\n42\nerr 1\n");
 }
 
 #[test]
@@ -407,6 +444,7 @@ fn captured_output_is_capped() {
         worker_path: worker.as_ptr(),
         max_stdout_bytes: 1000,
         max_stderr_bytes: 4096,
+        max_body_mb: 0,
     };
     let engine = unsafe { sugarbun_engine_new(ptr::null(), &limits) };
     assert!(!engine.is_null());

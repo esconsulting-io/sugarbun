@@ -186,10 +186,11 @@ class _Options:
     cli: Optional[str] = None
     max_stdout_bytes: int = DEFAULT_MAX_STDOUT
     max_stderr_bytes: int = DEFAULT_MAX_STDERR
+    max_body_mb: int = 1
 
     @staticmethod
     def make(allow_net, allow_env, allow_read, allow_private_net, ca_certs, timeout_s, memory_mb, cpu, cli,
-             max_stdout_bytes=DEFAULT_MAX_STDOUT, max_stderr_bytes=DEFAULT_MAX_STDERR):
+             max_stdout_bytes=DEFAULT_MAX_STDOUT, max_stderr_bytes=DEFAULT_MAX_STDERR, max_body_mb=1):
         for name, v in (("max_stdout_bytes", max_stdout_bytes), ("max_stderr_bytes", max_stderr_bytes)):
             if int(v) < 16:
                 raise ValueError(f"{name} must be at least 16")
@@ -205,6 +206,7 @@ class _Options:
             None if cli is None else os.fspath(cli),
             int(max_stdout_bytes),
             int(max_stderr_bytes),
+            int(max_body_mb),
         )
 
     def argv(self, command: str, target: str, args: Any = None) -> tuple[str, list[str]]:
@@ -212,7 +214,7 @@ class _Options:
         argv = _sugarbun.argv(
             command, target, self.allow_net, self.allow_env, self.allow_read, self.allow_private_net,
             self.ca_certs, args_json, self.timeout_s, self.memory_mb, self.cpu,
-            self.max_stdout_bytes, self.max_stderr_bytes,
+            self.max_stdout_bytes, self.max_stderr_bytes, self.max_body_mb,
         )
         return _cli(self.cli), argv
 
@@ -271,9 +273,9 @@ async def _spawn_async(cli: str, argv: list[str], max_stdout: int = DEFAULT_MAX_
 
 def _options(allow_net=None, allow_env=None, allow_read=None, allow_private_net=False, ca_certs=None,
              timeout_s=30, memory_mb=128, cpu=1, cli=None, max_stdout_bytes=DEFAULT_MAX_STDOUT,
-             max_stderr_bytes=DEFAULT_MAX_STDERR) -> _Options:
+             max_stderr_bytes=DEFAULT_MAX_STDERR, max_body_mb=1) -> _Options:
     return _Options.make(allow_net, allow_env, allow_read, allow_private_net, ca_certs, timeout_s, memory_mb, cpu, cli,
-                         max_stdout_bytes, max_stderr_bytes)
+                         max_stdout_bytes, max_stderr_bytes, max_body_mb)
 
 
 def run(
@@ -291,16 +293,18 @@ def run(
     cli: Optional[PathLike] = None,
     max_stdout_bytes: int = DEFAULT_MAX_STDOUT,
     max_stderr_bytes: int = DEFAULT_MAX_STDERR,
+    max_body_mb: int = 1,
 ) -> RunResult:
     """Run a source file or a ``.sugar`` file in the sandbox and return its JSON result.
 
     ``args`` (any JSON-serializable value) is the single argument to the
     default export. ``None`` calls it with no argument. ``ca_certs`` are PEM
-    files added to the built-in Mozilla roots for ``fetch``. Raises a
+    files added to the built-in Mozilla roots for ``fetch``. ``max_body_mb``
+    caps each ``fetch`` request and response body (1 to 1024 MiB). Raises a
     :class:`SugarbunError` subclass on failure. Ctrl-C kills the run.
     """
     o = _options(allow_net, allow_env, allow_read, allow_private_net, ca_certs, timeout_s, memory_mb, cpu, cli,
-                 max_stdout_bytes, max_stderr_bytes)
+                 max_stdout_bytes, max_stderr_bytes, max_body_mb)
     cli_path, argv = o.argv("run", os.fspath(path), args)
     return o.spawn(cli_path, argv)
 
@@ -320,10 +324,11 @@ async def run_async(
     cli: Optional[PathLike] = None,
     max_stdout_bytes: int = DEFAULT_MAX_STDOUT,
     max_stderr_bytes: int = DEFAULT_MAX_STDERR,
+    max_body_mb: int = 1,
 ) -> RunResult:
     """Async :func:`run`. Cancelling the task kills the worker's process group."""
     o = _options(allow_net, allow_env, allow_read, allow_private_net, ca_certs, timeout_s, memory_mb, cpu, cli,
-                 max_stdout_bytes, max_stderr_bytes)
+                 max_stdout_bytes, max_stderr_bytes, max_body_mb)
     cli_path, argv = o.argv("run", os.fspath(path), args)
     return await o.spawn_async(cli_path, argv)
 
@@ -363,9 +368,10 @@ class Context:
         cli: Optional[PathLike] = None,
         max_stdout_bytes: int = DEFAULT_MAX_STDOUT,
         max_stderr_bytes: int = DEFAULT_MAX_STDERR,
+        max_body_mb: int = 1,
     ):
         self._o = _options(allow_net, allow_env, allow_read, allow_private_net, ca_certs, timeout_s, memory_mb, cpu, cli,
-                           max_stdout_bytes, max_stderr_bytes)
+                           max_stdout_bytes, max_stderr_bytes, max_body_mb)
 
     def eval(self, code: str) -> Any:
         """The JSON value of one expression (awaited if it is a promise)."""

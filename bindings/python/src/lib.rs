@@ -116,7 +116,7 @@ fn spawn(
 
 /// The CLI argv for `run` (target is a path) or `eval` (target is code).
 #[pyfunction]
-#[pyo3(signature = (command, target, allow_net, allow_env, allow_read, allow_private_net, ca_certs, args_json, timeout_s, memory_mb, cpu, max_stdout_bytes, max_stderr_bytes))]
+#[pyo3(signature = (command, target, allow_net, allow_env, allow_read, allow_private_net, ca_certs, args_json, timeout_s, memory_mb, cpu, max_stdout_bytes, max_stderr_bytes, max_body_mb=1))]
 #[allow(clippy::too_many_arguments)]
 fn argv(
     command: &str,
@@ -132,6 +132,7 @@ fn argv(
     cpu: u32,
     max_stdout_bytes: usize,
     max_stderr_bytes: usize,
+    max_body_mb: u64,
 ) -> PyResult<Vec<String>> {
     if command != "run" && command != "eval" {
         return Err(pyo3::exceptions::PyValueError::new_err(
@@ -162,6 +163,7 @@ fn argv(
     argv.push(format!("--cpu={cpu}"));
     argv.push(format!("--max-stdout-bytes={max_stdout_bytes}"));
     argv.push(format!("--max-stderr-bytes={max_stderr_bytes}"));
+    argv.push(format!("--max-body-mb={max_body_mb}"));
     Ok(argv)
 }
 
