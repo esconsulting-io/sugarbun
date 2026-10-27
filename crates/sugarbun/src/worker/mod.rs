@@ -71,6 +71,9 @@ struct State {
     /// `fetch` ids waiting on the parent. An aborted id leaves this set, so a
     /// late answer for it is ignored.
     pending: HashSet<u32>,
+    /// Aborted ids still counted in `pending` until the parent reports that
+    /// its thread for them has finished, so abort churn cannot exceed the cap.
+    aborted: HashSet<u32>,
     /// (due, sequence, timer id). Cancelled ids stay in the heap until they
     /// surface and are skipped.
     timers: BinaryHeap<Reverse<(Instant, u64, u32)>>,
@@ -107,6 +110,7 @@ fn worker(mut chan: UnixStream) -> Result<i32, String> {
         chan,
         next_id: 1,
         pending: HashSet::new(),
+        aborted: HashSet::new(),
         timers: BinaryHeap::new(),
         live_timers: HashSet::new(),
         timer_seq: 0,
@@ -198,6 +202,15 @@ fn fail_from_js_error(state: &Rc<RefCell<State>>, e: crate::engine::JsError, sou
     });
 }
 
+/// Free the slot for a finished request. True when the guest still waits on
+/// it (not unknown, not already rejected by an abort).
+fn release(state: &Rc<RefCell<State>>, id: u32) -> bool {
+    let mut s = state.borrow_mut();
+    let was_pending = s.pending.remove(&id);
+    let was_aborted = s.aborted.remove(&id);
+    was_pending && !was_aborted
+}
+
 /// The earliest live timer that is due by `now`, removed from the heap.
 fn pop_due_timer(state: &Rc<RefCell<State>>, now: Instant) -> Option<u32> {
     let mut s = state.borrow_mut();
@@ -280,7 +293,7 @@ fn pump(
                 },
                 body,
             ) => {
-                if !state.borrow_mut().pending.remove(&id) {
+                if !release(state, id) {
                     continue;
                 }
                 let meta = serde_json::json!({
@@ -302,8 +315,12 @@ fn pump(
                     ctx.undefined(),
                 ])
             }
+            (ParentMsg::Aborted { id }, _) => {
+                release(state, id);
+                continue;
+            }
             (ParentMsg::Error { id, message }, _) => {
-                if !state.borrow_mut().pending.remove(&id) {
+                if !release(state, id) {
                     continue;
                 }
                 settle.call(&[
@@ -709,8 +726,9 @@ fn install_host(ctx: &Context, host: &Value<'_>, state: &Rc<RefCell<State>>) {
     ctx.set_function(host, "fetchAbort", move |ctx, args| {
         let id = arg(args, 0).map(|v| v.to_number()).unwrap_or(-1.0);
         let mut s = st.borrow_mut();
-        if id >= 0.0 && s.pending.remove(&(id as u32)) {
-            let _ = protocol::write_frame(&mut s.chan, &WorkerMsg::Abort { id: id as u32 }, &[]);
+        let id = id as u32;
+        if s.pending.contains(&id) && s.aborted.insert(id) {
+            let _ = protocol::write_frame(&mut s.chan, &WorkerMsg::Abort { id }, &[]);
         }
         Ok(ctx.undefined())
     });
