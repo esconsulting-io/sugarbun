@@ -1,1 +1,7 @@
-{ "name": "lodash-guard-tool", "private": true, "dependencies": { "free-global": "file:./vendor/free-global" } }
+{
+  "name": "lodash-guard-tool",
+  "private": true,
+  "dependencies": {
+    "free-global": "1.0.0"
+  }
+}

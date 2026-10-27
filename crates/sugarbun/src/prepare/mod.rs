@@ -1,25 +1,30 @@
 //! Preparing a script for the worker. This all runs in the parent, before
-//! the worker exists. Nothing here is sandboxed.
+//! the worker exists. Nothing here is sandboxed, so the bundler treats the
+//! project as hostile input.
 //!
-//! Source entry: `npm ci` (when there is a `package.json`), rolldown with the
-//! layer 1 resolve hook, the ESM-to-classic-script wrap, then layer 2.
+//! Source entry: confine the bundler to the project root, bundle from the
+//! developer's existing `node_modules` (sugarbun never runs a package
+//! manager), run the layer 1 resolve hook and layer 2, and wrap the result.
 //! `.sugar` file: parse, refuse an unknown format, layer 2 on `code`.
 
 pub mod builtins;
 pub mod swc;
 
 use std::borrow::Cow;
-use std::os::fd::AsFd;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 
 use rolldown::plugin::{
-    HookResolveIdArgs, HookResolveIdOutput, HookResolveIdReturn, HookUsage, Plugin, PluginContext,
+    HookLoadArgs, HookLoadReturn, HookResolveIdArgs, HookResolveIdOutput, HookResolveIdReturn,
+    HookUsage, Plugin, PluginContext, SharedLoadPluginContext,
 };
 use rolldown::{
     Bundler, BundlerOptions, CodeSplittingMode, InputItem, OutputFormat, Platform, SourceMapType,
 };
+
+/// Source extensions the bundler may read. Everything else (`.txt`, `.env`,
+/// `.pem`, `.wasm`, assets) is refused, so a host file cannot be inlined.
+pub const ALLOWED_EXTENSIONS: &[&str] = &["ts", "tsx", "js", "mjs", "cjs", "json"];
 
 use crate::artifact::{self, BundleArtifact};
 use crate::protocol::Mode;
@@ -148,60 +153,162 @@ fn finish(diags: Vec<Diagnostic>, report: &mut dyn FnMut(&Diagnostic)) -> Result
     }
 }
 
-/// The nearest directory at or above `start` holding a `package.json`.
-fn find_package_root(start: &Path) -> Option<PathBuf> {
-    let mut dir = Some(start);
-    while let Some(d) = dir {
-        if d.join("package.json").is_file() {
-            return Some(d.to_path_buf());
-        }
-        dir = d.parent();
-    }
-    None
+fn prep_err(file: &str, message: String) -> Error {
+    Error::Prepare(vec![Diagnostic::error(file, 0, 0, message, None)])
 }
 
-fn npm_ci(root: &Path) -> Result<()> {
-    let has_lock =
-        root.join("package-lock.json").is_file() || root.join("npm-shrinkwrap.json").is_file();
-    let pkg = root.join("package.json").display().to_string();
-    if !has_lock {
-        return Err(Error::Prepare(vec![Diagnostic::error(
-            &pkg,
-            0,
-            0,
-            "package.json has no lockfile (package-lock.json); sugarbun runs `npm ci`, which needs one".into(),
-            None,
-        )]));
-    }
-    // npm's stdout goes to our stderr. stdout is reserved for the result.
-    let stderr = std::io::stderr().as_fd().try_clone_to_owned()?;
-    let status = Command::new(std::env::var_os("SUGARBUN_NPM").unwrap_or_else(|| "npm".into()))
-        // Install scripts never run: a package's preinstall/postinstall would
-        // be arbitrary code on the host, outside the sandbox.
-        .args(["ci", "--ignore-scripts", "--no-audit", "--no-fund"])
-        .current_dir(root)
-        .stdin(Stdio::null())
-        .stdout(Stdio::from(stderr))
-        .status()
-        .map_err(|e| {
-            Error::Prepare(vec![Diagnostic::error(
-                &pkg,
-                0,
-                0,
-                format!("could not start npm ci: {e}"),
-                None,
-            )])
-        })?;
-    if !status.success() {
-        return Err(Error::Prepare(vec![Diagnostic::error(
-            &pkg,
-            0,
-            0,
-            format!("npm ci failed ({status})"),
-            None,
-        )]));
+/// Whether `package.json` declares any dependency the bundle could need.
+fn declares_dependencies(pkg: &serde_json::Value) -> bool {
+    ["dependencies", "optionalDependencies", "peerDependencies"]
+        .iter()
+        .any(|k| {
+            pkg.get(*k)
+                .and_then(|v| v.as_object())
+                .is_some_and(|o| !o.is_empty())
+        })
+}
+
+/// sugarbun never runs a package manager. When the project declares
+/// dependencies, the developer installs them first; sugarbun only reads the
+/// `node_modules` that is already there.
+fn check_installed(root: &Path) -> Result<()> {
+    let pkg_path = root.join("package.json");
+    let Ok(text) = std::fs::read_to_string(&pkg_path) else {
+        return Ok(());
+    };
+    let shown = pkg_path.display().to_string();
+    let pkg: serde_json::Value = serde_json::from_str(&text)
+        .map_err(|e| prep_err(&shown, format!("package.json is not valid JSON: {e}")))?;
+    if declares_dependencies(&pkg) && !root.join("node_modules").is_dir() {
+        return Err(prep_err(
+            &shown,
+            "package.json declares dependencies but there is no node_modules next to it. \
+             sugarbun does not install packages: run `npm ci --ignore-scripts` (or your package manager) \
+             yourself, then run sugarbun again"
+                .into(),
+        ));
     }
     Ok(())
+}
+
+/// Refuse a lockfile that points anywhere but an https registry tarball with
+/// an integrity hash: no `git+`, `github:`, `file:`, `link:`, or `http:`.
+/// sugarbun does not install from it; this keeps a project from pinning a
+/// dependency that was never a registry package.
+fn check_lockfile(root: &Path) -> Result<()> {
+    let path = ["package-lock.json", "npm-shrinkwrap.json"]
+        .iter()
+        .map(|f| root.join(f))
+        .find(|p| p.is_file());
+    let Some(path) = path else {
+        return Ok(());
+    };
+    let shown = path.display().to_string();
+    let text = std::fs::read_to_string(&path).map_err(|e| prep_err(&shown, e.to_string()))?;
+    let lock: serde_json::Value = serde_json::from_str(&text)
+        .map_err(|e| prep_err(&shown, format!("lockfile is not valid JSON: {e}")))?;
+    let mut problems = Vec::new();
+    lockfile_entries(&lock, "", &mut problems);
+    if problems.is_empty() {
+        Ok(())
+    } else {
+        Err(Error::Prepare(
+            problems
+                .into_iter()
+                .map(|m| Diagnostic::error(&shown, 0, 0, m, None))
+                .collect(),
+        ))
+    }
+}
+
+/// Walk both lockfile shapes (v2/v3 `packages`, v1 nested `dependencies`).
+fn lockfile_entries(node: &serde_json::Value, name: &str, problems: &mut Vec<String>) {
+    let Some(obj) = node.as_object() else { return };
+    let label = if name.is_empty() { "(root)" } else { name };
+    if obj.get("link").and_then(|v| v.as_bool()) == Some(true) {
+        problems.push(format!(
+            "lockfile entry {label:?} is a link: dependency; only registry tarballs are allowed"
+        ));
+    }
+    for key in ["resolved", "version"] {
+        let Some(v) = obj.get(key).and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let lower = v.to_ascii_lowercase();
+        let bad = [
+            "git+",
+            "git:",
+            "git@",
+            "github:",
+            "gitlab:",
+            "bitbucket:",
+            "file:",
+            "link:",
+            "http:",
+            "ssh:",
+        ]
+        .iter()
+        .find(|p| lower.starts_with(*p));
+        if let Some(p) = bad {
+            problems.push(format!(
+                "lockfile entry {label:?} {key} {v:?} is a {p} source; only https registry tarballs with an integrity hash are allowed"
+            ));
+        }
+    }
+    if let Some(resolved) = obj.get("resolved").and_then(|v| v.as_str()) {
+        if !resolved.to_ascii_lowercase().starts_with("https://") {
+            if !problems
+                .iter()
+                .any(|m| m.contains(&format!("{label:?} resolved")))
+            {
+                problems.push(format!(
+                    "lockfile entry {label:?} resolved {resolved:?} is not an https registry tarball"
+                ));
+            }
+        } else if obj
+            .get("integrity")
+            .and_then(|v| v.as_str())
+            .is_none_or(|i| i.is_empty())
+        {
+            problems.push(format!(
+                "lockfile entry {label:?} resolved {resolved:?} has no integrity hash"
+            ));
+        }
+    }
+    for key in ["packages", "dependencies"] {
+        if let Some(children) = obj.get(key).and_then(|v| v.as_object()) {
+            for (child, v) in children {
+                // In v1 `dependencies` and in package.json-shaped entries the
+                // values can be plain version strings; only objects are entries.
+                if v.is_object() {
+                    lockfile_entries(v, child, problems);
+                }
+            }
+        }
+    }
+}
+
+/// Why `resolved` may not go into the bundle, or `None` when it may: it must
+/// canonicalize (following every symlink and `..`) to a path under `root`,
+/// with an allowed source extension.
+fn confinement(root: &Path, resolved: &str) -> Result<PathBuf, String> {
+    let clean = resolved.split(['?', '#']).next().unwrap_or(resolved);
+    let canon = std::fs::canonicalize(clean).map_err(|e| format!("cannot be read ({e})"))?;
+    if !canon.starts_with(root) {
+        return Err(format!("is outside the project root {}", root.display()));
+    }
+    let ext = canon.extension().and_then(|e| e.to_str()).unwrap_or("");
+    if !ALLOWED_EXTENSIONS.contains(&ext) {
+        let what = if ext.is_empty() {
+            "a file with no extension".to_string()
+        } else {
+            format!("a .{ext} file")
+        };
+        return Err(format!(
+            "is {what}; only .ts, .tsx, .js, .mjs, .cjs, and .json are bundled"
+        ));
+    }
+    Ok(canon)
 }
 
 #[derive(Debug)]
@@ -220,7 +327,7 @@ impl NodeBuiltinHook {
 
     fn package_of(&self, importer: &str) -> String {
         let mut dir = Path::new(importer).parent();
-        while let Some(d) = dir {
+        while let Some(d) = dir.filter(|d| d.starts_with(&self.root)) {
             if let Ok(text) = std::fs::read_to_string(d.join("package.json")) {
                 if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text)
                     && let Some(n) = v.get("name").and_then(|n| n.as_str())
@@ -252,10 +359,29 @@ impl NodeBuiltinHook {
         }
         (0, None)
     }
+
+    fn deny(&self, importer: &str, spec: &str, message: String) -> HookResolveIdReturn {
+        let (line, snippet) = Self::locate(importer, spec);
+        let file = if importer.is_empty() {
+            "(entry)".to_string()
+        } else {
+            self.display(importer)
+        };
+        self.found
+            .lock()
+            .unwrap()
+            .push(Diagnostic::error(&file, line, 0, message, snippet));
+        // Keep going so every offending import is reported, then fail.
+        Ok(Some(HookResolveIdOutput {
+            id: format!("\0sugarbun-denied:{spec}").into(),
+            external: Some(true.into()),
+            ..Default::default()
+        }))
+    }
 }
 
 /// Whether `node_modules/<package>` exists between the importer's directory
-/// and the filesystem root, the way Node resolution would look.
+/// and the project root, the way Node resolution would look (confined).
 fn installed(importer: &str, root: &Path, builtin: &str) -> bool {
     let package = builtin.split('/').next().unwrap_or(builtin);
     let start = if importer.is_empty() {
@@ -263,12 +389,15 @@ fn installed(importer: &str, root: &Path, builtin: &str) -> bool {
     } else {
         Path::new(importer).parent().unwrap_or(root)
     };
-    start.ancestors().any(|d| {
-        d.join("node_modules")
-            .join(package)
-            .join("package.json")
-            .is_file()
-    })
+    start
+        .ancestors()
+        .take_while(|d| d.starts_with(root))
+        .any(|d| {
+            d.join("node_modules")
+                .join(package)
+                .join("package.json")
+                .is_file()
+        })
 }
 
 impl Plugin for NodeBuiltinHook {
@@ -277,12 +406,12 @@ impl Plugin for NodeBuiltinHook {
     }
 
     fn register_hook_usage(&self) -> HookUsage {
-        HookUsage::ResolveId
+        HookUsage::ResolveId | HookUsage::Load
     }
 
     async fn resolve_id(
         &self,
-        _ctx: &PluginContext,
+        ctx: &PluginContext,
         args: &HookResolveIdArgs<'_>,
     ) -> HookResolveIdReturn {
         let spec = args.specifier;
@@ -308,38 +437,81 @@ impl Plugin for NodeBuiltinHook {
         } else {
             None
         };
-        let Some(message) = message else {
-            return Ok(None);
+        if let Some(message) = message {
+            return self.deny(importer, spec, message);
+        }
+        // Confinement: resolve it the way the bundler will, then require the
+        // real (canonical) path to stay under the project root with a source
+        // extension. This is what keeps `import "/home/u/.aws/creds.json"`,
+        // `import "../secret.txt"`, and a node_modules symlink out of the bundle.
+        let resolved = match ctx.resolve(spec, args.importer, None).await? {
+            Ok(r) if !r.external.is_external() => r,
+            // Not found, or external: rolldown reports it the usual way.
+            _ => return Ok(None),
         };
-        let (line, snippet) = Self::locate(importer, spec);
-        self.found.lock().unwrap().push(Diagnostic::error(
-            &self.display(importer),
-            line,
-            0,
-            message,
-            snippet,
-        ));
-        // Keep going so every offending import is reported, then fail.
-        Ok(Some(HookResolveIdOutput {
-            id: format!("\0sugarbun-denied:{spec}").into(),
-            external: Some(true.into()),
-            ..Default::default()
-        }))
+        let id = resolved.id.as_str().to_string();
+        if id.starts_with('\0')
+            || !Path::new(id.split(['?', '#']).next().unwrap_or("")).is_absolute()
+        {
+            // Virtual modules carry no host bytes.
+            return Ok(None);
+        }
+        match confinement(&self.root, &id) {
+            Ok(_) => Ok(None),
+            Err(why) => self.deny(
+                importer,
+                spec,
+                format!(
+                    "package \"{}\" imports {spec:?}, which resolves to {id} and {why}",
+                    self.package_of(importer)
+                ),
+            ),
+        }
+    }
+
+    /// The backstop for every file the bundler reads, including the entry
+    /// and package `main` files it resolves on its own.
+    async fn load(&self, _ctx: SharedLoadPluginContext, args: &HookLoadArgs<'_>) -> HookLoadReturn {
+        let id = args.id;
+        let clean = id.split(['?', '#']).next().unwrap_or(id);
+        if id.starts_with('\0') || !Path::new(clean).is_absolute() {
+            return Ok(None);
+        }
+        if let Err(why) = confinement(&self.root, id) {
+            let message = format!("the bundle would read {id}, which {why}");
+            self.found.lock().unwrap().push(Diagnostic::error(
+                &self.display(id),
+                0,
+                0,
+                message.clone(),
+                None,
+            ));
+            anyhow::bail!(message);
+        }
+        Ok(None)
     }
 }
 
-/// `npm ci`, bundle, both checks. Returns the artifact. Writes nothing.
+/// Bundle and run both checks. Returns the artifact. Writes nothing and runs
+/// no package manager.
+///
+/// The project root is the entry file's own directory. sugarbun never walks
+/// above it (to `$HOME` or `/`), and the bundler may read nothing outside it.
 pub fn prepare_source(entry: &Path, report: &mut dyn FnMut(&Diagnostic)) -> Result<BundleArtifact> {
     let entry = std::fs::canonicalize(entry)
         .map_err(|e| Error::Usage(format!("{}: {e}", entry.display())))?;
-    let entry_dir = entry.parent().unwrap_or(Path::new("/")).to_path_buf();
-    let root = match find_package_root(&entry_dir) {
-        Some(root) => {
-            npm_ci(&root)?;
-            root
-        }
-        None => entry_dir,
-    };
+    let root = entry.parent().unwrap_or(Path::new("/")).to_path_buf();
+    let home = std::env::var_os("HOME").and_then(|h| std::fs::canonicalize(h).ok());
+    if root.parent().is_none() || home.as_deref() == Some(root.as_path()) {
+        return Err(Error::Usage(format!(
+            "{}: the entry's directory {} would be the project root, and / or $HOME cannot be one; \
+             put the tool in its own directory",
+            entry.display(),
+            root.display()
+        )));
+    }
+    check_lockfile(&root)?;
+    check_installed(&root)?;
 
     let found = Arc::new(Mutex::new(Vec::new()));
     let hook = NodeBuiltinHook {

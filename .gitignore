@@ -29,3 +29,6 @@ __pycache__/
 .venv/
 bench/out/
 bindings/python/python/sugarbun/_bin/
+
+# Test fixtures ship the node_modules a developer would have installed.
+!crates/sugarbun-cli/tests/fixtures/*/node_modules/
