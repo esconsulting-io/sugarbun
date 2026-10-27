@@ -239,7 +239,7 @@ result = await sugarbun.run_async("lookup.ts", allow_net=["api.example.com"])
 
 ## Toolkits
 
-A toolkit is a module whose exported functions are tools, written the way AgentFlow writes them: a JSDoc block for the metadata, TypeScript types for the arguments. Only `export function` declarations are tools.
+A toolkit is a module whose exported functions are tools, written the way AgentFlow writes them: a JSDoc block for the metadata, TypeScript types for the arguments. Exported function declarations are tools, and so are exported `const` arrow functions and function expressions (`export const name = (...) => ...`).
 
 ```ts
 /**
