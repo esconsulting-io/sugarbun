@@ -28,6 +28,7 @@ __pycache__/
 *.so
 .venv/
 bench/out/
+examples/**/*.sugar
 bindings/python/python/sugarbun/_bin/
 
 # Test fixtures ship the node_modules a developer would have installed.
