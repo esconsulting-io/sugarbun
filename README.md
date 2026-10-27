@@ -1,41 +1,40 @@
-# sugarbun
+# SugarBun
 
-sugarbun runs one sandboxed TypeScript or JavaScript tool and gives you JSON back.
+It's like [bun](https://bun.com) but smaller and sweeter. 
 
-> First working version, not published. Built and tested on glibc Linux (`libjavascriptcoregtk-6.0`). macOS passes the test suite in CI (GitHub's Apple Silicon runner) but nobody has run it by hand. What works, what is stubbed, and the open calls are in [docs/implementation.md](docs/implementation.md).
+SugarBun runs one TypeScript or JavaScript module, in a safe way, and gives you JSON back. It is a drop in replacement for `deno run` and a much simpler way to run JavaScript/Typescript than using `jsc` directly. 
+
+Oh and did we mention it's a lot safer? 
 
 ## Highlights
 
-- The CLI is shaped like `deno run`, for tools that already live behind a sandbox.
-- The engine is JavaScriptCore, the one already on the machine. Apple's framework on macOS. The distro `libjavascriptcoregtk` on Linux.
-- Permissions start at deny. You name the host, the env var, or the file. Everything else stays off.
-- Packages are a normal `package.json` and a lockfile. No `npm:` specifiers, no `jsr:`, no URL imports.
+- Simple CLI based on `deno run`. It'll even bundle your module all together for you so you don't have to do it yourself. 
+- The engine is JavaScriptCore, which you likely already have on your machine. It's built into macOS or a simple package install on Linux.
+- Permissions start at deny. You have to opt-in to access anything else like network, environment variables, or files. Everything stays off.
+- Packages are a normal `package.json` and a lockfile. 
 - The result is JSON on stdout. Logs stay on stderr. One run, one worker, then it exits.
 - The core is Rust. Python can call it. The license is MIT.
 
 ## Overview
 
-Deno is being deprecated. If your tools already sit behind `deno run` and `--allow-*`, you still need a sandbox to run them in. We want to preserve that system, mostly. sugarbun is that sandbox.
+JavaScript/Typescript are unique languages in a developer's toolbox. Because of the unique browser ecosystem, there are these magic bundlers that allow you to essentially have one source file that includes any dependent library you want to pull in automatically. Imagine a python file, `analyze.py`, that analyzes some data but it starts with the entire source code of pandas as a global at the top of the file and then executes. That would never work right but in JavaScript. Yea, that's really how it works. 
+
+So if you can run it securely it's a great way for you to just run a bunch of one-off code whether it's an agent writing it on the fly or it's a developer shipping it to you. 
+
+For years, we used the amazing Deno runtime to run this stuff and SugarBun is designed to be as much of a drop-in replacement for `deno run` as we could get.  If you need javascript/typescript tools to run, you need a sandbox to run them in.  SugarBun is that sandbox.
 
 You hand it a `.ts`, `.js`, `.mjs`, or `.cjs` file, or a `.sugar` file you already bundled. It calls the default export. `JSON.stringify` of the return value is the only thing on stdout. The worker never opens a socket. `fetch` is a message to the parent, and the parent does the HTTP.
 
 ### What it is not
 
-A few boundaries, so nobody has to guess.
+Does that sound great? Well, it also means there are several things SugarBun is not going to do for you. 
 
-- **Not Node.** No `fs`, no `process`, no `require("crypto")`. A package that needs a Node built-in fails the bundle, unless an npm package of that name (such as `buffer` or `events`) is installed. WebCrypto is a separate host API, and that one is in: `crypto.subtle`, `crypto.getRandomValues`, `crypto.randomUUID`.
-- **Not a Deno clone.** The flags look familiar. There is no `Deno` namespace. `Deno.env.get` becomes `sugarbun.env.get`.
+- **Not Node.** No `fs`, no `process`, no `require("crypto")`. A package that needs a Node built-in fails the bundle, unless an npm package of that name (such as `buffer` or `events`) is installed. We inject some polyfills so check out the documentation but generally no Node apis are available. 
 - **Not a browser.** No DOM. Timers, `AbortController`, `atob`/`btoa`, and `structuredClone` are there; the run deadline still bounds them.
-- **Not a host, and not a trust platform.** sugarbun runs a file. It does not store it, sign it, or decide who was allowed to submit it. Hash locking and signing belong to whatever calls sugarbun. AgentFlow is the first of those.
-- **Not Windows, and not a daemon.** macOS and Linux. One run, then exit.
 
-Also not a package manager, a test runner, or a language server. Bundling a tool's own dependencies is part of running it. Publishing packages is somebody else's job. The full list is [Non-goals](docs/decisions.md#non-goals).
 
-### Who made this
+Also not a package manager, a test runner, or a language server. If you want those things then you are writing a whole JavaScript/Typescript application and you are in the wrong place (maybe get the bun without all the sugar).
 
-sugarbun is a project of [esconsulting-io](https://github.com/esconsulting-io). Copyright 2026. The license on this repository is [MIT](LICENSE).
-
-On Linux the binary links `libjavascriptcoregtk` and GLib as shared libraries. Those stay under their own LGPL and BSD terms. We don't vendor them, and we don't statically link them. The details are in [docs/decisions.md](docs/decisions.md).
 
 ## Usage
 
@@ -95,19 +94,11 @@ scripts/setup-cgroup.sh            # isolated runs need a delegated cgroup v2 (S
 
 On Linux a run fails closed unless `SUGARBUN_CGROUP` points at a delegated cgroup v2 directory and the caller runs inside that tree. `scripts/setup-cgroup.sh -- <command>` sets both up. Build and test details are in [CONTRIBUTING.md](CONTRIBUTING.md).
 
-## Feedback and contributing
 
-The useful work right now is the plan. Read [docs/decisions.md](docs/decisions.md) and react to it. A **proposal** there is a default, not a decision anyone has signed. If the default is wrong, say so on the open question.
 
-How to build, test, and benchmark it is in [CONTRIBUTING.md](CONTRIBUTING.md).
+### Who made this
 
-## Further reading
+Sugarbun is a project of [esconsulting-io](https://github.com/esconsulting-io). Copyright 2026. The license on this repository is [MIT](LICENSE).
 
-- [Getting started](docs/getting-started.md) — the planned commands, with examples, and the Deno cheat sheet.
-- [Decisions and open questions](docs/decisions.md) — settled calls, and the defaults still open. Benchmarks are listed there.
-- [Order of work](docs/decisions.md#order-of-work) — macOS CLI, then glibc Linux, then a microVM guest that already has the library.
-- [Implementation status](docs/implementation.md) — what the first version does, the defaults it took, and the calls it needs from Luke.
-- [Benchmark results](bench/RESULTS.md) — measured against Deno on one Linux VM.
-- [Architecture](docs/architecture.md) — the two processes, and why `fetch` lives in the parent.
-- [Security](docs/security.md) — who the sandbox is for, and what it refuses to promise.
-- [License](LICENSE)
+On Linux the binary links `libjavascriptcoregtk` and GLib as shared libraries. Those stay under their own LGPL and BSD terms. We don't vendor them, and we don't statically link them. The details are in [docs/decisions.md](docs/decisions.md).
+
