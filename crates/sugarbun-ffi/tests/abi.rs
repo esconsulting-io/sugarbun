@@ -102,6 +102,8 @@ fn eval_runs_in_a_sandboxed_worker() {
         cpus: 0,
         timeout_ms: 500,
         worker_path: worker.as_ptr(),
+        max_stdout_bytes: 0,
+        max_stderr_bytes: 0,
     };
     unsafe { std::env::set_var("FFI_EVAL_TOKEN", "tok") };
     let engine = unsafe { sugarbun_engine_new(&cfg, &limits) };
@@ -244,6 +246,8 @@ fn run_and_bundle_through_the_abi() {
         cpus: 0,
         timeout_ms: 5000,
         worker_path: worker.as_ptr(),
+        max_stdout_bytes: 0,
+        max_stderr_bytes: 0,
     };
     let args = CString::new(r#"{"n":7}"#).unwrap();
     unsafe { std::env::set_var("FFI_TEST_TOKEN", "t0k") };
@@ -384,5 +388,60 @@ fn c_program_links_against_the_header() {
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
-    assert_eq!(String::from_utf8_lossy(&out.stdout), "abi 1\n42\nerr 1\n");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "abi 2\n42\nerr 1\n");
+}
+
+#[test]
+fn captured_output_is_capped() {
+    if cfg!(target_os = "linux") && std::env::var_os("SUGARBUN_CGROUP").is_none() {
+        panic!(
+            "SUGARBUN_CGROUP is not set. Run the tests with: scripts/setup-cgroup.sh -- cargo test"
+        );
+    }
+    let worker = CString::new(cli().to_str().unwrap()).unwrap();
+    let limits = sugarbun_limits {
+        version: SUGARBUN_ABI_VERSION,
+        memory_mb: 0,
+        cpus: 0,
+        timeout_ms: 2000,
+        worker_path: worker.as_ptr(),
+        max_stdout_bytes: 1000,
+        max_stderr_bytes: 4096,
+    };
+    let engine = unsafe { sugarbun_engine_new(ptr::null(), &limits) };
+    assert!(!engine.is_null());
+    let (mut json, mut err) = (ptr::null_mut(), ptr::null_mut());
+    // The review's flood: the error message used to hold all of it.
+    let flood = CString::new(r#"for(;;) console.log("x".repeat(1<<20))"#).unwrap();
+    assert_eq!(
+        unsafe { sugarbun_eval(engine, flood.as_ptr(), &mut json, &mut err) },
+        SUGARBUN_ERR_LIMIT
+    );
+    let e = take(err);
+    assert!(e.len() < 4096 + 512, "error string is {} bytes", e.len());
+    // A result over max_stdout_bytes is a limit failure.
+    let big = CString::new("'x'.repeat(2000)").unwrap();
+    assert_eq!(
+        unsafe { sugarbun_eval(engine, big.as_ptr(), &mut json, &mut err) },
+        SUGARBUN_ERR_LIMIT
+    );
+    assert!(take(err).contains("over the 1000-byte cap"));
+    let small = CString::new("'x'.repeat(100)").unwrap();
+    assert_eq!(
+        unsafe { sugarbun_eval(engine, small.as_ptr(), &mut json, &mut err) },
+        SUGARBUN_OK
+    );
+    assert_eq!(take(json).len(), 102);
+    // A guest error after a flood keeps its message (the tail).
+    let noisy = CString::new("for (let i = 0; i < 5000; i++) console.log('noise ' + i); throw new Error('kept at the end')").unwrap();
+    assert_eq!(
+        unsafe { sugarbun_eval(engine, noisy.as_ptr(), &mut json, &mut err) },
+        SUGARBUN_ERR_GUEST
+    );
+    let e = take(err);
+    assert!(
+        e.contains("kept at the end") && e.contains("bytes of stderr truncated]"),
+        "{e}"
+    );
+    unsafe { sugarbun_engine_free(engine) };
 }
