@@ -8,8 +8,10 @@
 pub mod builtins;
 pub mod swc;
 
+use std::any::Any;
 use std::borrow::Cow;
 use std::os::fd::AsFd;
+use std::panic::{AssertUnwindSafe, PanicHookInfo, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -376,13 +378,28 @@ pub fn prepare_source(entry: &Path, report: &mut dyn FnMut(&Diagnostic)) -> Resu
     let rt = tokio::runtime::Builder::new_current_thread()
         .build()
         .map_err(|e| Error::Sandbox(format!("bundler runtime: {e}")))?;
-    let generated = rt.block_on(bundler.generate());
-    let _ = rt.block_on(bundler.close());
+    // rolldown 1.2.15 debug-asserts in code_splitting when a module is included
+    // but reachable from no entry. zod's locale barrels (`v4/locales/ar.js`) do
+    // this when a namespace import is kept alive by direct `eval`, which is how
+    // `@cursor/sdk/bundled` is built. The assert aborts the process before the
+    // Node imports this hook already recorded can be reported. Catch it and
+    // report those findings, or the module the bundler was on.
+    let generated = catch_bundler_panic(AssertUnwindSafe(|| rt.block_on(bundler.generate())));
+    let _ = catch_bundler_panic(AssertUnwindSafe(|| {
+        let _ = rt.block_on(bundler.close());
+    }));
 
-    let mut diags: Vec<Diagnostic> = found.lock().unwrap().drain(..).collect();
+    let mut diags = take_hook_diags(&found);
     let output = match generated {
-        Ok(o) => o,
-        Err(e) => {
+        Err(payload) => {
+            if !diags.iter().any(Diagnostic::is_error) {
+                diags.push(bundler_crash(&root, payload.as_ref()));
+            }
+            finish(diags, report)?;
+            return Err(Error::Prepare(vec![]));
+        }
+        Ok(Ok(o)) => o,
+        Ok(Err(e)) => {
             let mut all = diags;
             if let Error::Prepare(more) = rolldown_errors(e.iter(), &diag_opts) {
                 // The hook's own findings are clearer than rolldown's wrapper text.
@@ -443,6 +460,97 @@ pub fn prepare_source(entry: &Path, report: &mut dyn FnMut(&Diagnostic)) -> Resu
     Ok(BundleArtifact::new(code, map, warnings))
 }
 
+fn take_hook_diags(found: &Mutex<Vec<Diagnostic>>) -> Vec<Diagnostic> {
+    match found.lock() {
+        Ok(mut guard) => guard.drain(..).collect(),
+        Err(poisoned) => poisoned.into_inner().drain(..).collect(),
+    }
+}
+
+/// Run `f` and turn a panic into `Err`, without the default hook printing a
+/// backtrace. The hook is process-global, so bundler calls take a lock around
+/// the swap and put the previous hook back before returning.
+fn catch_bundler_panic<T>(
+    f: impl FnOnce() -> T + std::panic::UnwindSafe,
+) -> std::thread::Result<T> {
+    static HOOK: Mutex<()> = Mutex::new(());
+    let _guard = HOOK.lock().unwrap_or_else(|e| e.into_inner());
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(|_: &PanicHookInfo<'_>| {}));
+    let restore = RestoreHook(Some(previous));
+    let result = catch_unwind(f);
+    drop(restore);
+    result
+}
+
+type PanicHook = Box<dyn Fn(&PanicHookInfo<'_>) + Sync + Send + 'static>;
+
+struct RestoreHook(Option<PanicHook>);
+
+impl Drop for RestoreHook {
+    fn drop(&mut self) {
+        if let Some(hook) = self.0.take() {
+            std::panic::set_hook(hook);
+        }
+    }
+}
+
+fn panic_message(payload: &(dyn Any + Send)) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_string()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "unknown panic".into()
+    }
+}
+
+/// The module named in rolldown's `StableModuleId { inner: "..." }` assert.
+fn module_from_panic(message: &str) -> Option<String> {
+    let mut rest = message;
+    let mut found = None;
+    while let Some(start) = rest.find('"') {
+        rest = &rest[start + 1..];
+        let Some(end) = rest.find('"') else { break };
+        let candidate = &rest[..end];
+        if candidate.ends_with(".js")
+            || candidate.ends_with(".mjs")
+            || candidate.ends_with(".cjs")
+            || candidate.ends_with(".ts")
+        {
+            found = Some(candidate.to_string());
+        }
+        rest = &rest[end + 1..];
+    }
+    found
+}
+
+fn bundler_crash(root: &Path, payload: &(dyn Any + Send)) -> Diagnostic {
+    let message = panic_message(payload);
+    let module = module_from_panic(&message);
+    let file = module
+        .as_deref()
+        .map(|id| {
+            // Rolldown escapes a virtual-module NUL prefix as `\0`.
+            let id = id
+                .strip_prefix('\0')
+                .or_else(|| id.strip_prefix("\\0"))
+                .unwrap_or(id);
+            Path::new(id)
+                .strip_prefix(root)
+                .map(|r| r.display().to_string())
+                .unwrap_or_else(|_| id.to_string())
+        })
+        .unwrap_or_else(|| "bundle".into());
+    let text = if module.is_some() {
+        "the bundler crashed while building this module instead of reporting an error".into()
+    } else {
+        let one = message.lines().next().unwrap_or("unknown panic").trim();
+        format!("the bundler crashed instead of reporting an error: {one}")
+    };
+    Diagnostic::error(&file, 0, 0, text, None)
+}
+
 fn rolldown_errors<'a>(
     errs: impl Iterator<Item = &'a rolldown_error::BuildDiagnostic>,
     opts: &rolldown_error::DiagnosticOptions,
@@ -462,4 +570,120 @@ fn rolldown_errors<'a>(
         })
         .collect(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write(dir: &Path, name: &str, body: &str) {
+        let path = dir.join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, body).unwrap();
+    }
+
+    /// Namespace re-export barrel shaped like zod's `v4/locales`, kept alive by
+    /// direct `eval`. rolldown 1.2.15 includes `locales/ar.js` and then
+    /// debug-asserts because no entry can reach it.
+    fn locale_barrel(dir: &Path) {
+        write(
+            dir,
+            "pkg/package.json",
+            r#"{"name":"locales","type":"module","sideEffects":false}"#,
+        );
+        write(dir, "pkg/util.js", "export const tag = \"t\";\n");
+        write(
+            dir,
+            "pkg/checks.js",
+            "export { tag as length } from \"./util.js\";\n",
+        );
+        write(
+            dir,
+            "pkg/locales/ar.js",
+            "import * as util from \"../util.js\";\nexport default function () { return { localeError: \"ar-\" + util.tag }; }\n",
+        );
+        write(
+            dir,
+            "pkg/locales/en.js",
+            "import * as util from \"../util.js\";\nexport default function () { return { localeError: \"en-\" + util.tag }; }\n",
+        );
+        write(
+            dir,
+            "pkg/locales/index.js",
+            "export { default as ar } from \"./ar.js\";\nexport { default as en } from \"./en.js\";\n",
+        );
+        write(
+            dir,
+            "pkg/classic/external.js",
+            "import en from \"../locales/en.js\";\nexport * as locales from \"../locales/index.js\";\nexport * from \"../checks.js\";\nexport function string() { return en().localeError; }\n",
+        );
+        write(
+            dir,
+            "pkg/classic/index.js",
+            "import * as z from \"./external.js\";\nexport * from \"./external.js\";\nexport { z, z as default };\n",
+        );
+        write(
+            dir,
+            "pkg/index.js",
+            "import * as z4 from \"./classic/external.js\";\nexport * from \"./classic/index.js\";\nexport { z4 as default };\n",
+        );
+    }
+
+    #[test]
+    fn panic_message_names_the_locale_module() {
+        let message = "Empty bits means the module is not reachable, so it should bail out with `is_included: false` StableModuleId { inner: \"node_modules/zod/v4/locales/ar.js\" }";
+        assert_eq!(
+            module_from_panic(message).as_deref(),
+            Some("node_modules/zod/v4/locales/ar.js")
+        );
+        let arc = "StableModuleId { inner: ArcStr(\"pkg/locales/ar.js\") }";
+        assert_eq!(module_from_panic(arc).as_deref(), Some("pkg/locales/ar.js"));
+    }
+
+    #[test]
+    fn plain_script_still_bundles() {
+        let dir = tempfile::tempdir().unwrap();
+        write(dir.path(), "tool.js", "export default () => 1;\n");
+        crate::check(&dir.path().join("tool.js"), &mut |_| {}).unwrap();
+    }
+
+    #[test]
+    fn node_import_is_reported_when_the_bundler_would_panic() {
+        let dir = tempfile::tempdir().unwrap();
+        locale_barrel(dir.path());
+        write(
+            dir.path(),
+            "tool.js",
+            "import * as z from \"./pkg/index.js\";\nimport fs from \"node:fs\";\nexport default function run(s) { return eval(s) + typeof fs; }\n",
+        );
+        let err = crate::check(&dir.path().join("tool.js"), &mut |_| {}).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("imports node:fs"), "{msg}");
+        assert!(!msg.contains("panicked"), "{msg}");
+        assert!(!msg.contains("Empty bits"), "{msg}");
+    }
+
+    #[test]
+    fn unreachable_locale_crash_is_a_diagnostic() {
+        let dir = tempfile::tempdir().unwrap();
+        locale_barrel(dir.path());
+        write(
+            dir.path(),
+            "tool.js",
+            "import * as z from \"./pkg/index.js\";\nexport default function run(s) { return eval(s); }\n",
+        );
+        let err = crate::check(&dir.path().join("tool.js"), &mut |_| {}).unwrap_err();
+        let msg = err.to_string();
+        assert!(!msg.contains("panicked"), "{msg}");
+        assert!(!msg.contains("Empty bits"), "{msg}");
+        if cfg!(debug_assertions) {
+            assert!(
+                msg.contains("the bundler crashed while building this module"),
+                "{msg}"
+            );
+            assert!(msg.contains(".js"), "{msg}");
+        } else {
+            assert!(msg.contains("chunks"), "{msg}");
+        }
+    }
 }
