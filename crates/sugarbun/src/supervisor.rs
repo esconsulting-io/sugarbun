@@ -63,12 +63,21 @@ pub struct Script {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum StderrMode {
-    /// The worker's stderr is the caller's stderr. The CLI uses this.
+    /// Forward the worker's stderr to this process's stderr as it arrives.
+    /// The CLI uses this. Past `max_stderr_bytes` the middle is dropped:
+    /// the first half is forwarded live, the last half and a truncation
+    /// marker are written when the worker exits.
     #[default]
     Inherit,
-    /// Collect it into [`RunOutput::stderr`] (and into the error message).
+    /// Collect it into [`RunOutput::stderr`] (and into the error message),
+    /// truncated the same way.
     Capture,
 }
+
+/// The default cap on a tool's JSON result (stdout): 1 MiB.
+pub const DEFAULT_MAX_STDOUT: usize = 1024 * 1024;
+/// The default cap on what is kept of a tool's stderr: 1 MiB.
+pub const DEFAULT_MAX_STDERR: usize = 1024 * 1024;
 
 pub type DiagnosticSink = Arc<dyn Fn(&Diagnostic) + Send + Sync>;
 
@@ -80,6 +89,12 @@ pub struct RunConfig {
     pub stderr: StderrMode,
     /// Receives warnings (and errors) from the Node built-in checks.
     pub on_diagnostic: DiagnosticSink,
+    /// A result over this many bytes is a limit failure (exit 4). The worker
+    /// is killed as soon as it passes the cap.
+    pub max_stdout_bytes: usize,
+    /// At most this many bytes of the worker's stderr are kept (captured or
+    /// forwarded); the middle of anything longer is replaced by a marker.
+    pub max_stderr_bytes: usize,
 }
 
 impl Default for RunConfig {
@@ -88,6 +103,8 @@ impl Default for RunConfig {
             worker_exe: None,
             stderr: StderrMode::Inherit,
             on_diagnostic: Arc::new(|d| eprintln!("{d}")),
+            max_stdout_bytes: DEFAULT_MAX_STDOUT,
+            max_stderr_bytes: DEFAULT_MAX_STDERR,
         }
     }
 }
@@ -208,10 +225,7 @@ pub fn execute(
         .env_clear()
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(match config.stderr {
-            StderrMode::Inherit => Stdio::inherit(),
-            StderrMode::Capture => Stdio::piped(),
-        })
+        .stderr(Stdio::piped())
         .process_group(0);
 
     #[cfg(target_os = "linux")]
@@ -313,19 +327,17 @@ pub fn execute(
     let pid = child.id() as libc::pid_t;
     ACTIVE.lock().unwrap().push(pid);
 
-    let mut stdout = child.stdout.take().expect("stdout is piped");
-    let stdout_thread = thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = stdout.read_to_end(&mut buf);
-        buf
-    });
-    let stderr_thread = child.stderr.take().map(|mut e| {
-        thread::spawn(move || {
-            let mut buf = Vec::new();
-            let _ = e.read_to_end(&mut buf);
-            buf
-        })
-    });
+    // Both pipes are read until EOF whatever happens, so the worker never
+    // blocks on a full pipe, and neither is buffered past its cap.
+    let stdout = child.stdout.take().expect("stdout is piped");
+    let max_stdout = config.max_stdout_bytes;
+    let stdout_thread = thread::spawn(move || read_stdout(stdout, max_stdout, pid));
+    let stderr = child.stderr.take().expect("stderr is piped");
+    let (max_stderr, forward) = (
+        config.max_stderr_bytes,
+        config.stderr == StderrMode::Inherit,
+    );
+    let stderr_thread = thread::spawn(move || read_stderr(stderr, max_stderr, forward));
 
     let proxy_sock = parent_sock
         .try_clone()
@@ -392,10 +404,8 @@ pub fn execute(
     // `child` is reaped already; dropping it does not wait again.
     std::mem::forget(child);
 
-    let out = stdout_thread.join().unwrap_or_default();
-    let err_bytes = stderr_thread
-        .map(|t| t.join().unwrap_or_default())
-        .unwrap_or_default();
+    let (out, stdout_over) = stdout_thread.join().unwrap_or_default();
+    let err_bytes = stderr_thread.join().unwrap_or_default();
     let _ = proxy_thread.join();
 
     #[cfg(target_os = "linux")]
@@ -426,6 +436,11 @@ pub fn execute(
     #[cfg(target_os = "macos")]
     if mem_exceeded.load(Ordering::SeqCst) {
         return Err(Error::Limit(LimitKind::Memory));
+    }
+    if stdout_over {
+        return Err(Error::Limit(LimitKind::Output {
+            limit: config.max_stdout_bytes,
+        }));
     }
     let captured = || String::from_utf8_lossy(&err_bytes).trim().to_string();
     if libc::WIFSIGNALED(status) {
@@ -461,6 +476,122 @@ pub fn execute(
         code => Err(Error::Sandbox(format!(
             "the worker exited with status {code}"
         ))),
+    }
+}
+
+const CHUNK: usize = 64 * 1024;
+
+/// Read the worker's stdout to EOF, keeping at most `cap` bytes. Past the
+/// cap the result is already a failure, so the worker's process group is
+/// killed (the pid is not reaped until this thread's pipe hits EOF and the
+/// main thread's `wait4`), and the rest is drained and dropped.
+fn read_stdout(mut r: impl Read, cap: usize, pid: libc::pid_t) -> (Vec<u8>, bool) {
+    let mut kept = Vec::new();
+    let mut over = false;
+    let mut buf = vec![0u8; CHUNK];
+    loop {
+        match r.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                if !over && kept.len() + n <= cap {
+                    kept.extend_from_slice(&buf[..n]);
+                } else if !over {
+                    over = true;
+                    kept = Vec::new();
+                    unsafe { libc::kill(-pid, libc::SIGKILL) };
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    (kept, over)
+}
+
+/// The first and last halves of a stream, with a count of what was dropped
+/// between them.
+pub struct HeadTail {
+    half: usize,
+    head: Vec<u8>,
+    tail: std::collections::VecDeque<u8>,
+    dropped: u64,
+}
+
+impl HeadTail {
+    pub fn new(cap: usize) -> Self {
+        HeadTail {
+            half: cap / 2,
+            head: Vec::new(),
+            tail: std::collections::VecDeque::new(),
+            dropped: 0,
+        }
+    }
+
+    /// Bytes that belong to the head (to forward live), and keep the rest.
+    pub fn push<'a>(&mut self, mut data: &'a [u8]) -> &'a [u8] {
+        let room = self.half - self.head.len();
+        let to_head = room.min(data.len());
+        let (head, rest) = data.split_at(to_head);
+        self.head.extend_from_slice(head);
+        data = rest;
+        for &b in data {
+            if self.tail.len() == self.half {
+                self.tail.pop_front();
+                self.dropped += 1;
+            }
+            self.tail.push_back(b);
+        }
+        head
+    }
+
+    /// Everything after the head: the marker (if anything was dropped) and
+    /// the tail.
+    pub fn rest(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        if self.dropped > 0 {
+            out.extend_from_slice(
+                format!("\n[sugarbun: {} bytes of stderr truncated]\n", self.dropped).as_bytes(),
+            );
+        }
+        out.extend(self.tail.iter().copied());
+        out
+    }
+
+    pub fn finish(self) -> Vec<u8> {
+        let rest = self.rest();
+        let mut out = self.head;
+        out.extend_from_slice(&rest);
+        out
+    }
+}
+
+/// Read the worker's stderr to EOF, keeping the first and last halves of
+/// `cap`. When `forward` is set the head goes to this process's stderr as it
+/// arrives and the rest is written at EOF; nothing is returned then.
+fn read_stderr(mut r: impl Read, cap: usize, forward: bool) -> Vec<u8> {
+    let mut ht = HeadTail::new(cap.max(2));
+    let mut buf = vec![0u8; CHUNK];
+    let mut err = std::io::stderr();
+    loop {
+        match r.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                let head = ht.push(&buf[..n]);
+                if forward && !head.is_empty() {
+                    let _ = err.write_all(head);
+                    let _ = err.flush();
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    if forward {
+        let _ = err.write_all(&ht.rest());
+        let _ = err.flush();
+        Vec::new()
+    } else {
+        ht.finish()
     }
 }
 

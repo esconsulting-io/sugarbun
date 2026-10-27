@@ -265,3 +265,62 @@ def test_wait_for_timeout_cancels_too():
     asyncio.run(main())
     time.sleep(0.2)
     assert not (_workers() - before)
+
+
+FLOOD = 'for(;;) console.log("x".repeat(1<<20))'
+_CAP = 1 << 20
+
+
+def test_output_caps_sync():
+    with pytest.raises(sugarbun.LimitError) as e:
+        sugarbun.Context(timeout_s=3).eval(FLOOD)
+    assert len(e.value.stderr) <= _CAP + sugarbun._sugarbun.SLACK
+    assert "bytes of stderr truncated]" in e.value.stderr
+    with pytest.raises(sugarbun.LimitError, match="500-byte cap"):
+        sugarbun.Context(max_stdout_bytes=500).eval("'x'.repeat(1000)")
+    assert sugarbun.Context(max_stdout_bytes=5000).eval("'x'.repeat(1000)") == "x" * 1000
+    with pytest.raises(ValueError):
+        sugarbun.Context(max_stdout_bytes=1)
+
+
+def test_output_caps_async():
+    async def main():
+        with pytest.raises(sugarbun.LimitError) as e:
+            await sugarbun.AsyncContext(timeout_s=3).eval(FLOOD)
+        assert len(e.value.stderr) <= _CAP + sugarbun._sugarbun.SLACK
+        with pytest.raises(sugarbun.LimitError, match="500-byte cap"):
+            await sugarbun.AsyncContext(max_stdout_bytes=500).eval("'x'.repeat(1000)")
+        assert await sugarbun.AsyncContext(max_stdout_bytes=5000).eval("'x'.repeat(1000)") == "x" * 1000
+        r = await sugarbun.AsyncContext(max_stderr_bytes=2000).eval("(() => { for (let i = 0; i < 20000; i++) console.log('line ' + i); return 'done'; })()")
+        assert r == "done"
+
+    asyncio.run(main())
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+def test_review_poc_flood_keeps_python_memory_bounded(tmp_path, mode):
+    # The review's PoC held ~1.1 GiB of stderr and 2.3 GiB of RSS in the host.
+    script = tmp_path / "flood.py"
+    script.write_text(textwrap.dedent(f"""
+        import asyncio, resource, sugarbun
+        try:
+            if {mode!r} == "sync":
+                sugarbun.Context(timeout_s=5).eval({FLOOD!r})
+            else:
+                asyncio.run(sugarbun.AsyncContext(timeout_s=5).eval({FLOOD!r}))
+        except sugarbun.LimitError as e:
+            print(len(e.stderr), resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)
+    """))
+    out = subprocess.run([sys.executable, str(script)], capture_output=True, text=True, timeout=60)
+    stderr_len, maxrss_kib = map(int, out.stdout.split())
+    assert stderr_len <= _CAP + sugarbun._sugarbun.SLACK
+    assert maxrss_kib < 300 * 1024, f"Python peaked at {maxrss_kib // 1024} MiB"
+
+
+def test_bundle_never_runs_npm(tool, tmp_path):
+    (tmp_path / "package.json").write_text('{"name":"t","dependencies":{"left-pad":"1.3.0"}}')
+    p = tool("t.ts", "export default () => 1;")
+    with pytest.raises(sugarbun.PrepareError) as e:
+        sugarbun.bundle(p)
+    assert "does not install packages" in e.value.stderr
+    assert not (tmp_path / "node_modules").exists()

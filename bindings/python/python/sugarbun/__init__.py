@@ -157,7 +157,16 @@ def _raise(code: int, stderr: str) -> None:
     raise _ERRORS.get(code, SandboxError)(message, code, stderr)
 
 
-def _result(code: int, stdout: bytes, stderr: str) -> RunResult:
+DEFAULT_MAX_STDOUT = 1024 * 1024
+DEFAULT_MAX_STDERR = 1024 * 1024
+# Bundles are sugarbun's own output, not the guest's, but are still capped.
+_MAX_BUNDLE = 256 * 1024 * 1024
+
+
+def _result(code: int, stdout: bytes, stderr: str, stdout_over: bool = False, cap: int = DEFAULT_MAX_STDOUT) -> RunResult:
+    if stdout_over:
+        # The CLI never prints more than the cap; this is a backstop.
+        raise LimitError(f"error: the tool's result on stdout was over the {cap}-byte cap", 4, stderr)
     if code != 0:
         _raise(code, stderr)
     text = stdout.decode()
@@ -175,9 +184,15 @@ class _Options:
     memory_mb: int = 128
     cpu: int = 1
     cli: Optional[str] = None
+    max_stdout_bytes: int = DEFAULT_MAX_STDOUT
+    max_stderr_bytes: int = DEFAULT_MAX_STDERR
 
     @staticmethod
-    def make(allow_net, allow_env, allow_read, allow_private_net, ca_certs, timeout_s, memory_mb, cpu, cli):
+    def make(allow_net, allow_env, allow_read, allow_private_net, ca_certs, timeout_s, memory_mb, cpu, cli,
+             max_stdout_bytes=DEFAULT_MAX_STDOUT, max_stderr_bytes=DEFAULT_MAX_STDERR):
+        for name, v in (("max_stdout_bytes", max_stdout_bytes), ("max_stderr_bytes", max_stderr_bytes)):
+            if int(v) < 16:
+                raise ValueError(f"{name} must be at least 16")
         return _Options(
             _list("allow_net", allow_net),
             _list("allow_env", allow_env),
@@ -188,6 +203,8 @@ class _Options:
             int(memory_mb),
             int(cpu),
             None if cli is None else os.fspath(cli),
+            int(max_stdout_bytes),
+            int(max_stderr_bytes),
         )
 
     def argv(self, command: str, target: str, args: Any = None) -> tuple[str, list[str]]:
@@ -195,11 +212,36 @@ class _Options:
         argv = _sugarbun.argv(
             command, target, self.allow_net, self.allow_env, self.allow_read, self.allow_private_net,
             self.ca_certs, args_json, self.timeout_s, self.memory_mb, self.cpu,
+            self.max_stdout_bytes, self.max_stderr_bytes,
         )
         return _cli(self.cli), argv
 
+    def spawn(self, cli: str, argv: list[str]) -> RunResult:
+        code, out, err, over = _sugarbun.spawn(cli, argv, self.max_stdout_bytes, self.max_stderr_bytes)
+        return _result(code, out, err, over, self.max_stdout_bytes)
 
-async def _spawn_async(cli: str, argv: list[str]) -> tuple[int, bytes, str]:
+    async def spawn_async(self, cli: str, argv: list[str]) -> RunResult:
+        code, out, err, over = await _spawn_async(cli, argv, self.max_stdout_bytes, self.max_stderr_bytes)
+        return _result(code, out, err, over, self.max_stdout_bytes)
+
+
+async def _read_capped(stream: asyncio.StreamReader, cap: int) -> tuple[bytes, bool]:
+    """Read to EOF in chunks, keeping at most ``cap`` bytes (never buffering
+    more), so a flood neither stalls the CLI nor fills this process."""
+    kept = bytearray()
+    over = False
+    while True:
+        chunk = await stream.read(64 * 1024)
+        if not chunk:
+            return bytes(kept), over
+        room = cap - len(kept)
+        if room > 0:
+            kept += chunk[:room]
+        over = over or len(chunk) > room
+
+
+async def _spawn_async(cli: str, argv: list[str], max_stdout: int = DEFAULT_MAX_STDOUT,
+                       max_stderr: int = DEFAULT_MAX_STDERR) -> tuple[int, bytes, str, bool]:
     try:
         proc = await asyncio.create_subprocess_exec(
             cli, *argv, stdin=asyncio.subprocess.DEVNULL,
@@ -208,7 +250,11 @@ async def _spawn_async(cli: str, argv: list[str]) -> tuple[int, bytes, str]:
     except FileNotFoundError as e:
         raise CliNotFoundError(f"could not start the sugarbun CLI {cli!r}: {e}") from e
     try:
-        out, err = await proc.communicate()
+        (out, over), (err, _) = await asyncio.gather(
+            _read_capped(proc.stdout, max_stdout),
+            _read_capped(proc.stderr, max_stderr + _sugarbun.SLACK),
+        )
+        await proc.wait()
     except asyncio.CancelledError:
         # The CLI kills the worker's process group on SIGTERM and removes its
         # cgroup leaf. SIGKILL is the fallback; the worker still dies with it.
@@ -220,12 +266,14 @@ async def _spawn_async(cli: str, argv: list[str]) -> tuple[int, bytes, str]:
                 proc.kill()
                 await proc.wait()
         raise
-    return proc.returncode, out, err.decode(errors="replace")
+    return proc.returncode, out, err.decode(errors="replace"), over
 
 
 def _options(allow_net=None, allow_env=None, allow_read=None, allow_private_net=False, ca_certs=None,
-             timeout_s=30, memory_mb=128, cpu=1, cli=None) -> _Options:
-    return _Options.make(allow_net, allow_env, allow_read, allow_private_net, ca_certs, timeout_s, memory_mb, cpu, cli)
+             timeout_s=30, memory_mb=128, cpu=1, cli=None, max_stdout_bytes=DEFAULT_MAX_STDOUT,
+             max_stderr_bytes=DEFAULT_MAX_STDERR) -> _Options:
+    return _Options.make(allow_net, allow_env, allow_read, allow_private_net, ca_certs, timeout_s, memory_mb, cpu, cli,
+                         max_stdout_bytes, max_stderr_bytes)
 
 
 def run(
@@ -241,6 +289,8 @@ def run(
     memory_mb: int = 128,
     cpu: int = 1,
     cli: Optional[PathLike] = None,
+    max_stdout_bytes: int = DEFAULT_MAX_STDOUT,
+    max_stderr_bytes: int = DEFAULT_MAX_STDERR,
 ) -> RunResult:
     """Run a source file or a ``.sugar`` file in the sandbox and return its JSON result.
 
@@ -249,9 +299,10 @@ def run(
     files added to the built-in Mozilla roots for ``fetch``. Raises a
     :class:`SugarbunError` subclass on failure. Ctrl-C kills the run.
     """
-    o = _options(allow_net, allow_env, allow_read, allow_private_net, ca_certs, timeout_s, memory_mb, cpu, cli)
+    o = _options(allow_net, allow_env, allow_read, allow_private_net, ca_certs, timeout_s, memory_mb, cpu, cli,
+                 max_stdout_bytes, max_stderr_bytes)
     cli_path, argv = o.argv("run", os.fspath(path), args)
-    return _result(*_sugarbun.spawn(cli_path, argv))
+    return o.spawn(cli_path, argv)
 
 
 async def run_async(
@@ -267,23 +318,27 @@ async def run_async(
     memory_mb: int = 128,
     cpu: int = 1,
     cli: Optional[PathLike] = None,
+    max_stdout_bytes: int = DEFAULT_MAX_STDOUT,
+    max_stderr_bytes: int = DEFAULT_MAX_STDERR,
 ) -> RunResult:
     """Async :func:`run`. Cancelling the task kills the worker's process group."""
-    o = _options(allow_net, allow_env, allow_read, allow_private_net, ca_certs, timeout_s, memory_mb, cpu, cli)
+    o = _options(allow_net, allow_env, allow_read, allow_private_net, ca_certs, timeout_s, memory_mb, cpu, cli,
+                 max_stdout_bytes, max_stderr_bytes)
     cli_path, argv = o.argv("run", os.fspath(path), args)
-    return _result(*await _spawn_async(cli_path, argv))
+    return await o.spawn_async(cli_path, argv)
 
 
 def bundle(entry: PathLike, *, cli: Optional[PathLike] = None) -> Artifact:
-    """``npm ci``, bundle, and both Node built-in checks. Returns the artifact. No sandbox."""
-    code, out, stderr = _sugarbun.spawn(_cli(cli), _sugarbun.bundle_argv(Path(entry)))
+    """Bundle from the installed ``node_modules`` and run both Node built-in
+    checks. Returns the artifact. Runs no package manager and no sandbox."""
+    code, out, stderr, _ = _sugarbun.spawn(_cli(cli), _sugarbun.bundle_argv(Path(entry)), _MAX_BUNDLE)
     if code != 0:
         _raise(code, stderr)
     return Artifact(**_sugarbun.artifact(out))
 
 
 async def bundle_async(entry: PathLike, *, cli: Optional[PathLike] = None) -> Artifact:
-    code, out, stderr = await _spawn_async(_cli(cli), _sugarbun.bundle_argv(Path(entry)))
+    code, out, stderr, _ = await _spawn_async(_cli(cli), _sugarbun.bundle_argv(Path(entry)), _MAX_BUNDLE)
     if code != 0:
         _raise(code, stderr)
     return Artifact(**_sugarbun.artifact(out))
@@ -306,17 +361,20 @@ class Context:
         memory_mb: int = 128,
         cpu: int = 1,
         cli: Optional[PathLike] = None,
+        max_stdout_bytes: int = DEFAULT_MAX_STDOUT,
+        max_stderr_bytes: int = DEFAULT_MAX_STDERR,
     ):
-        self._o = _options(allow_net, allow_env, allow_read, allow_private_net, ca_certs, timeout_s, memory_mb, cpu, cli)
+        self._o = _options(allow_net, allow_env, allow_read, allow_private_net, ca_certs, timeout_s, memory_mb, cpu, cli,
+                           max_stdout_bytes, max_stderr_bytes)
 
     def eval(self, code: str) -> Any:
         """The JSON value of one expression (awaited if it is a promise)."""
         cli, argv = self._o.argv("eval", code)
-        return _result(*_sugarbun.spawn(cli, argv)).value
+        return self._o.spawn(cli, argv).value
 
     def run(self, path: PathLike, args: Any = None) -> RunResult:
         cli, argv = self._o.argv("run", os.fspath(path), args)
-        return _result(*_sugarbun.spawn(cli, argv))
+        return self._o.spawn(cli, argv)
 
 
 class AsyncContext(Context):
@@ -325,8 +383,8 @@ class AsyncContext(Context):
 
     async def eval(self, code: str) -> Any:  # type: ignore[override]
         cli, argv = self._o.argv("eval", code)
-        return _result(*await _spawn_async(cli, argv)).value
+        return (await self._o.spawn_async(cli, argv)).value
 
     async def run(self, path: PathLike, args: Any = None) -> RunResult:  # type: ignore[override]
         cli, argv = self._o.argv("run", os.fspath(path), args)
-        return _result(*await _spawn_async(cli, argv))
+        return await self._o.spawn_async(cli, argv)

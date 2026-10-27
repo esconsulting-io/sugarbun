@@ -31,6 +31,8 @@ HOST is a hostname or an IP literal; a bare HOST means port 443, HOST:PORT that 
 
 Limits:
   --memory-mb=N   (default 128)   --cpu=N (default 1)   --timeout-s=SECONDS (default 30)
+  --max-stdout-bytes=N   a result larger than this fails the run (exit 4); default 1048576
+  --max-stderr-bytes=N   keep at most this much of the tool's stderr; default 1048576
 
 Other:
   --args=JSON     the single argument passed to the default export
@@ -98,6 +100,8 @@ struct Parsed {
     grants: Grants,
     limits: Limits,
     args: Option<String>,
+    max_stdout: Option<usize>,
+    max_stderr: Option<usize>,
     output: Option<String>,
 }
 
@@ -172,6 +176,22 @@ fn parse(argv: &[String], allow_grants: bool) -> Result<Parsed, Error> {
                         usage("--memory-mb must be a whole number of MiB, at least 16".into())
                     })?;
             }
+            "--max-stdout-bytes" | "--max-stderr-bytes" if allow_grants => {
+                let n: usize = value(flag)?
+                    .parse()
+                    .ok()
+                    .filter(|n: &usize| *n >= 16)
+                    .ok_or_else(|| {
+                        usage(format!(
+                            "{flag} must be a whole number of bytes, at least 16"
+                        ))
+                    })?;
+                if flag == "--max-stdout-bytes" {
+                    p.max_stdout = Some(n);
+                } else {
+                    p.max_stderr = Some(n);
+                }
+            }
             "--cpu" if allow_grants => {
                 p.limits.cpus = value("--cpu")?
                     .parse()
@@ -196,6 +216,15 @@ fn parse(argv: &[String], allow_grants: bool) -> Result<Parsed, Error> {
         }
     }
     Ok(p)
+}
+
+fn run_config(p: &Parsed) -> RunConfig {
+    let d = RunConfig::default();
+    RunConfig {
+        max_stdout_bytes: p.max_stdout.unwrap_or(d.max_stdout_bytes),
+        max_stderr_bytes: p.max_stderr.unwrap_or(d.max_stderr_bytes),
+        ..d
+    }
 }
 
 fn one_positional(p: &Parsed, what: &str) -> Result<String, Error> {
@@ -239,7 +268,7 @@ fn real_main(argv: Vec<String>) -> Result<ExitCode, Error> {
                 &p.grants,
                 &p.limits,
                 p.args.as_deref(),
-                &RunConfig::default(),
+                &run_config(&p),
             )?;
             print_result(&out.value_json)
         }
@@ -249,7 +278,7 @@ fn real_main(argv: Vec<String>) -> Result<ExitCode, Error> {
                 return Err(Error::Usage("--args does not apply to eval".into()));
             }
             let code = one_positional(&p, "expression")?;
-            let out = sugarbun::eval(&code, &p.grants, &p.limits, &RunConfig::default())?;
+            let out = sugarbun::eval(&code, &p.grants, &p.limits, &run_config(&p))?;
             print_result(&out.value_json)
         }
         "bundle" => {
