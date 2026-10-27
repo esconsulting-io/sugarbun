@@ -131,7 +131,7 @@ sugarbun run digest.ts
 
 ## An npm package
 
-Tools ship a normal `package.json`, and usually a lockfile. No `npm:` specifiers, no `jsr:`, no URL imports. **sugarbun never installs packages and never runs npm.** You install the dependencies yourself, next to the entry file, and sugarbun bundles from that `node_modules`:
+Tools ship a normal `package.json`, and usually a lockfile. No `npm:` specifiers, no `jsr:`, no URL imports. **sugarbun never installs packages and never runs npm.** You install the dependencies yourself, next to `package.json`, and sugarbun bundles from that `node_modules`:
 
 ```bash
 npm ci --ignore-scripts      # or your package manager; sugarbun does not do this step
@@ -163,7 +163,7 @@ export default function () {
 sugarbun run tool.ts
 ```
 
-The bundler reads only inside the entry file's own directory (the project root), so keep `tool.ts` next to `package.json` and `node_modules`. sugarbun never looks in a parent directory, and refuses `/` or `$HOME` as the root. It reads only `.ts`, `.tsx`, `.js`, `.mjs`, `.cjs`, and `.json`. Anything outside the root fails the bundle with an error naming the import, the importing file, and the resolved path. That covers an absolute path, a `../` path, and a symlink. So does any other file type, such as `.txt`, `.env`, or `.pem`. Reading a file at run time is `sugarbun.readText` with `--allow-read`.
+The bundler reads only inside the project root: the nearest directory at or above the entry that has a `package.json`. So `src/tool.ts` can import `../lib/util.ts` and packages from `../node_modules`. The search stops before `$HOME` and `/`, which are never the root. With no `package.json` below them, the root is the entry's own directory, and an entry directly in `$HOME` or `/` is refused. It reads only `.ts`, `.tsx`, `.js`, `.mjs`, `.cjs`, and `.json`. Anything outside the root fails the bundle with an error naming the import, the importing file, and the resolved path. That covers an absolute path, a `../` path, and a symlink. So does any other file type, such as `.txt`, `.env`, or `.pem`. Reading a file at run time is `sugarbun.readText` with `--allow-read`.
 
 If `my-tool-lib` imports `node:fs`, or touches an unbound `process`, the run stops before the worker starts and names the package and the file. A pure JavaScript package works. A package that wants Node doesn't. A tool that needs `Buffer` or `EventEmitter` installs the `buffer` or `events` npm package and imports it: a bare builtin name is bundled when a package of that name is installed. `node:` specifiers always fail.
 
