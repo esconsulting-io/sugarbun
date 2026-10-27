@@ -48,7 +48,7 @@ The parent is the process that connects. For each request, including each redire
 1. Parse the URL. Require `https`.
 2. Compare the host and the port to the allowlist. Exact match. No wildcards. A bare host in `--allow-net` means port 443; `host:port` grants that port. An IP literal matches only when that exact address is listed.
 3. Resolve and connect only if the address is not loopback, link-local, a private range, CGNAT, or a cloud metadata address. The same rule applies to a listed IP literal. `--allow-private-net` relaxes it for a lab. The connection goes only to an address that passed, so a second DNS answer cannot swap in a private one.
-4. Cap redirects (five), and cap the request body and the response body (1 MiB each). Refuse an oversize frame before reading it.
+4. Cap redirects (five), and cap the request body and the response body (1 MiB each by default; `--max-body-mb` raises both, up to 1024). Refuse an oversize frame before reading it.
 5. Stop when the run's deadline hits, even if the peer is slow, or when the guest aborts the request (`AbortSignal`). The parent shuts the connection down; it does not leave the request running. Closing the channel aborts every request. The killed worker is not around to read a late response.
 
 Trust roots are the Mozilla set built into the binary. `--ca-cert=PATH` (repeatable) adds PEM certificates to that set for a private CA. It never replaces it. Proxy environment variables are ignored, so a proxy cannot route around the address checks.

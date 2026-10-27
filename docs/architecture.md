@@ -96,6 +96,7 @@ pub struct Limits {
     pub memory_mb: u64,
     pub cpus: u32,
     pub timeout: Duration,
+    pub max_body_mb: u64, // each fetch request and response body
 }
 
 pub struct RunOutput {
@@ -182,7 +183,7 @@ One worker, one script. Parallel tools are parallel processes.
 
 ### `sugarbun-ffi`
 
-A C header for `bundle`, `run`, and `eval`. The real header is `crates/sugarbun-ffi/include/sugarbun.h` (ABI version 1). Original sketch:
+A C header for `bundle`, `run`, and `eval`. The real header is `crates/sugarbun-ffi/include/sugarbun.h` (ABI version 3). Original sketch:
 
 ```c
 typedef struct sugarbun_engine sugarbun_engine;
@@ -297,7 +298,7 @@ fetch()                         read a frame
 **Proposal** for the channel and the messages. Questions 51 and 52 hold the two choices that are still open. The rest of this shape is the recommendation those questions assume.
 
 - **Channel.** A socketpair created before the fork. The worker inherits one end. stdout is still the JSON return value. stderr is still logs. The worker's environment stays empty, so the channel is a fixed inherited descriptor rather than a path passed in an environment variable. Two pipes are the alternative if a socketpair is awkward on one of the targets.
-- **Framing.** A 4-byte big-endian length, then that many bytes. The parent rejects an oversize length before it reads the body. The cap is the 1 MiB body limit plus a small header budget. Newline-delimited JSON is the alternative, and it makes raw bodies awkward.
+- **Framing.** A 4-byte big-endian length, then that many bytes. The parent rejects an oversize length before it reads the body. The cap is the body limit (1 MiB by default, `--max-body-mb`) plus a small header budget. Newline-delimited JSON is the alternative, and it makes raw bodies awkward.
 - **Request.** An id, the method, the URL, the headers, and the body. The id exists so more than one `fetch` can be waiting.
 - **Response.** The same id, the status, the headers, and the body, or an error string. The parent follows redirects and rechecks each one, so the worker does not see the hops. One frame for the whole response fits under the body cap. Chunked streaming is the alternative, using the same id, if the cap later grows past what the parent should buffer.
 - **In flight.** At most 8 requests at once. Another `fetch` fails until one of them finishes. The cap is there so a guest cannot pile unbounded work on the parent.
