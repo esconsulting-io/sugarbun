@@ -15,6 +15,9 @@
 //! cookies are stored. Proxy environment variables are ignored.
 
 use std::io;
+use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 use ureq::unversioned::resolver::{DefaultResolver, ResolvedSocketAddrs, Resolver};
@@ -25,6 +28,11 @@ use crate::protocol::MAX_BODY;
 
 pub const MAX_REDIRECTS: usize = 5;
 pub const ALLOWED_METHODS: &[&str] = &["GET", "POST", "PUT", "PATCH", "DELETE"];
+
+/// DNS resolution and TCP connect each get this long; a TLS handshake uses
+/// the connect budget. Small enough that a blackholed host cannot keep a
+/// parent thread alive to the run deadline.
+pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Request headers the guest may not set. The parent owns the connection.
 const STRIPPED_HEADERS: &[&str] = &[
@@ -55,27 +63,67 @@ pub struct FetchResponse {
 struct GuardResolver {
     inner: DefaultResolver,
     allow_private: bool,
+    /// DNS helper threads still running for this request. `getaddrinfo`
+    /// cannot be interrupted, so the caller keeps the request's slot until
+    /// this drops to zero.
+    helpers: Arc<AtomicUsize>,
+}
+
+/// Resolve on a helper thread with a hard timeout. The helper is counted in
+/// `helpers` until it exits, even after the caller has given up on it.
+fn lookup(host: &str, port: u16, helpers: &Arc<AtomicUsize>) -> io::Result<Vec<SocketAddr>> {
+    let bare = host.trim_start_matches('[').trim_end_matches(']');
+    if let Ok(ip) = bare.parse::<IpAddr>() {
+        return Ok(vec![SocketAddr::new(ip, port)]);
+    }
+    let (tx, rx) = mpsc::channel();
+    let name = bare.to_string();
+    helpers.fetch_add(1, Ordering::SeqCst);
+    let h = helpers.clone();
+    std::thread::spawn(move || {
+        let r = (name.as_str(), port)
+            .to_socket_addrs()
+            .map(|a| a.collect::<Vec<_>>());
+        let _ = tx.send(r);
+        h.fetch_sub(1, Ordering::SeqCst);
+    });
+    match rx.recv_timeout(CONNECT_TIMEOUT) {
+        Ok(r) => r,
+        Err(_) => Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            format!(
+                "DNS lookup of {bare} took longer than {}s",
+                CONNECT_TIMEOUT.as_secs()
+            ),
+        )),
+    }
 }
 
 impl Resolver for GuardResolver {
     fn resolve(
         &self,
         uri: &ureq::http::Uri,
-        config: &ureq::config::Config,
-        timeout: NextTimeout,
+        _config: &ureq::config::Config,
+        _timeout: NextTimeout,
     ) -> Result<ResolvedSocketAddrs, ureq::Error> {
-        let addrs = self.inner.resolve(uri, config, timeout)?;
-        if self.allow_private {
-            return Ok(addrs);
-        }
+        let host = uri.host().ok_or(ureq::Error::HostNotFound)?;
+        let port = uri.port_u16().unwrap_or(443);
+        let addrs = lookup(host, port, &self.helpers).map_err(ureq::Error::Io)?;
         let mut kept = self.inner.empty();
         let mut refused = None;
-        for a in addrs.iter() {
+        for a in addrs.iter().take(16) {
+            if self.allow_private {
+                kept.push(*a);
+                continue;
+            }
             if is_forbidden_ip(a.ip()) {
                 refused = Some(a.ip());
             } else {
                 kept.push(*a);
             }
+        }
+        if kept.is_empty() && refused.is_none() {
+            return Err(ureq::Error::HostNotFound);
         }
         if kept.is_empty() {
             let ip = refused.map(|i| i.to_string()).unwrap_or_default();
@@ -131,6 +179,13 @@ impl Client {
             .http_status_as_error(false)
             .proxy(None)
             .max_idle_connections(0)
+            // Hard timeouts, well under any run deadline, so a blackholed
+            // host cannot pin a parent thread until the run's deadline. The
+            // connect budget covers the TCP connect and the TLS handshake;
+            // DNS has its own (see `GuardResolver`). Waiting for a slow
+            // answer after that is bounded by the run deadline, and an abort
+            // or the worker exiting interrupts it.
+            .timeout_connect(Some(CONNECT_TIMEOUT))
             .user_agent(format!("sugarbun/{}", crate::VERSION))
             .tls_config(tls.build())
             .build();
@@ -140,15 +195,20 @@ impl Client {
         })
     }
 
-    pub fn agent(&self) -> ureq::Agent {
-        ureq::Agent::with_parts(
+    /// A fresh agent for one request, and the count of DNS helper threads
+    /// it has running (see [`GuardResolver`]).
+    pub fn agent(&self) -> (ureq::Agent, Arc<AtomicUsize>) {
+        let helpers = Arc::new(AtomicUsize::new(0));
+        let agent = ureq::Agent::with_parts(
             self.config.clone(),
             DefaultConnector::default(),
             GuardResolver {
                 inner: DefaultResolver::default(),
                 allow_private: self.allow_private,
+                helpers: helpers.clone(),
             },
-        )
+        );
+        (agent, helpers)
     }
 }
 
@@ -298,6 +358,10 @@ fn describe(e: ureq::Error) -> String {
         return format!("denied: {}", &s[i + "SUGARBUN_BLOCKED: ".len()..]);
     }
     match e {
+        ureq::Error::Timeout(ureq::Timeout::Connect | ureq::Timeout::Resolve) => format!(
+            "connect timed out after {}s (TCP connect and TLS handshake)",
+            CONNECT_TIMEOUT.as_secs()
+        ),
         ureq::Error::Timeout(_) => "the run's deadline passed".into(),
         ureq::Error::BodyExceedsLimit(_) => format!("body is over the {MAX_BODY}-byte cap"),
         _ => s,
@@ -377,7 +441,7 @@ mod tests {
     #[test]
     fn methods_and_body_cap_refused_before_network() {
         let g = grants(&["api.example.com"]);
-        let a = Client::new(&g).unwrap().agent();
+        let a = Client::new(&g).unwrap().agent().0;
         let far = Instant::now() + Duration::from_secs(5);
         let e = perform(
             &a,
@@ -417,7 +481,7 @@ mod tests {
     #[test]
     fn localhost_is_blocked_without_lab_flag() {
         let g = grants(&["localhost:1"]);
-        let a = Client::new(&g).unwrap().agent();
+        let a = Client::new(&g).unwrap().agent().0;
         let e = perform(
             &a,
             &g,

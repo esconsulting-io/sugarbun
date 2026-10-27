@@ -29,7 +29,8 @@ use std::time::{Duration, Instant};
 use crate::permissions::{Grants, Limits};
 use crate::prepare::Diagnostic;
 use crate::protocol::{
-    self, FrameError, Init, MAX_IN_FLIGHT, MAX_WORKER_FRAME, Mode, ParentMsg, WORKER_FD, WorkerMsg,
+    self, FrameError, Init, MAX_FETCHES_PER_RUN, MAX_IN_FLIGHT, MAX_WORKER_FRAME, Mode, ParentMsg,
+    WORKER_FD, WorkerMsg,
 };
 use crate::{Error, LimitKind, Result, net, worker};
 
@@ -489,7 +490,74 @@ fn watch_memory(pid: libc::pid_t, cap: u64, exceeded: &AtomicBool, done: &Atomic
     }
 }
 
+/// The parent's fetch threads for one run.
+///
+/// A slot is taken when a request's thread starts and given back only when
+/// that thread has exited (after it has written its answer and its DNS
+/// helper, if any, is gone). Aborting a request shuts its connection down
+/// but does not free the slot, so fetch-and-abort churn cannot grow the
+/// parent's threads past [`MAX_IN_FLIGHT`].
+#[derive(Default)]
+struct InFlight {
+    slots: HashMap<u32, Slot>,
+    started: usize,
+}
+
+struct Slot {
+    agent: ureq::Agent,
+    aborted: bool,
+}
+
+/// What the parent does with a `Fetch` frame.
+enum Admit {
+    Start(ureq::Agent, Arc<std::sync::atomic::AtomicUsize>),
+    Refuse(String),
+    /// A worker reusing a live id is broken or hostile.
+    Hostile,
+}
+
+impl InFlight {
+    fn admit(&mut self, id: u32, client: &net::Client) -> Admit {
+        if self.slots.contains_key(&id) {
+            return Admit::Hostile;
+        }
+        if self.slots.len() >= MAX_IN_FLIGHT {
+            return Admit::Refuse(format!(
+                "at most {MAX_IN_FLIGHT} fetch calls may be in flight"
+            ));
+        }
+        if self.started >= MAX_FETCHES_PER_RUN {
+            return Admit::Refuse(format!("at most {MAX_FETCHES_PER_RUN} fetch calls per run"));
+        }
+        let (agent, helpers) = client.agent();
+        self.started += 1;
+        self.slots.insert(
+            id,
+            Slot {
+                agent: agent.clone(),
+                aborted: false,
+            },
+        );
+        Admit::Start(agent, helpers)
+    }
+
+    fn abort(&mut self, id: u32) {
+        if let Some(slot) = self.slots.get_mut(&id) {
+            slot.aborted = true;
+            slot.agent.clone().shutdown();
+        }
+    }
+
+    fn abort_all(&mut self) {
+        for slot in self.slots.values_mut() {
+            slot.aborted = true;
+            slot.agent.clone().shutdown();
+        }
+    }
+}
+
 /// Send the script, then answer `fetch` frames until the worker goes away.
+/// Every request thread has exited by the time this returns.
 fn serve(sock: UnixStream, init: Init, grants: Grants, client: net::Client, deadline: Instant) {
     let Ok(write_half) = sock.try_clone() else {
         return;
@@ -500,25 +568,14 @@ fn serve(sock: UnixStream, init: Init, grants: Grants, client: net::Client, dead
     }
     drop(init);
     let mut reader = sock;
-    // In-flight requests by id. Removing an entry and shutting its agent
-    // down is how a request is aborted; the request thread then answers
-    // nothing because its entry is gone.
-    let live: Arc<Mutex<HashMap<u32, ureq::Agent>>> = Arc::new(Mutex::new(HashMap::new()));
-    let abort_all = |live: &Mutex<HashMap<u32, ureq::Agent>>| {
-        for (_, agent) in live.lock().unwrap().drain() {
-            agent.shutdown();
-        }
-    };
+    let inflight = Arc::new(Mutex::new(InFlight::default()));
+    let mut threads = Vec::new();
     let grants = Arc::new(grants);
     loop {
         let frame: std::result::Result<Option<(WorkerMsg, Vec<u8>)>, FrameError> =
             protocol::read_frame(&mut reader, MAX_WORKER_FRAME);
         match frame {
-            Ok(Some((WorkerMsg::Abort { id }, _))) => {
-                if let Some(agent) = live.lock().unwrap().remove(&id) {
-                    agent.shutdown();
-                }
-            }
+            Ok(Some((WorkerMsg::Abort { id }, _))) => inflight.lock().unwrap().abort(id),
             Ok(Some((
                 WorkerMsg::Fetch {
                     id,
@@ -528,65 +585,79 @@ fn serve(sock: UnixStream, init: Init, grants: Grants, client: net::Client, dead
                 },
                 body,
             ))) => {
-                let agent = client.agent();
-                {
-                    let mut l = live.lock().unwrap();
-                    if l.len() >= MAX_IN_FLIGHT {
-                        drop(l);
-                        let msg = ParentMsg::Error {
-                            id,
-                            message: format!(
-                                "at most {MAX_IN_FLIGHT} fetch calls may be in flight"
-                            ),
-                        };
+                let admitted = inflight.lock().unwrap().admit(id, &client);
+                let (agent, helpers) = match admitted {
+                    Admit::Start(a, h) => (a, h),
+                    Admit::Refuse(message) => {
+                        let msg = ParentMsg::Error { id, message };
                         let _ = protocol::write_frame(&mut *writer.lock().unwrap(), &msg, &[]);
                         continue;
                     }
-                    l.insert(id, agent.clone());
-                }
-                let (writer, live, grants) = (writer.clone(), live.clone(), grants.clone());
-                thread::spawn(move || {
+                    Admit::Hostile => {
+                        let _ = reader.shutdown(std::net::Shutdown::Both);
+                        break;
+                    }
+                };
+                let (writer, inflight, grants) = (writer.clone(), inflight.clone(), grants.clone());
+                threads.push(thread::spawn(move || {
                     let res =
                         net::perform(&agent, &grants, &method, &url, &headers, body, deadline);
-                    // Aborted (or the worker is gone): no answer.
-                    if live.lock().unwrap().remove(&id).is_none() {
-                        return;
-                    }
+                    let aborted = inflight
+                        .lock()
+                        .unwrap()
+                        .slots
+                        .get(&id)
+                        .is_none_or(|s| s.aborted);
                     // Past the deadline the worker is about to be killed. An
                     // answer now would only let it finish a run that is over.
-                    if Instant::now() >= deadline {
-                        return;
+                    if Instant::now() < deadline {
+                        let mut w = writer.lock().unwrap();
+                        let _ = match (aborted, res) {
+                            (true, _) => {
+                                protocol::write_frame(&mut *w, &ParentMsg::Aborted { id }, &[])
+                            }
+                            (false, Ok(r)) => protocol::write_frame(
+                                &mut *w,
+                                &ParentMsg::Response {
+                                    id,
+                                    status: r.status,
+                                    status_text: r.status_text,
+                                    url: r.url,
+                                    redirected: r.redirected,
+                                    headers: r.headers,
+                                },
+                                &r.body,
+                            ),
+                            (false, Err(message)) => protocol::write_frame(
+                                &mut *w,
+                                &ParentMsg::Error { id, message },
+                                &[],
+                            ),
+                        };
                     }
-                    let mut w = writer.lock().unwrap();
-                    let _ = match res {
-                        Ok(r) => protocol::write_frame(
-                            &mut *w,
-                            &ParentMsg::Response {
-                                id,
-                                status: r.status,
-                                status_text: r.status_text,
-                                url: r.url,
-                                redirected: r.redirected,
-                                headers: r.headers,
-                            },
-                            &r.body,
-                        ),
-                        Err(message) => {
-                            protocol::write_frame(&mut *w, &ParentMsg::Error { id, message }, &[])
-                        }
-                    };
-                });
+                    // A DNS lookup that timed out is still running on its
+                    // helper thread; the slot stays taken until it is gone.
+                    while helpers.load(std::sync::atomic::Ordering::SeqCst) > 0 {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    inflight.lock().unwrap().slots.remove(&id);
+                }));
+                // Reap finished threads so the list stays short on long runs.
+                threads.retain(|t: &thread::JoinHandle<()>| !t.is_finished());
             }
-            Ok(None) | Err(FrameError::Io(_)) => {
-                abort_all(&live);
-                return;
-            }
+            Ok(None) | Err(FrameError::Io(_)) => break,
             Err(FrameError::TooLarge(_) | FrameError::Malformed(_)) => {
                 // Hostile or broken input. Stop serving this worker.
-                abort_all(&live);
                 let _ = reader.shutdown(std::net::Shutdown::Both);
-                return;
+                break;
             }
         }
+    }
+    // The worker is gone (or hostile): stop every request, then wait for the
+    // threads. Shutdown interrupts a connected socket at once; a connect or
+    // DNS lookup in progress ends within CONNECT_TIMEOUT.
+    inflight.lock().unwrap().abort_all();
+    for t in threads {
+        let _ = t.join();
     }
 }

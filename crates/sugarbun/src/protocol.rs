@@ -24,8 +24,13 @@ pub const HEADER_BUDGET: usize = 64 * 1024;
 /// The largest frame the parent will read from the worker.
 pub const MAX_WORKER_FRAME: usize = MAX_BODY + HEADER_BUDGET;
 
-/// At most this many `fetch` calls may be waiting on the parent.
+/// At most this many `fetch` calls may be waiting on the parent. A slot is
+/// held until the parent's thread for that request has exited, so aborting
+/// a request does not free its slot early.
 pub const MAX_IN_FLIGHT: usize = 8;
+
+/// At most this many `fetch` calls in one run, in total.
+pub const MAX_FETCHES_PER_RUN: usize = 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -79,6 +84,11 @@ pub enum ParentMsg {
     Error {
         id: u32,
         message: String,
+    },
+    /// An aborted request's parent thread has finished. The worker already
+    /// rejected the promise; this only releases the worker's slot.
+    Aborted {
+        id: u32,
     },
 }
 
