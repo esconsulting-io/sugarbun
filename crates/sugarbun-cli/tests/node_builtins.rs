@@ -205,7 +205,7 @@ fn npm_package_importing_node_fs_names_package_and_file() {
     let r = sugarbun(&["run", "tool.ts"], &fixture("npm-fs"), &[]);
     r.fails_with(
         3,
-        "vendor/fs-lib/index.js:1  error  package \"fs-lib\" imports node:fs",
+        "node_modules/fs-lib/index.js:1  error  package \"fs-lib\" imports node:fs",
     );
     assert!(r.stderr.contains("import fs from \"node:fs\";"));
 }
@@ -219,7 +219,7 @@ fn npm_cjs_package_requiring_crypto() {
 #[test]
 fn npm_package_touching_process_fails_layer2() {
     let r = sugarbun(&["check", "tool.ts"], &fixture("npm-process"), &[]);
-    r.fails_with(3, "vendor/proc-lib/index.js");
+    r.fails_with(3, "node_modules/proc-lib/index.js");
     assert!(r.stderr.contains("unbound Node global \"process\""));
 }
 
@@ -228,18 +228,19 @@ fn npm_guarded_package_warns() {
     let r = sugarbun(&["run", "tool.ts"], &fixture("npm-guarded"), &[]);
     assert_eq!(r.ok(), "\"not node\"");
     assert!(
-        r.stderr.contains("vendor/iso-lib/index.js:2  warning"),
+        r.stderr
+            .contains("node_modules/iso-lib/index.js:2  warning"),
         "{}",
         r.stderr
     );
 }
 
 #[test]
-fn package_json_without_lockfile_fails() {
+fn package_json_without_dependencies_needs_no_node_modules() {
     let t = Tool::new();
     t.file("package.json", r#"{"name":"nolock","private":true}"#);
     t.file("tool.ts", "export default () => 1");
-    t.run(&["run", "tool.ts"]).fails_with(3, "no lockfile");
+    assert_eq!(t.run(&["run", "tool.ts"]).ok(), "1");
 }
 
 #[test]
@@ -264,12 +265,7 @@ fn check_writes_nothing() {
 
 #[test]
 fn bundle_then_run_without_node_modules() {
-    let src = fixture("npm-ok");
-    let t = Tool::new();
-    for f in ["package.json", "package-lock.json", "tool.ts"] {
-        std::fs::copy(src.join(f), t.path().join(f)).unwrap();
-    }
-    copy_dir(&src.join("vendor"), &t.path().join("vendor"));
+    let t = fixture_copy("npm-ok");
     let b = t.run(&["bundle", "tool.ts", "-o", "tool.sugar"]);
     let printed = b.ok().split_whitespace().next().unwrap().to_string();
     let bytes = std::fs::read(t.path().join("tool.sugar")).unwrap();
@@ -292,14 +288,9 @@ fn bundle_then_run_without_node_modules() {
     );
 
     std::fs::remove_dir_all(t.path().join("node_modules")).unwrap();
-    std::fs::remove_dir_all(t.path().join("vendor")).unwrap();
-    std::fs::remove_file(t.path().join("package-lock.json")).unwrap();
+    std::fs::remove_file(t.path().join("package.json")).unwrap();
     let r = t.run(&["run", "tool.sugar"]);
     assert_eq!(r.ok(), "\"hello-sugarbun\"");
-    assert!(
-        !t.path().join("node_modules").exists(),
-        "a .sugar run must not install"
-    );
 }
 
 fn copy_dir(from: &std::path::Path, to: &std::path::Path) {
@@ -314,15 +305,12 @@ fn copy_dir(from: &std::path::Path, to: &std::path::Path) {
     }
 }
 
-/// Copy a fixture into a temp dir so `npm ci` never writes into the repo.
-fn fixture_copy(name: &str) -> Tool {
+/// Copy a fixture (with its installed node_modules) into a temp dir.
+pub fn fixture_copy(name: &str) -> Tool {
     let t = Tool::new();
     let src = fixture(name);
     for e in std::fs::read_dir(&src).unwrap().flatten() {
         let p = e.path();
-        if e.file_name() == "node_modules" {
-            continue;
-        }
         if p.is_dir() {
             copy_dir(&p, &t.path().join(e.file_name()));
         } else {
@@ -330,20 +318,6 @@ fn fixture_copy(name: &str) -> Tool {
         }
     }
     t
-}
-
-#[test]
-fn npm_ci_never_runs_install_scripts() {
-    let t = fixture_copy("npm-scripts");
-    let r = t.run(&["run", "tool.ts"]);
-    assert_eq!(r.ok(), "\"no scripts ran\"");
-    assert!(t.path().join("node_modules/scripty").exists(), "npm ci ran");
-    for marker in ["ran-preinstall", "ran-postinstall", "ran-dep-install"] {
-        assert!(
-            !t.path().join(marker).exists(),
-            "{marker}: an install script ran"
-        );
-    }
 }
 
 #[test]

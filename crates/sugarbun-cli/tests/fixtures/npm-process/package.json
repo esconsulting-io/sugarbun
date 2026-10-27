@@ -1,1 +1,7 @@
-{ "name": "proc-tool", "private": true, "dependencies": { "proc-lib": "file:./vendor/proc-lib" } }
+{
+  "name": "proc-tool",
+  "private": true,
+  "dependencies": {
+    "proc-lib": "1.0.0"
+  }
+}

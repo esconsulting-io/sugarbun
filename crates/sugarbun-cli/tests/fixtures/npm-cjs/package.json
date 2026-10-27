@@ -1,1 +1,7 @@
-{ "name": "cjs-tool", "private": true, "dependencies": { "cjs-lib": "file:./vendor/cjs-lib" } }
+{
+  "name": "cjs-tool",
+  "private": true,
+  "dependencies": {
+    "cjs-lib": "1.0.0"
+  }
+}

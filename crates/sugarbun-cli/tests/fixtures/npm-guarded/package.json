@@ -1,1 +1,7 @@
-{ "name": "iso-tool", "private": true, "dependencies": { "iso-lib": "file:./vendor/iso-lib" } }
+{
+  "name": "iso-tool",
+  "private": true,
+  "dependencies": {
+    "iso-lib": "1.0.0"
+  }
+}
