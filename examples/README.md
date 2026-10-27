@@ -1,6 +1,6 @@
 # Examples
 
-Each example is a sugarbun tool: a module whose default export is a function. Examples that need npm packages share a directory with one `package.json` and one `package-lock.json`.
+Most examples are sugarbun tools: a module whose default export is a function. Examples that need npm packages share a directory with one `package.json` and one `package-lock.json`. Python examples that call sugarbun from a host program get a directory of their own with a `pyproject.toml` for uv.
 
 SugarBun never runs npm. Run `npm ci --ignore-scripts` in the example's directory yourself before you run or bundle it. sugarbun bundles from the `node_modules` you installed, and it reads only inside the example's project root, which is the nearest `package.json` directory (`examples/agents/` for the JavaScript examples). Every lockfile here lists only registry tarballs with integrity hashes, which is all sugarbun accepts.
 
@@ -9,6 +9,7 @@ Commands below run from the repository root, with a built `sugarbun` on `PATH` (
 | Example | What it shows | Grants |
 | --- | --- | --- |
 | [`agents/vercel-ai-sdk.ts`](agents/vercel-ai-sdk.ts) | The Vercel AI SDK (`ai` v6) against OpenRouter: `generateText` with a tool call, `generateObject`, and `streamText` | `--allow-net=openrouter.ai --allow-env=OPENROUTER_API_TOKEN` |
+| [`agents/pydantic-ai-codemode/`](agents/pydantic-ai-codemode/README.md) | A Python pydantic-ai agent in code mode: the model writes one JavaScript program against the Star Wars API, and sugarbun runs it through the async Python API | the program gets only `allow_net=["swapi.dev"]`, 30 s, 128 MiB |
 
 ## agents/vercel-ai-sdk.ts
 
@@ -26,7 +27,7 @@ Pick a mode, a prompt, or a model with `--args`:
 ```bash
 sugarbun run --allow-net=openrouter.ai --allow-env=OPENROUTER_API_TOKEN examples/agents/vercel-ai-sdk.ts --args='{"mode":"object"}'
 sugarbun run --allow-net=openrouter.ai --allow-env=OPENROUTER_API_TOKEN examples/agents/vercel-ai-sdk.ts --args='{"mode":"stream","prompt":"Name three rivers."}'
-sugarbun run --allow-net=openrouter.ai --allow-env=OPENROUTER_API_TOKEN examples/agents/vercel-ai-sdk.ts --args='{"model":"google/gemini-2.0-flash-001"}'
+sugarbun run --allow-net=openrouter.ai --allow-env=OPENROUTER_API_TOKEN examples/agents/vercel-ai-sdk.ts --args='{"model":"google/gemini-2.5-flash"}'
 ```
 
 | `mode` | Calls | Returns |
@@ -55,4 +56,5 @@ The bundle reports two warnings, and both are expected:
 2. Pin exact versions in `package.json` and commit the `package-lock.json` that `npm install --ignore-scripts` writes. Do not commit `node_modules`.
 3. Read secrets with `sugarbun.env.get`, never from a file in the repository, and name the grant in the header comment and in the table above.
 4. Add a row to the table and a section with the exact `npm ci` and `sugarbun run` commands.
-5. Add a test in `crates/sugarbun-cli/tests/` that at least bundles the example, so CI notices when a dependency starts touching a Node built-in. A test that needs a secret must skip when the secret is missing.
+5. Add a test that at least bundles or runs the example, so CI notices when a dependency starts touching a Node built-in. JavaScript examples get one in `crates/sugarbun-cli/tests/`. A Python example keeps its own `tests/`, and `scripts/ci.sh` runs them. A test that needs a secret or the network must skip when it is missing.
+6. A Python example depends on `sugarbun` through `[tool.uv.sources]` with a path to `bindings/python`, and commits its `uv.lock`.
