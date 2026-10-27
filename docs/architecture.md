@@ -44,7 +44,38 @@ Bundling is not inside the guest. It needs the source tree. That is the opposite
 
 There is no in-process evaluation. `eval`, Python's `Context`, and C `sugarbun_eval` go through the same supervisor and worker as `run`. [Security](security.md) explains why the OS limits cannot move in-process with a Python host.
 
-There is no daemon in this layout. A warm process that evaluated each tool in-process would share the fate of every tool. A daemon that spawned a worker per tool would be the CLI with extra steps.
+There is no daemon in this layout. A warm process that evaluated each tool in-process would share the fate of every tool. A daemon that spawned a worker per tool would be the CLI with extra steps. What does exist is a warm worker: one worker process kept for one bundle, with a fresh global context per call, which a host pools however it likes (below).
+
+## Toolkits and warm workers
+
+A toolkit is one module whose exported functions are tools, in AgentFlow's JSDoc format. Luke's decisions of 2026-10-27 are in [decisions](decisions.md#toolkits-and-warm-workers).
+
+```
+sugarbun inspect tools.ts           oxc parse, nothing runs
+  -> {"tools": [ToolPreview...], "diagnostics": [{severity, message, line, column}...]}
+
+sugarbun bundle tools.ts --toolkit -o tools.sugar     (or: bundle - --toolkit < source)
+  inspect first, errors fail the bundle
+  resolve hook: only ./ ../ @agentflow/sandbox
+  wrap: the script returns every named export, not just default
+  .sugar gains "toolkit": {"tools": [...]}
+
+sugarbun run tools.sugar --export get_forecast --args '{"latitude": 59.9, "longitude": 10.7}'
+  parent: named args -> positional, by param_names; net grant = @allowNet (∩ --allow-net)
+  worker: prelude calls mod[export](...args)
+
+sugarbun serve        one warm worker
+  parent                               worker (same leaf, group, empty env, fd 3)
+  Init {mode: warm}             ->
+  Load {hash} + code            ->     bind to hash (refuse any other)
+                                <-     Loaded
+  Call {export, args, grants}   ->     new JSC context, prelude, bundle, call
+  fetch frames, this call's grants <-> 
+                                <-     Result {status} + value + captured stderr
+  deadline passed / crash / OOM:  SIGKILL the group, reap, worker gone
+```
+
+The pieces live in `crates/sugarbun/src/toolkit/` (the inspector, argument mapping, the net-grant intersection), `warm.rs` (`WarmWorker`: spawn, load, call, close), `worker/mod.rs` (the warm loop and `evaluate`, shared with one-shot runs), and `supervisor.rs` (`worker_command` and `FetchServer`, shared by both). `sugarbun serve` is a thin JSON-lines front end over `WarmWorker`; the Python `Worker` drives it, and the C ABI wraps `WarmWorker` directly. A warm worker is spawned from a thread that waits for it to exit, because `PR_SET_PDEATHSIG` fires when the forking thread exits.
 
 A host such as AgentFlow may store the `.sugar` file, hash it, and decide who may submit it. sugarbun returns a content hash from `bundle` and then runs the path it was given. It does not lock or compare that hash. The integration note is in [decisions](decisions.md).
 
@@ -52,10 +83,10 @@ A host such as AgentFlow may store the `.sugar` file, hash it, and decide who ma
 
 ```
 crates/sugarbun-sys     FFI only. Unsafe lives here.
-crates/sugarbun         Safe Rust engine. No CLI parsing.
+crates/sugarbun         Safe Rust engine. No CLI parsing. Toolkit inspection, warm workers.
 crates/sugarbun-cli     Binary. Supervisor, worker, flags. stdout is the JSON return value.
 crates/sugarbun-ffi     C ABI over the engine. cbindgen header.
-bindings/python         PyO3 + maturin over the CLI: run, eval, bundle, and asyncio forms.
+bindings/python         PyO3 + maturin over the CLI: run, eval, bundle, inspect, Worker, and asyncio forms.
 ```
 
 Dependency direction:

@@ -237,6 +237,61 @@ results = await asyncio.gather(*(actx.eval(f"{i} * 2") for i in range(10)))
 result = await sugarbun.run_async("lookup.ts", allow_net=["api.example.com"])
 ```
 
+## Toolkits
+
+A toolkit is a module whose exported functions are tools, written the way AgentFlow writes them: a JSDoc block for the metadata, TypeScript types for the arguments. Only `export function` declarations are tools.
+
+```ts
+/**
+ * Daily high and low for a location.
+ * @param latitude Latitude in degrees
+ * @param days How many days
+ * @allowNet api.open-meteo.com
+ */
+export async function get_forecast(latitude: number, longitude: number, days?: integer) { ... }
+```
+
+`inspect` lists the tools without running anything, and reports problems as structured diagnostics (exit 3 when one is an error):
+
+```bash
+sugarbun inspect examples/toolkits/weather/weather.ts
+```
+
+```json
+{"tools":[{"export_name":"get_forecast","name":"get_forecast","description":"Daily high and low for a location.","args_schema":{"type":"object","properties":{"latitude":{"type":"number","description":"Latitude in degrees"},"longitude":{"type":"number"},"days":{"type":"integer","description":"How many days"}},"required":["latitude","longitude"]},"param_names":["latitude","longitude","days"],"network_allowlist":["api.open-meteo.com"],...}],"diagnostics":[]}
+```
+
+Call one tool with named arguments. The tool's `@allowNet` is the network grant for that call; `--allow-net` can only narrow it:
+
+```bash
+sugarbun run examples/toolkits/weather/weather.ts --export get_forecast --args '{"latitude": 59.91, "longitude": 10.75}'
+```
+
+Bundle a toolkit once with `--toolkit` (the tools go into the `.sugar` file), from a path or from source on stdin with no `node_modules`:
+
+```bash
+sugarbun bundle examples/toolkits/weather/weather.ts --toolkit -o weather.sugar
+sugarbun bundle - --toolkit --name=weather.ts -o weather.sugar < weather.ts
+```
+
+A toolkit may import only `./`, `../`, and `@agentflow/sandbox`.
+
+### Warm workers
+
+For many calls of one toolkit, keep a worker warm. The worker process stays alive and is bound to one bundle; every call runs in a brand-new JavaScript context, with that call's grants and timeout, so nothing carries over. A timeout or a crash kills the worker, and you start another. From Python:
+
+```python
+import sugarbun
+
+kit = sugarbun.bundle("examples/toolkits/weather/weather.ts", toolkit=True)
+with sugarbun.Worker.spawn(memory_mb=128) as w:
+    w.load(kit)
+    r = w.call("get_forecast", {"latitude": 59.91, "longitude": 10.75}, timeout_s=10)
+    print(r.value, r.stderr, r.wall_ms)
+```
+
+`AsyncWorker` is the same with `await`. Underneath, both drive `sugarbun serve`, which speaks one JSON line per request on stdin and stdout. The C ABI has `sugarbun_worker_spawn`, `sugarbun_worker_load`, `sugarbun_worker_call`, and `sugarbun_worker_close`. SugarBun does no pooling: which worker serves which caller is yours to decide.
+
 ## Coming from Deno
 
 | You have this | You write this |

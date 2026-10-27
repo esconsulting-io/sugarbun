@@ -13,6 +13,7 @@ Oh and did we mention it's a lot safer?
 - Permissions start at deny. You have to opt-in to access anything else like network, environment variables, or files. Everything stays off.
 - Packages are a normal `package.json` and a lockfile, installed by you. SugarBun never runs npm. It bundles from your `node_modules`, reads only inside the tool's project root (the nearest `package.json` directory, never `$HOME` or `/`), and refuses lockfile sources that aren't `https` registry tarballs.
 - The result is JSON on stdout. Logs stay on stderr. One run, one worker, then it exits.
+- Toolkits: a module whose exported functions are tools, in AgentFlow's JSDoc format. `sugarbun inspect` lists them without running anything, `sugarbun run --export NAME` calls one, and a warm worker (`sugarbun serve`, Python `Worker`) is bound to one bundle and runs every call in a fresh JavaScript context. See [Toolkits](docs/getting-started.md#toolkits).
 - The core is Rust. Python can call it. The license is MIT.
 
 ## Overview
