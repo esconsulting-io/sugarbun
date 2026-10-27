@@ -1,6 +1,7 @@
 //! C1 and M2 from the PR #2 security review: the bundler runs on the host,
-//! so it is confined to the project root (the entry's own directory) and to
-//! source extensions. Each test reproduces an original exploit.
+//! so it is confined to the project root (the nearest `package.json`
+//! directory at or above the entry, never `$HOME` or `/`) and to source
+//! extensions. Each test reproduces an original exploit.
 
 mod common;
 use common::*;
@@ -27,8 +28,34 @@ fn layout() -> (tempfile::TempDir, std::path::PathBuf, std::path::PathBuf) {
     (base, secrets, tool)
 }
 
+/// Runs with `$HOME` at the directory above `dir`, so the root walk never
+/// reaches whatever is above the temp directory on this machine.
 fn run_in(dir: &std::path::Path, args: &[&str]) -> Run {
-    sugarbun(args, dir, &[])
+    run_home(dir, dir.parent().unwrap(), args)
+}
+
+fn run_home(dir: &std::path::Path, home: &std::path::Path, args: &[&str]) -> Run {
+    sugarbun(args, dir, &[("HOME", home.to_str().unwrap())])
+}
+
+/// `<dir>/package.json` depending on `up`, and `up` installed next to it.
+fn package_with_up(dir: &std::path::Path) {
+    std::fs::write(
+        dir.join("package.json"),
+        r#"{"name":"proj","dependencies":{"up":"1.0.0"}}"#,
+    )
+    .unwrap();
+    std::fs::create_dir_all(dir.join("node_modules/up")).unwrap();
+    std::fs::write(
+        dir.join("node_modules/up/package.json"),
+        r#"{"name":"up","version":"1.0.0","main":"index.js"}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("node_modules/up/index.js"),
+        "export const up = 'from up';",
+    )
+    .unwrap();
 }
 
 /// Every command that bundles refuses, and none of them prints the secret.
@@ -192,43 +219,123 @@ fn symlink_inside_the_root_pointing_out_is_refused() {
 }
 
 #[test]
-fn package_json_above_the_entry_is_never_the_root() {
-    // M2: the root used to walk up to the nearest package.json ($HOME, /tmp).
-    let (_base, _secrets, tool) = layout();
-    let parent = tool.parent().unwrap().to_path_buf();
+fn src_entry_bundles_from_the_package_root_node_modules() {
+    // base/proj/{package.json, node_modules/up, lib/shared.ts, src/tool.ts}
+    let base = tempfile::tempdir().unwrap();
+    let base = base.path().canonicalize().unwrap();
+    let proj = base.join("proj");
+    let src = proj.join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::create_dir_all(proj.join("lib")).unwrap();
+    package_with_up(&proj);
+    std::fs::write(proj.join("lib/shared.ts"), "export const shared = 'lib';\n").unwrap();
     std::fs::write(
-        parent.join("package.json"),
-        r#"{"name":"home","dependencies":{"up":"1.0.0"}}"#,
+        src.join("tool.ts"),
+        "import { up } from 'up';\nimport { up as direct } from '../node_modules/up/index.js';\nimport { shared } from '../lib/shared.ts';\nexport default () => [up, direct, shared].join(',');\n",
     )
     .unwrap();
-    std::fs::create_dir_all(parent.join("node_modules/up")).unwrap();
+    assert_eq!(
+        run_home(&src, &base, &["run", "tool.ts"]).ok(),
+        "\"from up,from up,lib\""
+    );
+    run_home(&src, &base, &["check", "tool.ts"]).ok();
+    run_home(&src, &base, &["bundle", "tool.ts", "-o", "out.sugar"]).ok();
+    assert_eq!(
+        run_home(&src, &base, &["run", "out.sugar"]).ok(),
+        "\"from up,from up,lib\""
+    );
+
+    // The lockfile and install checks apply at that root too.
     std::fs::write(
-        parent.join("node_modules/up/package.json"),
-        r#"{"name":"up","version":"1.0.0","main":"index.js"}"#,
+        proj.join("package-lock.json"),
+        r#"{"lockfileVersion":3,"packages":{"":{},"node_modules/up":{"version":"1.0.0","resolved":"git+ssh://git@example.com/up.git"}}}"#,
     )
     .unwrap();
+    let r = run_home(&src, &base, &["run", "tool.ts"]);
+    assert_eq!(r.code, 3, "{}", r.stderr);
+    assert!(r.stderr.contains("git+ssh"), "{}", r.stderr);
+    std::fs::remove_file(proj.join("package-lock.json")).unwrap();
+    std::fs::remove_dir_all(proj.join("node_modules")).unwrap();
+    let r = run_home(&src, &base, &["run", "tool.ts"]);
+    assert_eq!(r.code, 3, "{}", r.stderr);
+    assert!(r.stderr.contains("declares dependencies"), "{}", r.stderr);
+}
+
+#[test]
+fn src_entry_still_cannot_escape_the_package_root() {
+    // base/{secrets, proj/{package.json, node_modules/outside -> secrets, src}}
+    let (base, secrets, _tool) = layout();
+    let base = base.path().canonicalize().unwrap();
+    let proj = base.join("proj");
+    let src = proj.join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    package_with_up(&proj);
+    std::fs::write(proj.join("notes.txt"), "inside but not code").unwrap();
     std::fs::write(
-        parent.join("node_modules/up/index.js"),
-        "export const up = 'from the parent';",
+        secrets.join("package.json"),
+        r#"{"name":"outside","version":"1.0.0","main":"helper.ts"}"#,
     )
     .unwrap();
+    std::os::unix::fs::symlink(&secrets, proj.join("node_modules/outside")).unwrap();
+    std::os::unix::fs::symlink(secrets.join("creds.json"), proj.join("config.json")).unwrap();
+    let creds = secrets.join("creds.json").display().to_string();
+    for (import, needle) in [
+        (
+            "../../secrets/creds.json",
+            format!("which resolves to {creds}"),
+        ),
+        (creds.as_str(), "outside the project root".to_string()),
+        ("outside", secrets.join("helper.ts").display().to_string()),
+        ("../config.json", "outside the project root".to_string()),
+        (
+            "../notes.txt",
+            "only .ts, .tsx, .js, .mjs, .cjs, and .json are bundled".to_string(),
+        ),
+    ] {
+        std::fs::write(
+            src.join("tool.ts"),
+            format!("import x from \"{import}\";\nexport default () => x;\n"),
+        )
+        .unwrap();
+        let r = run_home(&src, &base, &["run", "tool.ts"]);
+        assert_eq!(r.code, 3, "{import}: {}", r.stderr);
+        assert!(r.stdout.is_empty(), "{import}: {}", r.stdout);
+        assert!(r.stderr.contains(&needle), "{import}: {}", r.stderr);
+        assert!(!r.stderr.contains("AKIA-TOPSECRET"), "{import}: leaked");
+    }
+}
+
+#[test]
+fn the_root_walk_stops_before_home() {
+    // M2: a package.json in $HOME (or above it) is never the root.
+    let home = tempfile::tempdir().unwrap();
+    let home = home.path().canonicalize().unwrap();
+    package_with_up(&home);
+    let tool = home.join("tool");
+    std::fs::create_dir_all(&tool).unwrap();
     std::fs::write(
         tool.join("tool.ts"),
         "import { up } from 'up';\nexport default () => up;\n",
     )
     .unwrap();
-    let r = run_in(&tool, &["run", "tool.ts"]);
+    let r = run_home(&tool, &home, &["run", "tool.ts"]);
     assert_eq!(r.code, 3, "{}", r.stderr);
     assert!(
         r.stderr.contains("outside the project root"),
         "{}",
         r.stderr
     );
-    // The ancestor's package.json is not consulted: no "install" demand for it.
+    // $HOME's package.json is not consulted: no "install" demand for it.
     assert!(!r.stderr.contains("declares dependencies"), "{}", r.stderr);
-    // A tool with no imports right next to that ancestor package.json runs.
+    // The root fell back to the entry's directory, so a plain tool runs.
     std::fs::write(tool.join("plain.ts"), "export default () => 'plain';\n").unwrap();
-    assert_eq!(run_in(&tool, &["run", "plain.ts"]).ok(), "\"plain\"");
+    assert_eq!(
+        run_home(&tool, &home, &["run", "plain.ts"]).ok(),
+        "\"plain\""
+    );
+    // An entry directly in $HOME is refused even with a package.json there.
+    std::fs::write(home.join("tool.ts"), "export default () => 1;\n").unwrap();
+    run_home(&home, &home, &["run", "tool.ts"]).fails_with(2, "cannot be one");
 }
 
 #[test]
