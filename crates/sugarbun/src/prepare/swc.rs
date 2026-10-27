@@ -4,12 +4,17 @@
 //!   script the worker evaluates: the body runs inside an async function so
 //!   top-level `await` works, and the exports become its return value.
 //! * [`check_script`] is layer 2: unbound references to Node globals.
+//!   Guarded uses warn: a `typeof` test, `X?.` (also as bundlers lower it,
+//!   `X == null ? void 0 : X.y`), `globalThis.X`, the guarded rest of an
+//!   expression or `if`, and the statements after an early exit such as
+//!   `if (typeof X === "undefined") throw ...`. Unguarded uses fail, except
+//!   a bare `Buffer` in code the source map places under `node_modules`.
 
 use swc_common::sync::Lrc;
 use swc_common::{FileName, GLOBALS, Globals, Mark, SourceMap, Spanned, SyntaxContext};
 use swc_ecma_ast::{
-    DefaultDecl, Expr, ModuleDecl, ModuleExportName, ModuleItem, OptChainBase, OptChainExpr,
-    Program, UnaryExpr, UnaryOp,
+    DefaultDecl, Expr, Lit, MemberExpr, MemberProp, ModuleDecl, ModuleExportName, ModuleItem,
+    OptChainBase, OptChainExpr, Program, Stmt, UnaryExpr, UnaryOp,
 };
 use swc_ecma_parser::{Parser, StringInput, Syntax};
 use swc_ecma_transforms_base::resolver;
@@ -152,11 +157,61 @@ pub fn shift_source_map(map_json: &str) -> Option<String> {
     Some(v.to_string())
 }
 
+struct Hit {
+    span: swc_common::Span,
+    message: String,
+    is_error: bool,
+    name: String,
+}
+
 struct Finder {
     unresolved: SyntaxContext,
-    hits: Vec<(swc_common::Span, String, bool)>,
+    hits: Vec<Hit>,
     /// Names a surrounding `typeof` test guards, innermost last.
     guarded: Vec<Vec<String>>,
+}
+
+/// The Node global only a dependency may use unguarded (as a warning).
+const DEPENDENCY_WARNING_GLOBALS: &[&str] = &["Buffer"];
+
+fn is_dependency_path(path: &str) -> bool {
+    path.split(['/', '\\']).any(|c| c == "node_modules")
+}
+
+fn unparen(mut e: &Expr) -> &Expr {
+    while let Expr::Paren(p) = e {
+        e = &p.expr;
+    }
+    e
+}
+
+fn is_undefined_literal(e: &Expr) -> bool {
+    match unparen(e) {
+        Expr::Unary(u) => u.op == UnaryOp::Void,
+        Expr::Ident(i) => &*i.sym == "undefined",
+        _ => false,
+    }
+}
+
+fn is_null_literal(e: &Expr) -> bool {
+    matches!(unparen(e), Expr::Lit(Lit::Null(_)))
+}
+
+fn str_lit(e: &Expr) -> Option<String> {
+    match unparen(e) {
+        Expr::Lit(Lit::Str(s)) => Some(s.value.to_string_lossy().into_owned()),
+        _ => None,
+    }
+}
+
+/// The last statement of `s` (or `s` itself) leaves the enclosing function.
+fn always_exits(s: &Stmt) -> bool {
+    match s {
+        Stmt::Throw(_) | Stmt::Return(_) => true,
+        Stmt::Block(b) => b.stmts.last().is_some_and(always_exits),
+        Stmt::If(i) => i.alt.as_deref().is_some_and(always_exits) && always_exits(&i.cons),
+        _ => false,
+    }
 }
 
 /// Every Node global `X` that appears as `typeof X` inside `e`.
@@ -223,6 +278,109 @@ impl Finder {
             _ => None,
         }
     }
+
+    fn typeof_operand(&self, e: &Expr) -> Option<String> {
+        match unparen(e) {
+            Expr::Unary(u) if u.op == UnaryOp::TypeOf => self.node_global(&u.arg),
+            _ => None,
+        }
+    }
+
+    /// Names `X` for which `test` is certainly true when `X` is not defined:
+    /// `typeof X === "undefined"`, `typeof X !== "object"`, and `||` / `&&`
+    /// combinations of those.
+    fn true_when_undefined(&self, test: &Expr) -> Vec<String> {
+        use swc_ecma_ast::BinaryOp::*;
+        let Expr::Bin(b) = unparen(test) else {
+            return vec![];
+        };
+        match b.op {
+            LogicalOr => {
+                let mut l = self.true_when_undefined(&b.left);
+                l.extend(self.true_when_undefined(&b.right));
+                l
+            }
+            LogicalAnd => {
+                let r = self.true_when_undefined(&b.right);
+                self.true_when_undefined(&b.left)
+                    .into_iter()
+                    .filter(|n| r.contains(n))
+                    .collect()
+            }
+            EqEq | EqEqEq | NotEq | NotEqEq => {
+                let (name, lit) =
+                    match (self.typeof_operand(&b.left), self.typeof_operand(&b.right)) {
+                        (Some(n), _) => (n, str_lit(&b.right)),
+                        (_, Some(n)) => (n, str_lit(&b.left)),
+                        _ => return vec![],
+                    };
+                let Some(lit) = lit else { return vec![] };
+                let equal = matches!(b.op, EqEq | EqEqEq);
+                if (lit == "undefined") == equal {
+                    vec![name]
+                } else {
+                    vec![]
+                }
+            }
+            _ => vec![],
+        }
+    }
+
+    /// `if (typeof X === "undefined") { ...; throw/return }` with no `else`:
+    /// the statements after it only run when `X` is defined.
+    fn early_exit_guard(&self, s: &Stmt) -> Vec<String> {
+        match s {
+            Stmt::If(i) if i.alt.is_none() && always_exits(&i.cons) => {
+                self.true_when_undefined(&i.test)
+            }
+            _ => vec![],
+        }
+    }
+
+    /// The test of a downleveled `X?.`: `X == null`, `null == X`, or
+    /// `X === null || X === void 0`.
+    fn nullish_test(&self, test: &Expr) -> Option<String> {
+        use swc_ecma_ast::BinaryOp::*;
+        let Expr::Bin(b) = unparen(test) else {
+            return None;
+        };
+        match b.op {
+            EqEq => {
+                if is_null_literal(&b.right) || is_undefined_literal(&b.right) {
+                    self.node_global(&b.left)
+                } else if is_null_literal(&b.left) || is_undefined_literal(&b.left) {
+                    self.node_global(&b.right)
+                } else {
+                    None
+                }
+            }
+            LogicalOr => {
+                let side = |e: &Expr, null: bool| match unparen(e) {
+                    Expr::Bin(x) if x.op == EqEqEq => {
+                        let lit = if null {
+                            is_null_literal(&x.right)
+                        } else {
+                            is_undefined_literal(&x.right)
+                        };
+                        if lit { self.node_global(&x.left) } else { None }
+                    }
+                    _ => None,
+                };
+                let l = side(&b.left, true)?;
+                (side(&b.right, false)? == l).then_some(l)
+            }
+            _ => None,
+        }
+    }
+
+    fn hit(&mut self, span: swc_common::Span, message: String, is_error: bool, name: &str) {
+        self.hits.push(Hit {
+            span,
+            message,
+            is_error,
+            name: name.to_string(),
+        });
+    }
 }
 
 impl Visit for Finder {
@@ -230,9 +388,47 @@ impl Visit for Finder {
         if n.op == UnaryOp::TypeOf
             && let Some(name) = self.node_global(&n.arg)
         {
-            self.hits
-                .push((n.span, format!("guarded check `typeof {name}`"), false));
+            self.hit(
+                n.span,
+                format!("guarded check `typeof {name}`"),
+                false,
+                &name,
+            );
             return;
+        }
+        n.visit_children_with(self);
+    }
+
+    fn visit_stmts(&mut self, stmts: &[Stmt]) {
+        let mut pushed = 0;
+        for s in stmts {
+            s.visit_with(self);
+            let names = self.early_exit_guard(s);
+            if !names.is_empty() {
+                self.guarded.push(names);
+                pushed += 1;
+            }
+        }
+        for _ in 0..pushed {
+            self.guarded.pop();
+        }
+    }
+
+    /// `globalThis.X` is `undefined` here rather than a ReferenceError, so it
+    /// is treated as a guarded use.
+    fn visit_member_expr(&mut self, n: &MemberExpr) {
+        if let Expr::Ident(g) = unparen(&n.obj)
+            && g.ctxt == self.unresolved
+            && &*g.sym == "globalThis"
+        {
+            let prop = match &n.prop {
+                MemberProp::Ident(i) => Some(i.sym.to_string()),
+                MemberProp::Computed(c) => str_lit(&c.expr),
+                MemberProp::PrivateName(_) => None,
+            };
+            if let Some(p) = prop.filter(|p| NODE_GLOBALS.contains(&p.as_str())) {
+                self.hit(n.span, format!("guarded use `globalThis.{p}`"), false, &p);
+            }
         }
         n.visit_children_with(self);
     }
@@ -245,8 +441,7 @@ impl Visit for Finder {
         if n.optional
             && let Some(name) = self.node_global(obj)
         {
-            self.hits
-                .push((n.span, format!("guarded use `{name}?.`"), false));
+            self.hit(n.span, format!("guarded use `{name}?.`"), false, &name);
             match &*n.base {
                 OptChainBase::Member(m) => m.prop.visit_with(self),
                 OptChainBase::Call(c) => c.args.visit_with(self),
@@ -269,6 +464,21 @@ impl Visit for Finder {
     }
 
     fn visit_cond_expr(&mut self, n: &swc_ecma_ast::CondExpr) {
+        // `X == null ? void 0 : X.y` is how bundlers lower `X?.y`.
+        if is_undefined_literal(&n.cons)
+            && let Some(name) = self.nullish_test(&n.test)
+        {
+            self.hit(
+                n.test.span(),
+                format!("guarded use `{name}?.` (compiled to `{name} == null ? void 0 : ...`)"),
+                false,
+                &name,
+            );
+            self.guarded.push(vec![name]);
+            n.alt.visit_with(self);
+            self.guarded.pop();
+            return;
+        }
         n.test.visit_with(self);
         self.guard_by(&*n.test, |f| {
             n.cons.visit_with(f);
@@ -286,12 +496,16 @@ impl Visit for Finder {
 
     fn visit_ident(&mut self, i: &swc_ecma_ast::Ident) {
         if i.ctxt == self.unresolved && NODE_GLOBALS.contains(&&*i.sym) {
-            if self.is_guarded(&i.sym) {
-                self.hits
-                    .push((i.span, format!("guarded use of \"{}\"", i.sym), false));
+            let name = i.sym.to_string();
+            if self.is_guarded(&name) {
+                self.hit(i.span, format!("guarded use of \"{name}\""), false, &name);
             } else {
-                self.hits
-                    .push((i.span, format!("unbound Node global \"{}\"", i.sym), true));
+                self.hit(
+                    i.span,
+                    format!("unbound Node global \"{name}\""),
+                    true,
+                    &name,
+                );
             }
         }
     }
@@ -335,7 +549,13 @@ pub fn check_script(code: &str, source_map: Option<&str>, display: &str) -> Vec<
         finder
             .hits
             .into_iter()
-            .map(|(span, msg, is_error)| {
+            .map(|hit| {
+                let Hit {
+                    span,
+                    message: msg,
+                    is_error,
+                    name,
+                } = hit;
                 let loc = cm.lookup_char_pos(span.lo);
                 let line = loc.line as u32;
                 let col = loc.col.0 as u32;
@@ -352,9 +572,24 @@ pub fn check_script(code: &str, source_map: Option<&str>, display: &str) -> Vec<
                         .map(|l| l.trim().to_string());
                     Some((src, tok.get_src_line() + 1, tok.get_src_col() + 1, snippet))
                 });
+                let from_dependency = mapped.as_ref().is_some_and(|m| is_dependency_path(&m.0));
                 let (file, l, c, snippet) =
                     mapped.unwrap_or((display.to_string(), line, col + 1, bundle_line));
-                if is_error {
+                if is_error
+                    && from_dependency
+                    && DEPENDENCY_WARNING_GLOBALS.contains(&name.as_str())
+                {
+                    Diagnostic::warning(
+                        &file,
+                        l,
+                        c,
+                        format!(
+                            "unbound Node global \"{name}\" in a dependency (a warning, not an error: \
+                             it throws a ReferenceError only if this code runs)"
+                        ),
+                        snippet,
+                    )
+                } else if is_error {
                     Diagnostic::error(&file, l, c, msg, snippet)
                 } else {
                     Diagnostic::warning(&file, l, c, msg, snippet)
@@ -447,6 +682,121 @@ mod tests {
         ] {
             assert_eq!(errors(bad).len(), 1, "{bad}");
         }
+    }
+
+    #[test]
+    fn early_exit_guards_cover_the_rest_of_the_block() {
+        // @ai-sdk/provider-utils: loadApiKey and loadOptionalSetting.
+        let load_api_key = "function loadApiKey({ apiKey, environmentVariableName }) {
+            if (typeof apiKey === 'string') return apiKey;
+            if (typeof process === 'undefined') {
+              throw new Error('Environment variables are not supported in this environment.');
+            }
+            apiKey = process.env[environmentVariableName];
+            if (apiKey == null) throw new Error('missing');
+            return apiKey;
+        }";
+        let load_optional =
+            "function loadOptionalSetting({ settingValue, environmentVariableName }) {
+            if (typeof settingValue === 'string') return settingValue;
+            if (settingValue != null || typeof process === 'undefined') {
+              return void 0;
+            }
+            settingValue = process.env[environmentVariableName];
+            return settingValue;
+        }";
+        for ok in [
+            load_api_key,
+            load_optional,
+            "function f() { if (typeof process == 'undefined') return; const e = process.env; return () => process.env.X; }",
+            "function f() { if (typeof Buffer !== 'function') throw 1; return Buffer.from('x'); }",
+            "function f() { if (typeof process === 'undefined' || !ok) { log(); return 1; } return process.env; }",
+            "if (typeof process === 'undefined') throw new Error('no'); process.env.X;",
+        ] {
+            assert!(errors(ok).is_empty(), "{ok}: {:?}", errors(ok));
+        }
+        assert_eq!(warnings(load_api_key).len(), 2);
+        for bad in [
+            // No exit in the guarded branch.
+            "function f() { if (typeof process === 'undefined') { log() } return process.env; }",
+            // The test is true when process exists, not when it is missing.
+            "function f() { if (typeof process !== 'undefined') return; return process.env; }",
+            // Only certain when both sides are.
+            "function f() { if (a && typeof process === 'undefined') return; return process.env; }",
+            // A different name.
+            "function f() { if (typeof Buffer === 'undefined') return; return process.env; }",
+            // Before the guard.
+            "function f() { const e = process.env; if (typeof process === 'undefined') return; }",
+            // The guard does not leak out of its function.
+            "function f() { if (typeof process === 'undefined') return; } process.env.X;",
+            // An else branch means the statements after can run either way.
+            "function f() { if (typeof process === 'undefined') log(); else return; return process.env; }",
+        ] {
+            assert_eq!(errors(bad).len(), 1, "{bad}: {:?}", errors(bad));
+        }
+    }
+
+    #[test]
+    fn global_this_access_is_a_warning() {
+        let code = "const p = globalThis.process; const v = globalThis.process?.versions?.node; globalThis['Buffer'];";
+        assert!(errors(code).is_empty(), "{:?}", errors(code));
+        assert_eq!(warnings(code).len(), 3, "{:?}", warnings(code));
+        assert!(warnings("globalThis.fetch; globalThis.foo;").is_empty());
+        // A local named globalThis is not the global.
+        assert!(warnings("function f(globalThis) { return globalThis.process }").is_empty());
+    }
+
+    #[test]
+    fn downleveled_optional_chains_are_guarded() {
+        // `ai`: wrapGatewayError, tsup's output for `process?.env.NODE_ENV`.
+        for ok in [
+            "const p = (process == null ? void 0 : process.env.NODE_ENV) === 'production';",
+            "const p = process === null || process === void 0 ? void 0 : process.env;",
+            "const p = null == process ? undefined : process.versions;",
+        ] {
+            assert!(errors(ok).is_empty(), "{ok}: {:?}", errors(ok));
+            assert!(!warnings(ok).is_empty(), "{ok}");
+        }
+        for (bad, n) in [
+            ("process == null ? process.env : 1", 2),
+            ("process == null ? void 0 : Buffer.from(x)", 1),
+            ("process == undefinedValue ? void 0 : process.env", 2),
+            (
+                "process === null || Buffer === void 0 ? void 0 : process.env",
+                3,
+            ),
+        ] {
+            assert_eq!(errors(bad).len(), n, "{bad}: {:?}", errors(bad));
+        }
+    }
+
+    #[test]
+    fn bare_buffer_in_a_dependency_is_a_warning() {
+        let map = |src: &str| {
+            format!(r#"{{"version":3,"sources":["{src}"],"names":[],"mappings":"AAAA,MAAM"}}"#)
+        };
+        let code = "Buffer.from(x); process.env.X;";
+        let run = |src: &str| check_script(code, Some(&map(src)), "t.js");
+
+        let dep = run("node_modules/@ai-sdk/gateway/dist/index.mjs");
+        let dep_errors: Vec<_> = dep.iter().filter(|d| d.is_error()).collect();
+        assert_eq!(dep_errors.len(), 1, "{dep:?}");
+        assert!(dep_errors[0].message.contains("process"), "{dep:?}");
+        assert!(
+            dep.iter()
+                .any(|d| !d.is_error() && d.message.contains("\"Buffer\" in a dependency")),
+            "{dep:?}"
+        );
+        assert_eq!(
+            dep.iter().filter(|d| d.is_error()).count(),
+            1,
+            "process stays an error even in a dependency"
+        );
+
+        let own = run("src/tool.ts");
+        assert_eq!(own.iter().filter(|d| d.is_error()).count(), 2, "{own:?}");
+        // Without a source map nothing says it is a dependency.
+        assert_eq!(errors(code).len(), 2);
     }
 
     #[test]
