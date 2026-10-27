@@ -14,7 +14,7 @@
 /**
  * Bumped on any incompatible change to the structs or functions below.
  */
-#define SUGARBUN_ABI_VERSION 2
+#define SUGARBUN_ABI_VERSION 3
 
 #define SUGARBUN_OK 0
 
@@ -82,7 +82,8 @@ typedef struct {
 } sugarbun_config;
 
 /**
- * Caps for `sugarbun_run`. Zero means the default (128 MiB, 1 CPU, 30 s).
+ * Caps for `sugarbun_run` and `sugarbun_eval`. Zero means the default
+ * (128 MiB, 1 CPU, 30 s, 1 MiB bodies).
  */
 typedef struct {
   uint32_t version;
@@ -105,6 +106,11 @@ typedef struct {
    * default, 1 MiB.
    */
   uint64_t max_stderr_bytes;
+  /**
+   * Cap on each fetch request and response body, in MiB (1 to 1024).
+   * Zero means the default, 1 MiB.
+   */
+  uint64_t max_body_mb;
 } sugarbun_limits;
 
 /**

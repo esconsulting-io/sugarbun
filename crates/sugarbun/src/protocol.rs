@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 /// The inherited descriptor the worker reads and writes frames on.
 pub const WORKER_FD: i32 = 3;
 
-/// Request and response bodies are capped at 1 MiB each.
+/// The default cap on each request and response body (`--max-body-mb`).
 pub const MAX_BODY: usize = 1024 * 1024;
 
 /// Header budget on top of the body cap.
@@ -23,6 +23,11 @@ pub const HEADER_BUDGET: usize = 64 * 1024;
 
 /// The largest frame the parent will read from the worker.
 pub const MAX_WORKER_FRAME: usize = MAX_BODY + HEADER_BUDGET;
+
+/// The largest frame the parent will read from the worker for a body cap.
+pub fn max_worker_frame(max_body: usize) -> usize {
+    max_body + HEADER_BUDGET
+}
 
 /// At most this many `fetch` calls may be waiting on the parent. A slot is
 /// held until the parent's thread for that request has exited, so aborting
@@ -54,6 +59,8 @@ pub struct Init {
     pub env: Vec<(String, Option<String>)>,
     /// Canonical absolute prefixes.
     pub read_prefixes: Vec<String>,
+    /// Cap on each `fetch` request body, in bytes.
+    pub max_body: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

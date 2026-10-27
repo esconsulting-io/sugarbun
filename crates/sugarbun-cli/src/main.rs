@@ -33,6 +33,7 @@ Limits:
   --memory-mb=N   (default 128)   --cpu=N (default 1)   --timeout-s=SECONDS (default 30)
   --max-stdout-bytes=N   a result larger than this fails the run (exit 4); default 1048576
   --max-stderr-bytes=N   keep at most this much of the tool's stderr; default 1048576
+  --max-body-mb=N        cap on each fetch request and response body, 1 to 1024; default 1
 
 Other:
   --args=JSON     the single argument passed to the default export
@@ -199,6 +200,18 @@ fn parse(argv: &[String], allow_grants: bool) -> Result<Parsed, Error> {
                     .filter(|n: &u32| *n >= 1)
                     .ok_or_else(|| {
                         usage("--cpu must be a whole number of CPUs, at least 1".into())
+                    })?;
+            }
+            "--max-body-mb" if allow_grants => {
+                p.limits.max_body_mb = value("--max-body-mb")?
+                    .parse()
+                    .ok()
+                    .filter(|n: &u64| (1..=sugarbun::permissions::MAX_BODY_MB_LIMIT).contains(n))
+                    .ok_or_else(|| {
+                        usage(format!(
+                            "--max-body-mb must be a whole number of MiB, 1 to {}",
+                            sugarbun::permissions::MAX_BODY_MB_LIMIT
+                        ))
                     })?;
             }
             "--timeout-s" if allow_grants => {

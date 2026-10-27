@@ -29,8 +29,8 @@ use std::time::{Duration, Instant};
 use crate::permissions::{Grants, Limits};
 use crate::prepare::Diagnostic;
 use crate::protocol::{
-    self, FrameError, Init, MAX_FETCHES_PER_RUN, MAX_IN_FLIGHT, MAX_WORKER_FRAME, Mode, ParentMsg,
-    WORKER_FD, WorkerMsg,
+    self, FrameError, Init, MAX_FETCHES_PER_RUN, MAX_IN_FLIGHT, Mode, ParentMsg, WORKER_FD,
+    WorkerMsg,
 };
 use crate::{Error, LimitKind, Result, net, worker};
 
@@ -193,6 +193,13 @@ pub fn execute(
     if limits.memory_mb == 0 || limits.cpus == 0 || limits.timeout.is_zero() {
         return Err(Error::Usage("limits must be positive".into()));
     }
+    if limits.max_body_mb == 0 || limits.max_body_mb > crate::permissions::MAX_BODY_MB_LIMIT {
+        return Err(Error::Usage(format!(
+            "the body cap must be between 1 and {} MiB",
+            crate::permissions::MAX_BODY_MB_LIMIT
+        )));
+    }
+    let max_body = limits.max_body_bytes();
     let prefixes = grants.canonical_read_prefixes()?;
     let env = grants
         .env_names
@@ -210,6 +217,7 @@ pub fn execute(
             .iter()
             .map(|p| p.to_string_lossy().into_owned())
             .collect(),
+        max_body,
     };
     let client = net::Client::new(grants).map_err(Error::Usage)?;
     let exe = worker_exe(config)?;
@@ -344,7 +352,7 @@ pub fn execute(
         .map_err(|e| Error::Sandbox(e.to_string()))?;
     let proxy_grants = grants.clone();
     let proxy_thread =
-        thread::spawn(move || serve(proxy_sock, init, proxy_grants, client, deadline));
+        thread::spawn(move || serve(proxy_sock, init, proxy_grants, client, deadline, max_body));
 
     #[cfg(target_os = "macos")]
     let (mem_exceeded, watch_done) = (
@@ -689,7 +697,14 @@ impl InFlight {
 
 /// Send the script, then answer `fetch` frames until the worker goes away.
 /// Every request thread has exited by the time this returns.
-fn serve(sock: UnixStream, init: Init, grants: Grants, client: net::Client, deadline: Instant) {
+fn serve(
+    sock: UnixStream,
+    init: Init,
+    grants: Grants,
+    client: net::Client,
+    deadline: Instant,
+    max_body: usize,
+) {
     let Ok(write_half) = sock.try_clone() else {
         return;
     };
@@ -704,7 +719,7 @@ fn serve(sock: UnixStream, init: Init, grants: Grants, client: net::Client, dead
     let grants = Arc::new(grants);
     loop {
         let frame: std::result::Result<Option<(WorkerMsg, Vec<u8>)>, FrameError> =
-            protocol::read_frame(&mut reader, MAX_WORKER_FRAME);
+            protocol::read_frame(&mut reader, protocol::max_worker_frame(max_body));
         match frame {
             Ok(Some((WorkerMsg::Abort { id }, _))) => inflight.lock().unwrap().abort(id),
             Ok(Some((
@@ -735,7 +750,7 @@ fn serve(sock: UnixStream, init: Init, grants: Grants, client: net::Client, dead
                         .name("sugarbun-fetch".into())
                         .spawn(move || {
                             let res = net::perform(
-                                &agent, &grants, &method, &url, &headers, body, deadline,
+                                &agent, &grants, &method, &url, &headers, body, deadline, max_body,
                             );
                             let aborted = slots
                                 .lock()
