@@ -13,7 +13,9 @@ use std::sync::Mutex;
 
 use common::*;
 
-static NPM: Mutex<()> = Mutex::new(());
+/// Directories already installed by this test process. A second `npm ci`
+/// would delete `node_modules` while another test bundles from it.
+static NPM: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 
 fn repo() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
@@ -24,7 +26,10 @@ fn example_dir() -> PathBuf {
 }
 
 fn npm_ci(dir: &Path) {
-    let _one_at_a_time = NPM.lock().unwrap_or_else(|e| e.into_inner());
+    let mut done = NPM.lock().unwrap_or_else(|e| e.into_inner());
+    if done.iter().any(|d| d == dir) {
+        return;
+    }
     let out = Command::new(std::env::var_os("SUGARBUN_NPM").unwrap_or_else(|| "npm".into()))
         .args(["ci", "--ignore-scripts", "--no-audit", "--no-fund"])
         .current_dir(dir)
@@ -36,6 +41,7 @@ fn npm_ci(dir: &Path) {
         dir.display(),
         String::from_utf8_lossy(&out.stderr)
     );
+    done.push(dir.to_path_buf());
 }
 
 #[test]
