@@ -400,3 +400,129 @@ fn response_api() {
     assert_eq!(v["has"], true);
     assert_eq!(v["type"], "basic");
 }
+
+#[test]
+fn max_body_mb_raises_the_cap_both_ways() {
+    let srv = tls_server();
+    let t = Tool::new();
+    t.file(
+        "big.ts",
+        r#"export default async function (a: { base: string }) {
+  const out: Record<string, unknown> = {};
+  try { out.down = (await (await fetch(a.base + "/big")).arrayBuffer()).byteLength; } catch (e) { out.down = e.message; }
+  try {
+    const r = await fetch(a.base + "/echo", { method: "POST", body: "x".repeat(1024 * 1024 + 1) });
+    out.up = (await r.json()).body.length;
+  } catch (e) { out.up = e.message; }
+  return out;
+}"#,
+    );
+    let v = run_tool(&t, "big.ts", &srv, &[]).json();
+    assert!(
+        v["down"].as_str().unwrap().contains("1048576-byte cap"),
+        "{v}"
+    );
+    assert!(
+        v["up"].as_str().unwrap().contains("the cap is 1048576"),
+        "{v}"
+    );
+    let v = run_tool(&t, "big.ts", &srv, &["--max-body-mb=3"]).json();
+    assert_eq!(v["down"], 2 * 1024 * 1024, "{v}");
+    assert_eq!(v["up"], 1024 * 1024 + 1, "{v}");
+    let v = run_tool(&t, "big.ts", &srv, &["--max-body-mb", "2"]).json();
+    assert!(
+        v["down"].as_str().unwrap().contains("2097152-byte cap"),
+        "{v}"
+    );
+    for bad in [
+        "--max-body-mb=0",
+        "--max-body-mb=1025",
+        "--max-body-mb=1.5",
+        "--max-body-mb=x",
+    ] {
+        run_tool(&t, "big.ts", &srv, &[bad]).fails_with(2, "--max-body-mb must be");
+    }
+}
+
+#[test]
+fn response_body_is_a_stream_and_stream_bodies_are_sent() {
+    let srv = tls_server();
+    let t = Tool::new();
+    t.file(
+        "streams.ts",
+        r#"export default async function (a: { base: string }) {
+  const r = await fetch(a.base + "/json");
+  const body = r.body!;
+  const before = r.bodyUsed;
+  const chunks: number[] = [];
+  for await (const c of body) chunks.push(c.length);
+  let again = "";
+  try { await r.text(); } catch (e) { again = e.name; }
+
+  const enc = new TextEncoder();
+  const parts = ["he", "llo ", "stream"];
+  const upload = new ReadableStream({
+    pull(c) { const p = parts.shift(); if (p === undefined) c.close(); else c.enqueue(enc.encode(p)); },
+  });
+  const echoed = await (await fetch(a.base + "/echo", { method: "POST", body: upload, duplex: "half" } as any)).json();
+
+  const huge = new ReadableStream({ pull(c) { c.enqueue(new Uint8Array(512 * 1024)); } });
+  let capped = "";
+  try { await fetch(a.base + "/echo", { method: "POST", body: huge }); } catch (e) { capped = e.message; }
+
+  const piped = await (await fetch(a.base + "/json")).body!
+    .pipeThrough(new TextDecoderStream())
+    .getReader().read();
+  return { before, after: r.bodyUsed, chunks, again, echoed: echoed.body, capped, piped: JSON.parse(piped.value!).ok };
+}"#,
+    );
+    let v = run_tool(&t, "streams.ts", &srv, &[]).json();
+    assert_eq!(v["before"], false, "{v}");
+    assert_eq!(v["after"], true, "{v}");
+    assert_eq!(
+        v["chunks"],
+        serde_json::json!([27]),
+        "one buffered chunk: {v}"
+    );
+    assert_eq!(v["again"], "TypeError");
+    assert_eq!(v["echoed"], "hello stream");
+    assert!(
+        v["capped"]
+            .as_str()
+            .unwrap()
+            .contains("over the 1048576-byte cap"),
+        "{v}"
+    );
+    assert_eq!(v["piped"], true);
+}
+
+#[test]
+fn form_data_and_blob_bodies() {
+    let srv = tls_server();
+    let t = Tool::new();
+    t.file(
+        "form.ts",
+        r#"export default async function (a: { base: string }) {
+  const fd = new FormData();
+  fd.append("model", "whisper-1");
+  fd.append("file", new Blob([new Uint8Array([1, 2, 3])], { type: "audio/wav" }), "a.wav");
+  const r = await (await fetch(a.base + "/echo", { method: "POST", body: fd })).json();
+  const b = await (await fetch(a.base + "/echo", { method: "POST", body: new Blob(['{"k":1}'], { type: "application/json" }) })).json();
+  return { ct: r.headers["content-type"], body: r.body, blobCt: b.headers["content-type"], blobBody: b.body };
+}"#,
+    );
+    let v = run_tool(&t, "form.ts", &srv, &[]).json();
+    let ct = v["ct"].as_str().unwrap();
+    let boundary = ct.strip_prefix("multipart/form-data; boundary=").expect(ct);
+    let body = v["body"].as_str().unwrap();
+    assert!(
+        body.starts_with(&format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nwhisper-1\r\n"
+        )),
+        "{body:?}"
+    );
+    assert!(body.contains("Content-Disposition: form-data; name=\"file\"; filename=\"a.wav\"\r\nContent-Type: audio/wav\r\n\r\n\u{1}\u{2}\u{3}\r\n"), "{body:?}");
+    assert!(body.ends_with(&format!("--{boundary}--\r\n")), "{body:?}");
+    assert_eq!(v["blobCt"], "application/json");
+    assert_eq!(v["blobBody"], r#"{"k":1}"#);
+}
