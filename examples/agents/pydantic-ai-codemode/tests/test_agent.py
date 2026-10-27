@@ -85,7 +85,7 @@ async def test_live_openrouter(api_base, capsys):
     result = await agent.run(DEFAULT_QUESTION)
     with capsys.disabled():
         print_transcript(result.all_messages())
-        print(f"\n--- answer ---\n{result.output}\n({result.usage()})")
+        print(f"\n--- answer ---\n{result.output}\n({result.usage})")
     returns = tool_returns(result.all_messages())
     assert any(r.get("ok") for r in returns), returns
     assert "Tatooine" in result.output or "Geonosis" in result.output

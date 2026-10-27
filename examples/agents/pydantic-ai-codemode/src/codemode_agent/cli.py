@@ -45,7 +45,7 @@ async def _ask(runner: CodeRunner, question: str, model_name: str | None) -> int
     print(f"question: {question}")
     print_transcript(result.all_messages())
     print(f"\n--- answer ---\n{result.output}")
-    usage = result.usage()
+    usage = result.usage
     print(f"\n({usage.requests} model requests, {usage.input_tokens} input / {usage.output_tokens} output tokens)")
     return 0
 
