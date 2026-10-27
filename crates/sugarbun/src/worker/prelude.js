@@ -134,10 +134,32 @@
     define(G, "TextEncoder", TextEncoder);
   }
 
+  // Where a streamed chunk can be cut without splitting a UTF-8 sequence.
+  function utf8Boundary(u8) {
+    const n = u8.length;
+    for (let i = n - 1; i >= 0 && i >= n - 3; i--) {
+      const b = u8[i];
+      if ((b & 0xc0) === 0x80) continue;
+      const need = b >= 0xf0 ? 4 : b >= 0xe0 ? 3 : b >= 0xc0 ? 2 : 1;
+      return n - i < need ? i : n;
+    }
+    return n;
+  }
+
+  const concatBytes = (list) => {
+    let n = 0;
+    for (const c of list) n += c.length;
+    const out = new Uint8Array(n);
+    let o = 0;
+    for (const c of list) { out.set(c, o); o += c.length; }
+    return out;
+  };
+
   if (typeof G.TextDecoder !== "function") {
     const LABELS = new Set(["utf-8", "utf8", "unicode-1-1-utf-8"]);
+    const BOM = [0xef, 0xbb, 0xbf];
     class TextDecoder {
-      #fatal; #ignoreBOM;
+      #fatal; #ignoreBOM; #pending = null; #bomSeen = false;
       constructor(label = "utf-8", options = {}) {
         if (!LABELS.has(String(label).trim().toLowerCase())) {
           throw new RangeError(`TextDecoder: only utf-8 is supported, not ${JSON.stringify(String(label))}`);
@@ -148,11 +170,32 @@
       get encoding() { return "utf-8"; }
       get fatal() { return this.#fatal; }
       get ignoreBOM() { return this.#ignoreBOM; }
-      decode(input = new Uint8Array(0), options = {}) {
-        if (options && options.stream) throw new TypeError("TextDecoder: streaming decode is not supported");
-        let u8 = toU8(input, "TextDecoder.decode input");
-        if (!this.#ignoreBOM && u8.length >= 3 && u8[0] === 0xef && u8[1] === 0xbb && u8[2] === 0xbf) u8 = u8.slice(3);
-        return H.utf8Decode(u8, this.#fatal);
+      decode(input = undefined, options = {}) {
+        const stream = !!(options && options.stream);
+        let u8 = input === undefined ? new Uint8Array(0) : toU8(input, "TextDecoder.decode input");
+        if (this.#pending) {
+          u8 = concatBytes([this.#pending, u8]);
+          this.#pending = null;
+        }
+        if (!this.#ignoreBOM && !this.#bomSeen && u8.length > 0) {
+          const prefix = u8.length < 3 && u8.every((b, i) => b === BOM[i]);
+          if (prefix && stream) {
+            this.#pending = u8;
+            return "";
+          }
+          if (u8.length >= 3 && u8[0] === BOM[0] && u8[1] === BOM[1] && u8[2] === BOM[2]) u8 = u8.slice(3);
+          this.#bomSeen = true;
+        }
+        if (stream) {
+          const cut = utf8Boundary(u8);
+          if (cut < u8.length) {
+            this.#pending = u8.slice(cut);
+            u8 = u8.slice(0, cut);
+          }
+        } else {
+          this.#bomSeen = false;
+        }
+        return u8.length ? H.utf8Decode(u8, this.#fatal) : "";
       }
     }
     define(G, "TextDecoder", TextDecoder);
@@ -486,6 +529,273 @@
     [Symbol.iterator]() { return this.entries(); }
   }
 
+  // ---------------------------------------------------------------- streams
+
+  // ReadableStream, WritableStream, and TransformStream come from
+  // web-streams-polyfill, evaluated the first time any of these globals is
+  // touched. A tool that never uses streams does not pay to parse it.
+  const POLYFILL_NAMES = [
+    "ReadableStream", "ReadableStreamDefaultReader", "ReadableStreamBYOBReader", "ReadableStreamBYOBRequest",
+    "ReadableStreamDefaultController", "ReadableByteStreamController", "WritableStream",
+    "WritableStreamDefaultWriter", "WritableStreamDefaultController", "TransformStream",
+    "TransformStreamDefaultController", "ByteLengthQueuingStrategy", "CountQueuingStrategy",
+  ];
+  const STREAM_NAMES = [...POLYFILL_NAMES, "TextEncoderStream", "TextDecoderStream"];
+  const lazyGetters = new Map();
+  let WS = null;
+
+  function textStreams(TransformStream) {
+    class TextEncoderStream {
+      #t;
+      constructor() {
+        let high = "";
+        this.#t = new TransformStream({
+          transform(chunk, c) {
+            let s = high + String(chunk);
+            high = "";
+            const last = s.charCodeAt(s.length - 1);
+            if (last >= 0xd800 && last <= 0xdbff) {
+              high = s.slice(-1);
+              s = s.slice(0, -1);
+            }
+            if (s) c.enqueue(utf8(s));
+          },
+          flush(c) {
+            if (high) c.enqueue(new Uint8Array([0xef, 0xbf, 0xbd]));
+          },
+        });
+      }
+      get encoding() { return "utf-8"; }
+      get readable() { return this.#t.readable; }
+      get writable() { return this.#t.writable; }
+    }
+    class TextDecoderStream {
+      #t; #d;
+      constructor(label = "utf-8", options = {}) {
+        const d = new G.TextDecoder(label, options);
+        this.#d = d;
+        this.#t = new TransformStream({
+          transform(chunk, c) {
+            const s = d.decode(toU8(chunk, "TextDecoderStream chunk"), { stream: true });
+            if (s) c.enqueue(s);
+          },
+          flush(c) {
+            const s = d.decode();
+            if (s) c.enqueue(s);
+          },
+        });
+      }
+      get encoding() { return this.#d.encoding; }
+      get fatal() { return this.#d.fatal; }
+      get ignoreBOM() { return this.#d.ignoreBOM; }
+      get readable() { return this.#t.readable; }
+      get writable() { return this.#t.writable; }
+    }
+    return { TextEncoderStream, TextDecoderStream };
+  }
+
+  function webStreams() {
+    if (WS) return WS;
+    const p = H.loadStreams();
+    const ws = {};
+    for (const n of POLYFILL_NAMES) ws[n] = p[n];
+    Object.assign(ws, textStreams(ws.TransformStream));
+    WS = ws;
+    for (const n of STREAM_NAMES) {
+      const d = Object.getOwnPropertyDescriptor(G, n);
+      if (d && d.get === lazyGetters.get(n)) define(G, n, ws[n]);
+    }
+    return WS;
+  }
+
+  for (const n of STREAM_NAMES) {
+    const get = function () { return webStreams()[n]; };
+    lazyGetters.set(n, get);
+    Object.defineProperty(G, n, {
+      get, set(v) { define(G, n, v); }, configurable: true, enumerable: false,
+    });
+  }
+
+  const isStream = (x) => x !== null && typeof x === "object" &&
+    ((WS !== null && x instanceof WS.ReadableStream) ||
+      (typeof x.getReader === "function" && typeof x.pipeTo === "function"));
+
+  function chunkBytes(value) {
+    if (value instanceof ArrayBuffer || ArrayBuffer.isView(value)) return toU8(value);
+    throw new TypeError("body stream chunks must be Uint8Array, ArrayBuffer, or another ArrayBufferView");
+  }
+
+  // One chunk, then close. Nothing is pulled until someone reads.
+  function bytesStream(u8) {
+    let sent = false;
+    return new (webStreams().ReadableStream)({
+      pull(c) {
+        if (!sent && u8.length) c.enqueue(u8.slice());
+        sent = true;
+        c.close();
+      },
+    }, { highWaterMark: 0 });
+  }
+
+  // ---------------------------------------------------------------- Blob, File, FormData
+
+  const blobBytes = new WeakMap();
+
+  class Blob {
+    #type;
+    constructor(parts = [], options = {}) {
+      if (parts === null || typeof parts !== "object" || typeof parts[Symbol.iterator] !== "function") {
+        throw new TypeError("Blob: parts must be an iterable");
+      }
+      const list = [];
+      for (const p of parts) {
+        if (p instanceof Blob) list.push(blobBytes.get(p));
+        else if (p instanceof ArrayBuffer || ArrayBuffer.isView(p)) list.push(toU8(p));
+        else list.push(utf8(String(p)));
+      }
+      blobBytes.set(this, concatBytes(list));
+      const t = options && options.type !== undefined ? String(options.type) : "";
+      this.#type = /^[\x20-\x7e]*$/.test(t) ? t.toLowerCase() : "";
+    }
+    get size() { return blobBytes.get(this).length; }
+    get type() { return this.#type; }
+    slice(start = 0, end = undefined, contentType = "") {
+      const b = blobBytes.get(this);
+      const n = b.length;
+      const rel = (x) => {
+        x = Math.trunc(Number(x)) || 0;
+        return x < 0 ? Math.max(n + x, 0) : Math.min(x, n);
+      };
+      const s = rel(start);
+      const e = end === undefined ? n : rel(end);
+      const out = new Blob([], { type: contentType });
+      blobBytes.set(out, b.slice(s, Math.max(s, e)));
+      return out;
+    }
+    async arrayBuffer() { return toArrayBuffer(blobBytes.get(this).slice()); }
+    async bytes() { return blobBytes.get(this).slice(); }
+    async text() { return fromUtf8(blobBytes.get(this)); }
+    stream() { return bytesStream(blobBytes.get(this)); }
+    get [Symbol.toStringTag]() { return "Blob"; }
+  }
+
+  class File extends Blob {
+    #name; #lastModified;
+    constructor(bits, name, options = {}) {
+      if (arguments.length < 2) throw new TypeError("File: needs bits and a name");
+      super(bits, options);
+      this.#name = String(name);
+      const lm = options && options.lastModified !== undefined ? Number(options.lastModified) : Date.now();
+      this.#lastModified = Number.isFinite(lm) ? Math.trunc(lm) : 0;
+    }
+    get name() { return this.#name; }
+    get lastModified() { return this.#lastModified; }
+    get [Symbol.toStringTag]() { return "File"; }
+  }
+
+  function formValue(value, filename) {
+    if (!(value instanceof Blob)) return String(value);
+    if (value instanceof File && filename === undefined) return value;
+    const name = filename !== undefined ? String(filename) : value instanceof File ? value.name : "blob";
+    return new File([value], name, {
+      type: value.type, lastModified: value instanceof File ? value.lastModified : undefined,
+    });
+  }
+
+  class FormData {
+    #list = [];
+    constructor(form) {
+      if (form !== undefined) throw new TypeError("FormData: there are no form elements to read from");
+    }
+    append(name, value, filename) { this.#list.push([String(name), formValue(value, filename)]); }
+    set(name, value, filename) {
+      name = String(name);
+      const entry = [name, formValue(value, filename)];
+      const i = this.#list.findIndex(([n]) => n === name);
+      if (i < 0) this.#list.push(entry);
+      else this.#list = this.#list.filter(([n], j) => j < i || n !== name).toSpliced(i, 0, entry);
+    }
+    get(name) { name = String(name); const e = this.#list.find(([n]) => n === name); return e ? e[1] : null; }
+    getAll(name) { name = String(name); return this.#list.filter(([n]) => n === name).map(([, v]) => v); }
+    has(name) { name = String(name); return this.#list.some(([n]) => n === name); }
+    delete(name) { name = String(name); this.#list = this.#list.filter(([n]) => n !== name); }
+    forEach(cb, thisArg) { for (const [k, v] of this.#list) cb.call(thisArg, v, k, this); }
+    *entries() { for (const [k, v] of this.#list) yield [k, v]; }
+    *keys() { for (const [k] of this.#list) yield k; }
+    *values() { for (const [, v] of this.#list) yield v; }
+    [Symbol.iterator]() { return this.entries(); }
+    get [Symbol.toStringTag]() { return "FormData"; }
+  }
+
+  function encodeMultipart(fd) {
+    const boundary = "----sugarbunFormBoundary" + H.randomUUID().replace(/-/g, "");
+    const esc = (s) => s.replace(/\r/g, "%0D").replace(/\n/g, "%0A").replace(/"/g, "%22");
+    const parts = [];
+    for (const [name, value] of fd) {
+      const head = `--${boundary}\r\nContent-Disposition: form-data; name="${esc(name)}"`;
+      if (typeof value === "string") {
+        parts.push(utf8(`${head}\r\n\r\n${value.replace(/\r\n|\r|\n/g, "\r\n")}\r\n`));
+      } else {
+        parts.push(utf8(`${head}; filename="${esc(value.name)}"\r\nContent-Type: ${value.type || "application/octet-stream"}\r\n\r\n`));
+        parts.push(blobBytes.get(value), utf8("\r\n"));
+      }
+    }
+    parts.push(utf8(`--${boundary}--\r\n`));
+    return { bytes: concatBytes(parts), type: `multipart/form-data; boundary=${boundary}` };
+  }
+
+  function latin1(u8) {
+    let s = "";
+    for (let i = 0; i < u8.length; i += 8192) s += String.fromCharCode.apply(null, u8.subarray(i, i + 8192));
+    return s;
+  }
+  const latin1ToText = (s) => fromUtf8(Uint8Array.from(s, (c) => c.charCodeAt(0)));
+
+  function parseFormData(u8, type) {
+    type = String(type || "");
+    const fd = new FormData();
+    if (/^application\/x-www-form-urlencoded/i.test(type)) {
+      for (const [k, v] of new G.URLSearchParams(fromUtf8(u8))) fd.append(k, v);
+      return fd;
+    }
+    const m = /^multipart\/form-data/i.test(type) && /;\s*boundary=(?:"([^"]+)"|([^;\s]+))/i.exec(type);
+    if (!m) throw new TypeError("formData: the content type is not multipart/form-data or application/x-www-form-urlencoded");
+    const bad = () => new TypeError("formData: malformed multipart body");
+    const boundary = "--" + (m[1] || m[2]);
+    const bin = latin1(u8);
+    let pos = bin.indexOf(boundary);
+    if (pos < 0) throw bad();
+    for (;;) {
+      pos += boundary.length;
+      if (bin.startsWith("--", pos)) break;
+      if (bin.startsWith("\r\n", pos)) pos += 2;
+      const headEnd = bin.indexOf("\r\n\r\n", pos);
+      if (headEnd < 0) throw bad();
+      const head = bin.slice(pos, headEnd);
+      const next = bin.indexOf("\r\n" + boundary, headEnd + 4);
+      if (next < 0) throw bad();
+      const content = u8.slice(headEnd + 4, next);
+      const disp = (/^content-disposition:[^\r\n]*/im.exec(head) || [""])[0];
+      const name = /;\s*name="([^"]*)"/i.exec(disp);
+      if (!name) throw bad();
+      const filename = /;\s*filename="([^"]*)"/i.exec(disp);
+      const ctype = /^content-type:\s*([^\r\n]*)/im.exec(head);
+      if (filename) {
+        fd.append(latin1ToText(name[1]), new File([content], latin1ToText(filename[1]), { type: ctype ? ctype[1].trim() : "" }));
+      } else {
+        fd.append(latin1ToText(name[1]), fromUtf8(content));
+      }
+      pos = next + 2;
+    }
+    return fd;
+  }
+
+  define(G, "Blob", Blob);
+  define(G, "File", File);
+  define(G, "FormData", FormData);
+
+  // ---------------------------------------------------------------- bodies
+
   function bodyToBytes(body) {
     if (body == null) return { bytes: null, type: null };
     if (typeof body === "string") return { bytes: utf8(body), type: "text/plain;charset=UTF-8" };
@@ -493,25 +803,126 @@
       return { bytes: utf8(body.toString()), type: "application/x-www-form-urlencoded;charset=UTF-8" };
     }
     if (body instanceof ArrayBuffer || ArrayBuffer.isView(body)) return { bytes: toU8(body), type: null };
-    throw new TypeError("fetch: body must be a string, ArrayBuffer, typed array, DataView, or URLSearchParams");
+    if (body instanceof Blob) return { bytes: blobBytes.get(body).slice(), type: body.type || null };
+    if (body instanceof FormData) return encodeMultipart(body);
+    throw new TypeError("body must be a string, ArrayBuffer, typed array, DataView, Blob, FormData, URLSearchParams, or ReadableStream");
   }
 
+  // The body of a Request or Response: buffered bytes, or a guest
+  // ReadableStream. `stream` is what `.body` returns, made on first access.
+  function makeBody(init) {
+    const st = { bytes: null, source: null, type: null, used: false, taken: false, stream: null };
+    if (init == null) return st;
+    if (isStream(init)) {
+      if (init.locked) throw new TypeError("body stream is locked");
+      st.source = init;
+      return st;
+    }
+    const b = bodyToBytes(init);
+    st.bytes = b.bytes;
+    st.type = b.type;
+    return st;
+  }
+
+  function bodyStream(st) {
+    if (st.stream) return st.stream;
+    if (st.bytes === null && st.source === null) return null;
+    let reader = null;
+    const source = st.source;
+    st.stream = new (webStreams().ReadableStream)({
+      pull(c) {
+        st.used = true;
+        if (source) {
+          reader = reader || source.getReader();
+          return reader.read().then(({ done, value }) => {
+            if (done) c.close();
+            else c.enqueue(chunkBytes(value));
+          });
+        }
+        if (!st.taken && st.bytes.length) c.enqueue(st.bytes.slice());
+        st.taken = true;
+        c.close();
+      },
+      cancel(reason) {
+        st.used = true;
+        if (source) return reader ? reader.cancel(reason) : source.cancel(reason);
+      },
+    }, { highWaterMark: 0 });
+    return st.stream;
+  }
+
+  async function consumeBody(st, what, cap = Infinity) {
+    if (st.used) throw new TypeError(`${what}: body already used`);
+    if (st.stream && st.stream.locked) throw new TypeError(`${what}: body stream is locked`);
+    if (!st.source) {
+      st.used = true;
+      st.taken = true;
+      return st.bytes ? st.bytes.slice() : new Uint8Array(0);
+    }
+    const reader = bodyStream(st).getReader();
+    const chunks = [];
+    let total = 0;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.length;
+      if (total > cap) {
+        reader.cancel().catch(() => {});
+        throw new TypeError(`${what}: request body is over the ${cap}-byte cap (--max-body-mb)`);
+      }
+      chunks.push(value);
+    }
+    return concatBytes(chunks);
+  }
+
+  function teeBody(st) {
+    if (st.used || (st.stream && st.stream.locked)) throw new TypeError("body already used");
+    if (!st.source) return makeBody(st.bytes ? st.bytes.slice() : null);
+    const [a, b] = bodyStream(st).tee();
+    Object.assign(st, makeBody(a));
+    return makeBody(b);
+  }
+
+  // Body methods shared by Request and Response.
+  const bodyMixin = (C, what, state, contentType) => {
+    const ds = Object.getOwnPropertyDescriptors({
+      get body() { return bodyStream(state(this)); },
+      get bodyUsed() { return state(this).used; },
+      async arrayBuffer() { return toArrayBuffer(await consumeBody(state(this), what)); },
+      async bytes() { return consumeBody(state(this), what); },
+      async text() {
+        let u8 = await consumeBody(state(this), what);
+        if (u8.length >= 3 && u8[0] === 0xef && u8[1] === 0xbb && u8[2] === 0xbf) u8 = u8.slice(3);
+        return fromUtf8(u8);
+      },
+      async json() { return JSON.parse(await this.text()); },
+      async blob() { return new Blob([await consumeBody(state(this), what)], { type: contentType(this) || "" }); },
+      async formData() { return parseFormData(await consumeBody(state(this), what), contentType(this)); },
+    });
+    for (const d of Object.values(ds)) d.enumerable = false;
+    Object.defineProperties(C.prototype, ds);
+  };
+
   const INTERNAL = Symbol("sugarbun.internal");
+  const NULL_BODY_STATUS = [101, 103, 204, 205, 304];
 
   class Response {
-    #body; #used = false; #status; #statusText; #headers; #url = ""; #redirected = false; #type = "default";
+    #b; #status; #statusText; #headers; #url = ""; #redirected = false; #type = "default";
     constructor(body = null, init = {}) {
       init = init || {};
-      const b = bodyToBytes(body);
-      this.#body = b.bytes || new Uint8Array(0);
       this.#status = init.status === undefined ? 200 : Number(init.status);
       if (!Number.isInteger(this.#status) || this.#status < 200 || this.#status > 599) {
         if (!init[INTERNAL]) throw new RangeError("Response: status must be between 200 and 599");
       }
+      if (body != null && NULL_BODY_STATUS.includes(this.#status)) {
+        if (!init[INTERNAL]) throw new TypeError(`Response: a ${this.#status} response cannot have a body`);
+        body = null;
+      }
+      this.#b = init[INTERNAL] && init[INTERNAL].body ? init[INTERNAL].body : makeBody(body);
       this.#statusText = init.statusText === undefined ? "" : String(init.statusText);
       this.#headers = new Headers(init.headers);
-      if (b.type && !this.#headers.has("content-type")) this.#headers.set("content-type", b.type);
-      if (init[INTERNAL]) {
+      if (this.#b.type && !this.#headers.has("content-type")) this.#headers.set("content-type", this.#b.type);
+      if (init[INTERNAL] && init[INTERNAL].url !== undefined) {
         this.#url = init[INTERNAL].url;
         this.#redirected = init[INTERNAL].redirected;
         this.#type = "basic";
@@ -522,6 +933,7 @@
       if (!h.has("content-type")) h.set("content-type", "application/json");
       return new Response(JSON.stringify(data), { ...init, headers: h });
     }
+    static _body(r) { return r.#b; }
     get status() { return this.#status; }
     get statusText() { return this.#statusText; }
     get ok() { return this.#status >= 200 && this.#status <= 299; }
@@ -529,41 +941,30 @@
     get url() { return this.#url; }
     get redirected() { return this.#redirected; }
     get type() { return this.#type; }
-    get bodyUsed() { return this.#used; }
-    get body() { return null; }
-    #consume() {
-      if (this.#used) throw new TypeError("Response body already used");
-      this.#used = true;
-      return this.#body;
-    }
-    async arrayBuffer() { return toArrayBuffer(this.#consume().slice()); }
-    async bytes() { return this.#consume().slice(); }
-    async text() {
-      let u8 = this.#consume();
-      if (u8.length >= 3 && u8[0] === 0xef && u8[1] === 0xbb && u8[2] === 0xbf) u8 = u8.slice(3);
-      return fromUtf8(u8);
-    }
-    async json() { return JSON.parse(await this.text()); }
     clone() {
-      if (this.#used) throw new TypeError("Response body already used");
-      return new Response(this.#body.slice(), {
+      const body = teeBody(this.#b);
+      return new Response(null, {
         status: this.#status, statusText: this.#statusText, headers: this.#headers,
-        [INTERNAL]: this.#type === "basic" ? { url: this.#url, redirected: this.#redirected } : undefined,
+        [INTERNAL]: this.#type === "basic"
+          ? { url: this.#url, redirected: this.#redirected, body }
+          : { body },
       });
     }
   }
+  bodyMixin(Response, "Response", (r) => Response._body(r), (r) => r.headers.get("content-type"));
 
   class Request {
-    #url; #method; #headers; #body; #signal = null;
+    #url; #method; #headers; #b; #signal = null;
     constructor(input, init = {}) {
       init = init || {};
       if (input instanceof Request) {
         this.#url = input.url; this.#method = input.method;
-        this.#headers = new Headers(input.headers); this.#body = input._bytes();
+        this.#headers = new Headers(input.headers);
+        this.#b = Request._body(input);
         this.#signal = input._signal();
       } else {
         this.#url = new G.URL(input instanceof G.URL ? input.href : String(input)).href;
-        this.#method = "GET"; this.#headers = new Headers(); this.#body = null;
+        this.#method = "GET"; this.#headers = new Headers(); this.#b = makeBody(null);
       }
       if (init.method !== undefined) this.#method = String(init.method).toUpperCase();
       if (init.headers !== undefined) this.#headers = new Headers(init.headers);
@@ -572,42 +973,54 @@
         this.#signal = init.signal;
       }
       if (init.body != null) {
-        const b = bodyToBytes(init.body);
-        this.#body = b.bytes;
-        if (b.type && !this.#headers.has("content-type")) this.#headers.set("content-type", b.type);
+        this.#b = makeBody(init.body);
+        if (this.#b.type && !this.#headers.has("content-type")) this.#headers.set("content-type", this.#b.type);
       }
-      if (this.#body && (this.#method === "GET" || this.#method === "HEAD")) {
+      const hasBody = this.#b.bytes !== null || this.#b.source !== null;
+      if (hasBody && (this.#method === "GET" || this.#method === "HEAD")) {
         throw new TypeError("Request with GET/HEAD method cannot have a body");
       }
     }
+    static _body(r) { return r.#b; }
     get url() { return this.#url; }
     get method() { return this.#method; }
     get headers() { return this.#headers; }
     get signal() { return this.#signal || new AbortSignal(SIGNAL_TOKEN); }
     _signal() { return this.#signal; }
-    _bytes() { return this.#body ? this.#body.slice() : null; }
-    async text() { return this.#body ? fromUtf8(this.#body) : ""; }
-    async json() { return JSON.parse(await this.text()); }
-    async arrayBuffer() { return toArrayBuffer(this.#body ? this.#body.slice() : new Uint8Array(0)); }
+    clone() {
+      const r = new Request(this, { body: null });
+      r.#b = teeBody(this.#b);
+      return r;
+    }
   }
+  bodyMixin(Request, "Request", (r) => Request._body(r), (r) => r.headers.get("content-type"));
 
   const pending = new Map();
+  const asTypeError = (e) => (e instanceof TypeError ? e : new TypeError(e && e.message ? e.message : String(e)));
 
   function fetch(input, init) {
     return new Promise((resolve, reject) => {
+      let req;
       try {
-        const req = new Request(input, init);
-        const signal = req._signal();
+        req = new Request(input, init);
+      } catch (e) {
+        reject(asTypeError(e));
+        return;
+      }
+      const signal = req._signal();
+      if (signal && signal.aborted) {
+        reject(signal.reason);
+        return;
+      }
+      // A stream body is read to the end here, under the cap, then sent whole.
+      consumeBody(Request._body(req), "fetch", H.maxBody()).then((bytes) => {
         if (signal && signal.aborted) {
           reject(signal.reason);
           return;
         }
         const headers = [];
         req.headers.forEach((v, k) => headers.push([k, v]));
-        const id = H.fetchSend(
-          JSON.stringify({ method: req.method, url: req.url, headers }),
-          req._bytes() || new Uint8Array(0),
-        );
+        const id = H.fetchSend(JSON.stringify({ method: req.method, url: req.url, headers }), bytes);
         const entry = { resolve, reject, signal, onAbort: null };
         if (signal) {
           // Aborting stops the request in the parent, not just the promise.
@@ -619,9 +1032,7 @@
           signal.addEventListener("abort", entry.onAbort, { once: true });
         }
         pending.set(id, entry);
-      } catch (e) {
-        reject(e instanceof TypeError ? e : new TypeError(e && e.message ? e.message : String(e)));
-      }
+      }).catch((e) => reject(asTypeError(e)));
     });
   }
 
@@ -895,8 +1306,10 @@
   // ---------------------------------------------------------------- structuredClone
 
   const PLATFORM = [Headers, Request, Response, AbortSignal, AbortController, G.URL, G.URLSearchParams,
-    G.TextEncoder, G.TextDecoder, SubtleCrypto, CryptoKey, Promise, WeakMap, WeakSet,
+    G.TextEncoder, G.TextDecoder, SubtleCrypto, CryptoKey, FormData, Promise, WeakMap, WeakSet,
     typeof WeakRef === "function" ? WeakRef : null].filter(Boolean);
+  const isPlatform = (v) => PLATFORM.some((C) => v instanceof C) ||
+    (WS !== null && STREAM_NAMES.some((n) => v instanceof WS[n]));
   const ERRORS = { EvalError, RangeError, ReferenceError, SyntaxError, TypeError, URIError };
 
   function structuredClone(value, options) {
@@ -908,7 +1321,9 @@
       if (v === null || typeof v !== "object") return v;
       if (memo.has(v)) return memo.get(v);
       const keep = (out) => { memo.set(v, out); return out; };
-      if (PLATFORM.some((C) => v instanceof C)) throw fail(v.constructor && v.constructor.name || "an object");
+      if (v instanceof File) return keep(new File([v], v.name, { type: v.type, lastModified: v.lastModified }));
+      if (v instanceof Blob) return keep(new Blob([v], { type: v.type }));
+      if (isPlatform(v)) throw fail(v.constructor && v.constructor.name || "an object");
       if (Array.isArray(v)) {
         const out = keep(new Array(v.length));
         for (const k of Object.keys(v)) out[k] = clone(v[k]);
