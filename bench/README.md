@@ -36,4 +36,4 @@ cargo build --release -p sugarbun-cli
 scripts/setup-cgroup.sh -- python3 bench/warm_latency.py -n 100
 ```
 
-Run of 2026-10-27 on the same 4 vCPU VM: cold 17.4 ms median per call (p90 32.9 ms), warm 4.3 ms median round trip (p90 4.7 ms; 4.1 ms inside the supervisor), and 9.9 ms once to spawn `serve` and load the bundle. A warm call still builds a fresh JavaScriptCore context and evaluates the prelude and the bundle in it; that is most of the 4 ms.
+Run of 2026-10-27 on the same 4 vCPU VM: cold 17.4 ms median per call (p90 32.9 ms), warm 4.3 ms median round trip (p90 4.7 ms; 4.1 ms inside the supervisor), and 9.9 ms once to spawn `serve` and load the bundle. A warm call still builds a fresh JavaScriptCore context and evaluates the prelude and the bundle in it; that is most of the 4 ms. Run of 2026-10-28, after host calls and per-call grant overrides: cold 15.4 ms median (p90 26.7 ms), warm 4.0 ms median round trip (p90 4.2 ms; 3.8 ms inside the supervisor).
