@@ -51,31 +51,37 @@ There is no daemon in this layout. A warm process that evaluated each tool in-pr
 A toolkit is one module whose exported functions are tools, in AgentFlow's JSDoc format. Luke's decisions of 2026-10-27 are in [decisions](decisions.md#toolkits-and-warm-workers).
 
 ```
-sugarbun inspect tools.ts           oxc parse, nothing runs
-  -> {"tools": [ToolPreview...], "diagnostics": [{severity, message, line, column}...]}
+sugarbun inspect tools.ts [--module=NAME]     oxc parse, nothing runs
+  -> {"tools": [{export_name, name, description, args_schema, param_names,
+                 jsdoc_tags: [{name, text}], line}...],
+      "diagnostics": [{severity, message, line, column}...]}
+     code facts only: tags such as @allowNet come back raw
 
-sugarbun bundle tools.ts --toolkit -o tools.sugar     (or: bundle - --toolkit < source)
+sugarbun bundle tools.ts --toolkit [--module=NAME=FILE] -o tools.sugar   (or: bundle - --toolkit < source)
   inspect first, errors fail the bundle
-  resolve hook: only ./ ../ @agentflow/sandbox
+  resolve hook: only ./ ../ and the --module names; a --module import loads its source
   wrap: the script returns every named export, not just default
-  .sugar gains "toolkit": {"tools": [...]}
+  .sugar gains "toolkit": {"tools": [...]}, which describes and grants nothing
 
-sugarbun run tools.sugar --export get_forecast --args '{"latitude": 59.9, "longitude": 10.7}'
-  parent: named args -> positional, by param_names; net grant = @allowNet (∩ --allow-net)
+sugarbun run tools.sugar --export get_forecast --allow-net=api.open-meteo.com --args '{...}'
+  parent: named args -> positional, by param_names; grants = the flags, nothing else
   worker: prelude calls mod[export](...args)
 
 sugarbun serve        one warm worker
-  parent                               worker (same leaf, group, empty env, fd 3)
+  parent                               worker (same leaf or watchdog, group, empty env, fd 3)
   Init {mode: warm}             ->
-  Load {hash} + code            ->     bind to hash (refuse any other)
+  Load {hash} + code            ->     bind to hash (refuse any other); load-time grants stay in the parent
                                 <-     Loaded
   Call {export, args, grants}   ->     new JSC context, prelude, bundle, call
-  fetch frames, this call's grants <-> 
+  fetch frames, this call's grants <->
+  HostCall {id, name} + payload <-     sugarbun.hostCall(name, payload)
+    embedder's handler answers
+  HostResult {id, ok} + answer  ->     the guest's promise settles
                                 <-     Result {status} + value + captured stderr
   deadline passed / crash / OOM:  SIGKILL the group, reap, worker gone
 ```
 
-The pieces live in `crates/sugarbun/src/toolkit/` (the inspector, argument mapping, the net-grant intersection), `warm.rs` (`WarmWorker`: spawn, load, call, close), `worker/mod.rs` (the warm loop and `evaluate`, shared with one-shot runs), and `supervisor.rs` (`worker_command` and `FetchServer`, shared by both). `sugarbun serve` is a thin JSON-lines front end over `WarmWorker`; the Python `Worker` drives it, and the C ABI wraps `WarmWorker` directly. A warm worker is spawned from a thread that waits for it to exit, because `PR_SET_PDEATHSIG` fires when the forking thread exits.
+The pieces live in `crates/sugarbun/src/toolkit/` (the inspector, argument mapping, the net-grant intersection), `warm.rs` (`WarmWorker`: spawn, load, call, close), `worker/mod.rs` (the warm loop and `evaluate`, shared with one-shot runs), and `supervisor.rs` (`worker_command` and `FetchServer`, shared by both). `sugarbun serve` is a thin JSON-lines front end over `WarmWorker` (a stdin thread answers `host_result` lines while a call runs); the Python `Worker` drives it, and the C ABI wraps `WarmWorker` directly. The call loop waits on one channel that carries both the worker's frames and the host handler's answers, so one deadline covers fetches and host calls alike. A warm worker is spawned from a thread that waits for it to exit, because `PR_SET_PDEATHSIG` fires when the forking thread exits.
 
 A host such as AgentFlow may store the `.sugar` file, hash it, and decide who may submit it. sugarbun returns a content hash from `bundle` and then runs the path it was given. It does not lock or compare that hash. The integration note is in [decisions](decisions.md).
 
@@ -205,7 +211,7 @@ Startup sequence for `run`:
 3. `.sugar`: parse, refuse an unknown format, run the SWC pass on `code`. Do not install. Do not compare a hash.
 4. Create the supervisor channel. **Proposal:** a socketpair. One end will belong to the parent. The other is inherited across the fork and is not stdout or stderr.
 5. Fork. The child and the parent both call `setpgid`, so the worker is in its own process group before either side proceeds. The child applies rlimits, then execs the same binary as `--worker` with a cleared environment, the inherited channel, and the script.
-6. The parent, on Linux, puts that pid into a new cgroup under `SUGARBUN_CGROUP` and sets `memory.max` and `cpu.max`. If that cgroup cannot be created, the parent kills the child and exits with an error.
+6. The parent, on Linux, puts that pid into a new cgroup under `SUGARBUN_CGROUP` and sets `memory.max` and `cpu.max`. If that cgroup cannot be created, the parent kills the child and exits with an error. With no `SUGARBUN_CGROUP` at all, the parent watches the worker's memory instead and sets `RLIMIT_CPU` on one-shot runs (`sugarbun info` says which).
 7. The parent waits with the timeout and, at the same time, reads `fetch` frames. For each one it enforces the allowlist, redirects, address checks, and body caps, then performs the HTTP and writes the response. The framing is question 51. The HTTP client is question 52.
 8. On expiry the parent sends `SIGKILL` to the process group, closes the channel, and aborts every request still in flight. It then waits.
 9. The parent returns the child's stdout, which is the JSON return value, and the exit status. stderr is passed through as logs. A partial stdout from a killed child is a failure, not a result.

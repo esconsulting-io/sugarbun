@@ -21,7 +21,7 @@ Luke answered every call this page used to list as open (2026-10-26). Those answ
 - The stdout/stderr contract: stdout is exactly `JSON.stringify` of the return value, with no trailing newline. `console.*` goes to stderr. A throw, a non-JSON value, or a promise that never settles means empty stdout and a non-zero exit. Guest stacks are mapped back to the original files through the source map.
 - Grants: `--allow-net=HOST[:PORT]`, `--allow-env=NAME`, `--allow-read=PATH`, and `--ca-cert=PEM`. Lists can be comma-separated or repeated, and flags go before or after the file. Default deny. A bare flag is a usage error.
 - The parent/worker split. The parent re-execs the same binary as `--worker` with an empty environment, its own process group, and the channel on fd 3.
-  - On Linux the worker joins a cgroup v2 leaf (`memory.max`, `memory.swap.max=0`, `cpu.max`) before exec. On the deadline the parent sends `SIGKILL` to the group. Runs fail closed when `SUGARBUN_CGROUP` is unset or unusable.
+  - On Linux the worker joins a cgroup v2 leaf (`memory.max`, `memory.swap.max=0`, `cpu.max`) before exec. On the deadline the parent sends `SIGKILL` to the group. Runs fail closed when `SUGARBUN_CGROUP` is set but unusable; when it is unset (since 2026-10-28) the parent's memory watchdog and `RLIMIT_CPU` apply instead.
   - The worker exits as soon as its channel closes, on both platforms.
   - SIGTERM, SIGINT, or SIGHUP to the CLI kills the worker's group, reaps it, and removes its leaf.
 - `fetch` over the socketpair. The parent enforces:
@@ -80,7 +80,7 @@ Each of these is the default (or now the decision) from [Open questions](decisio
 | 9 flag names | Deno names. Flags go before or after the file. Bare flags grant nothing (they error). |
 | 10 domain allowlist | Decided. Host and port (a bare host is 443), exact IP literals, private ranges blocked without `--allow-private-net`, and `--ca-cert` adds to the Mozilla roots. |
 | 13 file access | As written. |
-| 14 caps | 128 MiB, 1 CPU, 30 s, overridable. Fails closed without a delegated cgroup. `SUGARBUN_CGROUP`. |
+| 14 caps | 128 MiB, 1 CPU, 30 s, overridable. `SUGARBUN_CGROUP` for a delegated cgroup; without one, a memory watchdog and `RLIMIT_CPU` (2026-10-28). |
 | 15 second process | Yes: the same binary, an internal `--worker` flag, and a process-group `SIGKILL`. |
 | 16 macOS caps | `RLIMIT_CPU` (timeout + 1 s) and the process-group kill. **Not `RLIMIT_AS`**: macOS rejects it with `EINVAL`, so memory is a 5 ms parent-side watchdog (see Known issues). |
 | 17 network | The guest has no socket API and the worker code path does no HTTP. No seccomp or network namespace. |

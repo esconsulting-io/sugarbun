@@ -173,8 +173,7 @@ class Diagnostic:
 class Inspection:
     tools: list
     """Tool previews as dicts: export_name, name, description, args_schema,
-    param_names, integration_dependencies, network_allowlist, tags, category,
-    icon, timeline_source, require_approval, line."""
+    param_names, jsdoc_tags (``[{"name", "text"}]``, uninterpreted), line."""
     diagnostics: list
     """:class:`Diagnostic` items."""
 

@@ -9,7 +9,7 @@ Commands below run from the repository root, with a built `sugarbun` on `PATH` (
 | Example | What it shows | Grants |
 | --- | --- | --- |
 | [`agents/vercel-ai-sdk.ts`](agents/vercel-ai-sdk.ts) | The Vercel AI SDK (`ai` v6) against OpenRouter: `generateText` with a tool call, `generateObject`, and `streamText` | `--allow-net=openrouter.ai --allow-env=OPENROUTER_API_TOKEN` |
-| [`toolkits/weather/`](toolkits/weather/weather.ts) | A toolkit in AgentFlow's format: three exported functions with JSDoc tags and TypeScript types, one with `@allowNet`, one relative import, no npm packages | `get_forecast` gets only its `@allowNet` host, `api.open-meteo.com`; the others get no network |
+| [`toolkits/weather/`](toolkits/weather/weather.ts) | A toolkit in AgentFlow's format: three exported functions (one an arrow function) with JSDoc tags and TypeScript types, one relative import, no npm packages | `get_forecast` needs `--allow-net=api.open-meteo.com`, the host its `@allowNet` tag names; SugarBun reports the tag and the caller grants the host |
 | [`agents/pydantic-ai-codemode/`](agents/pydantic-ai-codemode/README.md) | A Python pydantic-ai agent in code mode: the model writes one JavaScript program against the Star Wars API, and sugarbun runs it through the async Python API | the program gets only `allow_net=["swapi.dev"]`, 30 s, 128 MiB |
 
 ## agents/vercel-ai-sdk.ts
@@ -53,12 +53,12 @@ The bundle reports two warnings, and both are expected:
 
 ## toolkits/weather/
 
-Every exported function in `weather.ts` is a tool. `inspect` shows the previews (names, descriptions, `args_schema` from the parameter types, tags, `@allowNet`) without running anything:
+Every exported function in `weather.ts` is a tool. `inspect` shows the previews (names, descriptions, `args_schema` from the parameter types, and the raw JSDoc tags, `@allowNet` among them) without running anything:
 
 ```bash
 sugarbun inspect examples/toolkits/weather/weather.ts
 sugarbun run examples/toolkits/weather/weather.ts --export convert_temperature --args '{"value": 21}'
-sugarbun run examples/toolkits/weather/weather.ts --export get_forecast --args '{"latitude": 59.91, "longitude": 10.75, "days": 2}'
+sugarbun run examples/toolkits/weather/weather.ts --export get_forecast --allow-net=api.open-meteo.com --args '{"latitude": 59.91, "longitude": 10.75, "days": 2}'
 ```
 
 Bundle it once and keep a warm worker for many calls (see [Toolkits](../docs/getting-started.md#toolkits)):

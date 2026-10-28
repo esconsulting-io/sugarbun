@@ -13,7 +13,7 @@ scripts/setup-cgroup.sh -- cargo test              # isolated runs need a delega
 scripts/ci.sh                                      # everything CI runs: fmt, clippy, tests, Python, macOS type-check
 ```
 
-Isolated runs fail closed without `SUGARBUN_CGROUP`. `scripts/setup-cgroup.sh` creates `/sys/fs/cgroup/sugarbun` for your user (sudo once). With `--`, it runs the command from `/sys/fs/cgroup/sugarbun/host`, which is where a supervisor has to live.
+The tests expect `SUGARBUN_CGROUP` (without it, runs fall back to a memory watchdog, and the tests that check cgroup caps fail). `scripts/setup-cgroup.sh` creates `/sys/fs/cgroup/sugarbun` for your user (sudo once). With `--`, it runs the command from `/sys/fs/cgroup/sugarbun/host`, which is where a supervisor has to live.
 
 The package tests do not need `npm`: sugarbun never runs a package manager, and the fixtures commit their `node_modules`.
 
