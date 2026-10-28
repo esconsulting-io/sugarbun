@@ -423,8 +423,11 @@ fn a_host_that_never_answers_hits_the_call_timeout() {
         "{r}"
     );
     assert!(gone_within(pid, Duration::from_secs(2)));
-    // A late answer goes nowhere and breaks nothing.
-    s.write(json!({"op": "host_result", "id": hc["host_call"]["id"], "ok": true, "value": 1}));
+    // serve exits once the worker is gone, so a late answer either reaches
+    // a serve that drops it or meets a closed pipe. Neither may break serve.
+    let late = json!({"op": "host_result", "id": hc["host_call"]["id"], "ok": true, "value": 1});
+    let stdin = s.stdin.as_mut().unwrap();
+    let _ = writeln!(stdin, "{late}").and_then(|_| stdin.flush());
     assert_eq!(s.child.wait().unwrap().code(), Some(0));
 }
 
