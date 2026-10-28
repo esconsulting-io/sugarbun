@@ -32,6 +32,12 @@ KIT = textwrap.dedent("""
     export async function probe(host: string) {
       try { await fetch(`https://${host}/`); return "fetched"; } catch (e) { return String(e.message); }
     }
+
+    export async function ask(q: string) {
+      try { return { answer: await sugarbun.hostCall("ask", { q }) }; } catch (e) { return { error: e.message }; }
+    }
+
+    export function nothing() {}
 """)
 
 
@@ -62,27 +68,32 @@ def kit(tmp_path):
 def test_inspect_file_and_source(kit):
     i = sugarbun.inspect(kit)
     assert i.ok
-    assert [t["name"] for t in i.tools] == ["count", "spin", "boom", "probe"]
+    assert [t["name"] for t in i.tools] == ["count", "spin", "boom", "probe", "ask", "nothing"]
     assert i.tools[0]["description"] == "Counts from zero."
     assert i.tools[0]["args_schema"]["properties"]["step"] == {"type": "number", "description": "How much to add"}
-    assert i.tools[3]["network_allowlist"] == ["api.sugarbun-test.example"]
+    assert "required" not in i.tools[0]["args_schema"]
+    assert i.tools[0]["jsdoc_tags"] == [{"name": "param", "text": "step How much to add"},
+                                        {"name": "tags", "text": "demo"}]
+    assert i.tools[3]["jsdoc_tags"] == [{"name": "allowNet", "text": "api.sugarbun-test.example"}]
     bad = sugarbun.inspect_source("import x from 'lodash';\nexport * from './y.ts';\nexport const f = 1;\n")
     assert not bad.ok
     assert {d.severity for d in bad.diagnostics} == {"error", "warning"}
+    assert any(d.message == "'source' contains disallowed external import 'lodash'" for d in bad.diagnostics)
     assert any(d.message == "No exported functions found in source" for d in bad.diagnostics)
-    assert all(isinstance(d.line, int) and isinstance(d.column, int) for d in bad.diagnostics)
+    sdk = sugarbun.inspect_source("import { a } from '@host/sdk';\nexport function f() {}", modules=["@host/sdk"])
+    assert sdk.ok
 
 
 def test_inspect_async(kit):
     async def main():
         return await sugarbun.inspect_async(kit), await sugarbun.inspect_source_async("export function f(a) {}", name="t.js")
     i, j = asyncio.run(main())
-    assert len(i.tools) == 4 and j.tools[0]["param_names"] == ["a"]
+    assert len(i.tools) == 6 and j.tools[0]["param_names"] == ["a"]
 
 
 def test_bundle_toolkit_and_run_export(kit, tmp_path):
     a = sugarbun.bundle(kit, toolkit=True)
-    assert [t["export_name"] for t in a.tools] == ["count", "spin", "boom", "probe"]
+    assert [t["export_name"] for t in a.tools] == ["count", "spin", "boom", "probe", "ask", "nothing"]
     assert sugarbun.bundle(kit).tools is None
     a.write(tmp_path / "kit.sugar")
     r = sugarbun.run(tmp_path / "kit.sugar", export="count", args={"step": 4})
@@ -92,6 +103,7 @@ def test_bundle_toolkit_and_run_export(kit, tmp_path):
         sugarbun.run(kit, export="count", args={"nope": 1})
     r = asyncio.run(sugarbun.run_async(kit, export="count"))
     assert r.value == {"n": 1, "seen": 1}
+    assert sugarbun.run(kit, export="nothing").value is None
 
 
 def test_bundle_source_needs_no_files():
@@ -147,15 +159,55 @@ def test_worker_timeout_kills_it(kit):
     w.close()
 
 
-def test_worker_per_call_net_grant(kit):
+def test_worker_net_grants_come_only_from_the_caller(kit):
+    denied = "is not a granted host"
     with sugarbun.Worker.spawn() as w:
         w.load(kit)
-        allowed = w.call("probe", {"host": "api.sugarbun-test.example"}).value
-        assert "not in --allow-net" not in allowed
-        other = w.call("probe", {"host": "other.sugarbun-test.example"}).value
-        assert "not in --allow-net" in other
-        narrowed = w.call("probe", {"host": "api.sugarbun-test.example"}, allow_net=["x.sugarbun-test.example"]).value
-        assert "not in --allow-net" in narrowed
+        # @allowNet is a tag for the host to read; it grants nothing.
+        assert denied in w.call("probe", {"host": "api.sugarbun-test.example"}).value
+    with sugarbun.Worker.spawn() as w:
+        w.load(kit, allow_net=["api.sugarbun-test.example"])
+        assert denied not in w.call("probe", {"host": "api.sugarbun-test.example"}).value
+        # [] replaces the load-time grant; None keeps it.
+        assert denied in w.call("probe", {"host": "api.sugarbun-test.example"}, allow_net=[]).value
+        assert denied not in w.call("probe", {"host": "api.sugarbun-test.example"}, allow_net=None).value
+        other = w.call("probe", {"host": "x.sugarbun-test.example"}, allow_net=["x.sugarbun-test.example"]).value
+        assert denied not in other
+
+
+def test_worker_host_calls(kit):
+    seen = []
+
+    def host(name, payload):
+        seen.append((name, payload))
+        if payload["q"] == "fail":
+            raise PermissionError("not for you")
+        return {"echo": payload["q"]}
+
+    with sugarbun.Worker.spawn() as w:
+        w.load(kit)
+        assert w.call("ask", {"q": "hi"}, host_call=host).value == {"answer": {"echo": "hi"}}
+        assert w.call("ask", {"q": "fail"}, host_call=host).value == {"error": "not for you"}
+        assert "no host_call handler" in w.call("ask", {"q": "x"}).value["error"]
+        assert seen == [("ask", {"q": "hi"}), ("ask", {"q": "fail"})]
+        t = time.monotonic()
+        with pytest.raises(sugarbun.LimitError):
+            w.call("ask", {"q": "slow"}, timeout_s=0.5, host_call=lambda n, p: time.sleep(2))
+        assert time.monotonic() - t < 4
+        assert not w.alive
+
+
+def test_worker_virtual_modules(tmp_path):
+    src = "import { greet } from '@host/sdk';\nexport function hello(n: string) { return greet(n) }\n"
+    sdk = {"@host/sdk": "export const greet = (n: string) => `hi ${n}`;"}
+    with sugarbun.Worker.spawn() as w:
+        w.load_source(src, modules=sdk)
+        assert w.call("hello", {"n": "ada"}).value == "hi ada"
+    kit = sugarbun.bundle_source(src, modules=sdk)
+    (tmp_path / "kit.sugar").write_bytes(kit.bytes)
+    assert sugarbun.run(tmp_path / "kit.sugar", export="hello", args={"n": "bo"}).value == "hi bo"
+    with pytest.raises(sugarbun.PrepareError):
+        sugarbun.bundle_source(src)
 
 
 def test_worker_dies_with_its_owner(kit):
@@ -168,9 +220,16 @@ def test_worker_dies_with_its_owner(kit):
 
 
 def test_async_worker(kit):
+    async def answer(name, payload):
+        await asyncio.sleep(0.01)
+        return payload["q"].upper()
+
     async def main():
         async with await sugarbun.AsyncWorker.spawn() as w:
             await w.load(kit)
+            assert (await w.call("ask", {"q": "a"}, host_call=answer)).value == {"answer": "A"}
+            assert (await w.call("ask", {"q": "b"}, host_call=lambda n, p: p["q"] * 2)).value == {"answer": "bb"}
+            assert (await w.call("nothing")).value is None
             values = [(await w.call("count", {"step": i})).value for i in (1, 2, 3)]
             with pytest.raises(sugarbun.LimitError):
                 await w.call("spin", timeout_s=0.3)

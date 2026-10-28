@@ -21,16 +21,18 @@ concurrency cap. Cancelling the task kills the worker's process group:
 ``bundle`` returns the artifact, including a SHA-256 for you to store if you
 want one. sugarbun does not store or check it.
 
-Toolkits are modules whose exported functions are tools (AgentFlow's JSDoc
-format). ``inspect`` reads them without running anything; ``run(...,
-export=...)`` calls one; a ``Worker`` keeps one sandboxed worker process
-warm for one bundle, and every call runs in a fresh JavaScript context:
+Toolkits are modules whose exported functions are tools. ``inspect`` reads
+their names, parameters, schemas, descriptions, and raw JSDoc tags without
+running anything; ``run(..., export=...)`` calls one; a ``Worker`` keeps one
+sandboxed worker process warm for one bundle, and every call runs in a fresh
+JavaScript context. Grants come only from you, never from the bundle:
 
     preview = sugarbun.inspect("tools.ts")      # tools and diagnostics
     kit = sugarbun.bundle("tools.ts", toolkit=True)
     with sugarbun.Worker.spawn(memory_mb=128) as w:
-        w.load(kit)
-        w.call("get_forecast", {"latitude": 59.9, "longitude": 10.7}, timeout_s=10).value
+        w.load(kit, allow_net=["api.open-meteo.com"])
+        w.call("get_forecast", {"latitude": 59.9, "longitude": 10.7}, timeout_s=10,
+               host_call=lambda name, payload: {"ok": True}).value
 """
 
 from __future__ import annotations
@@ -38,13 +40,16 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import contextlib
+import inspect as inspect_module
 import shutil
 import signal
 import subprocess
+import tempfile
 import threading
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Iterable, Optional, Union
+from typing import Any, Callable, Iterable, Optional, Union
 
 from . import _sugarbun
 
@@ -60,6 +65,7 @@ __all__ = [
     "inspect_source",
     "inspect_source_async",
     "Inspection",
+    "info",
     "Diagnostic",
     "Worker",
     "AsyncWorker",
@@ -371,15 +377,17 @@ def run(
     max_stderr_bytes: int = DEFAULT_MAX_STDERR,
     max_body_mb: int = 1,
     export: Optional[str] = None,
+    modules: Optional[dict] = None,
 ) -> RunResult:
     """Run a source file or a ``.sugar`` file in the sandbox and return its JSON result.
 
     ``args`` (any JSON-serializable value) is the single argument to the
     default export. ``None`` calls it with no argument. With ``export``, the
     file is a toolkit (a source file, or a ``.sugar`` from
-    ``bundle(..., toolkit=True)``), that export is called, ``args`` is a dict
-    of named arguments, and the tool's ``@allowNet`` is the network grant
-    (narrowed to ``allow_net`` when you pass hosts). ``ca_certs`` are PEM
+    ``bundle(..., toolkit=True)``), that export is called, and ``args`` is a
+    dict of named arguments. The grants you pass are the call's only grants;
+    nothing in the toolkit adds to them. ``modules`` maps virtual module
+    names to source for a source toolkit. ``ca_certs`` are PEM
     files added to the built-in Mozilla roots for ``fetch``. ``max_body_mb``
     caps each ``fetch`` request and response body (1 to 1024 MiB). Raises a
     :class:`SugarbunError` subclass on failure. Ctrl-C kills the run.
@@ -387,7 +395,8 @@ def run(
     o = _options(allow_net, allow_env, allow_read, allow_private_net, ca_certs, timeout_s, memory_mb, cpu, cli,
                  max_stdout_bytes, max_stderr_bytes, max_body_mb)
     cli_path, argv = o.argv("run", os.fspath(path), args, export)
-    return o.spawn(cli_path, argv)
+    with _module_flags(modules) as flags:
+        return o.spawn(cli_path, argv + flags)
 
 
 async def run_async(
@@ -407,76 +416,132 @@ async def run_async(
     max_stderr_bytes: int = DEFAULT_MAX_STDERR,
     max_body_mb: int = 1,
     export: Optional[str] = None,
+    modules: Optional[dict] = None,
 ) -> RunResult:
     """Async :func:`run`. Cancelling the task kills the worker's process group."""
     o = _options(allow_net, allow_env, allow_read, allow_private_net, ca_certs, timeout_s, memory_mb, cpu, cli,
                  max_stdout_bytes, max_stderr_bytes, max_body_mb)
     cli_path, argv = o.argv("run", os.fspath(path), args, export)
-    return await o.spawn_async(cli_path, argv)
+    with _module_flags(modules) as flags:
+        return await o.spawn_async(cli_path, argv + flags)
 
 
-def bundle(entry: PathLike, *, toolkit: bool = False, cli: Optional[PathLike] = None) -> Artifact:
+@contextlib.contextmanager
+def _module_flags(modules: Optional[dict]):
+    """``--module=NAME=FILE`` flags for ``modules`` (name -> source), with the
+    sources in a private temporary directory for the length of the call."""
+    if not modules:
+        yield []
+        return
+    with tempfile.TemporaryDirectory(prefix="sugarbun-modules-") as d:
+        flags = []
+        for i, (name, source) in enumerate(modules.items()):
+            if not isinstance(name, str) or not isinstance(source, str) or "=" in name:
+                raise ValueError("modules maps module names (without '=') to source strings")
+            f = Path(d) / f"module{i}.ts"
+            f.write_text(source)
+            flags.append(f"--module={name}={f}")
+        yield flags
+
+
+def _bundle_argv(entry: PathLike, toolkit: bool, name: Optional[str] = None) -> list[str]:
+    return _sugarbun.bundle_argv(Path(entry), toolkit, name)
+
+
+def bundle(entry: PathLike, *, toolkit: bool = False, modules: Optional[dict] = None,
+           cli: Optional[PathLike] = None) -> Artifact:
     """Bundle from the installed ``node_modules`` and run both Node built-in
     checks. Returns the artifact. Runs no package manager and no sandbox.
     ``toolkit=True`` inspects the entry first (its errors fail the bundle),
-    applies the toolkit import policy, and records the tools."""
-    code, out, stderr, _ = _sugarbun.spawn(_cli(cli), _sugarbun.bundle_argv(Path(entry), toolkit), _MAX_BUNDLE)
+    applies the toolkit import policy, and records the tools. ``modules``
+    maps virtual module names to source: an import of exactly that name
+    bundles that source (in a toolkit, these are the only bare imports)."""
+    with _module_flags(modules) as flags:
+        code, out, stderr, _ = _sugarbun.spawn(_cli(cli), _bundle_argv(entry, toolkit) + flags, _MAX_BUNDLE)
     if code != 0:
         _raise(code, stderr)
     return _artifact(out)
 
 
-async def bundle_async(entry: PathLike, *, toolkit: bool = False, cli: Optional[PathLike] = None) -> Artifact:
-    code, out, stderr, _ = await _spawn_async(_cli(cli), _sugarbun.bundle_argv(Path(entry), toolkit), _MAX_BUNDLE)
+async def bundle_async(entry: PathLike, *, toolkit: bool = False, modules: Optional[dict] = None,
+                       cli: Optional[PathLike] = None) -> Artifact:
+    with _module_flags(modules) as flags:
+        code, out, stderr, _ = await _spawn_async(_cli(cli), _bundle_argv(entry, toolkit) + flags, _MAX_BUNDLE)
     if code != 0:
         _raise(code, stderr)
     return _artifact(out)
 
 
-def bundle_source(source: str, *, name: str = "toolkit.ts", toolkit: bool = True,
+def bundle_source(source: str, *, name: str = "toolkit.ts", toolkit: bool = True, modules: Optional[dict] = None,
                   cli: Optional[PathLike] = None) -> Artifact:
     """Bundle one module given as a string, with no ``node_modules``. ``name``
     picks TypeScript or JavaScript. A toolkit by default."""
-    argv = _sugarbun.bundle_argv(Path("-"), toolkit, name)
-    code, out, stderr, _ = _sugarbun.spawn(_cli(cli), argv, _MAX_BUNDLE, DEFAULT_MAX_STDERR, source.encode())
+    with _module_flags(modules) as flags:
+        argv = _bundle_argv("-", toolkit, name) + flags
+        code, out, stderr, _ = _sugarbun.spawn(_cli(cli), argv, _MAX_BUNDLE, DEFAULT_MAX_STDERR, source.encode())
     if code != 0:
         _raise(code, stderr)
     return _artifact(out)
 
 
 async def bundle_source_async(source: str, *, name: str = "toolkit.ts", toolkit: bool = True,
-                              cli: Optional[PathLike] = None) -> Artifact:
-    argv = _sugarbun.bundle_argv(Path("-"), toolkit, name)
-    code, out, stderr, _ = await _spawn_async(_cli(cli), argv, _MAX_BUNDLE, stdin=source.encode())
+                              modules: Optional[dict] = None, cli: Optional[PathLike] = None) -> Artifact:
+    with _module_flags(modules) as flags:
+        argv = _bundle_argv("-", toolkit, name) + flags
+        code, out, stderr, _ = await _spawn_async(_cli(cli), argv, _MAX_BUNDLE, stdin=source.encode())
     if code != 0:
         _raise(code, stderr)
     return _artifact(out)
 
 
-def inspect(path: PathLike, *, cli: Optional[PathLike] = None) -> Inspection:
+def _inspect_argv(target: str, modules: Optional[Iterable[str]], name: Optional[str] = None) -> list[str]:
+    argv = ["inspect", target]
+    if name is not None:
+        argv.append(f"--name={name}")
+    for m in _list("modules", modules):
+        argv.append(f"--module={m}")
+    return argv
+
+
+def inspect(path: PathLike, *, modules: Optional[Iterable[str]] = None, cli: Optional[PathLike] = None) -> Inspection:
     """A toolkit's tools and diagnostics, from a source file or a toolkit
-    ``.sugar``, without running it. Errors in the toolkit are diagnostics,
-    not exceptions; check :attr:`Inspection.ok`."""
-    code, out, stderr, _ = _sugarbun.spawn(_cli(cli), ["inspect", os.fspath(path)], _MAX_BUNDLE)
+    ``.sugar``, without running it. ``modules`` names the virtual modules
+    the source may import. Errors in the toolkit are diagnostics, not
+    exceptions; check :attr:`Inspection.ok`."""
+    code, out, stderr, _ = _sugarbun.spawn(_cli(cli), _inspect_argv(os.fspath(path), modules), _MAX_BUNDLE)
     return _inspection(code, out, stderr)
 
 
-async def inspect_async(path: PathLike, *, cli: Optional[PathLike] = None) -> Inspection:
-    code, out, stderr, _ = await _spawn_async(_cli(cli), ["inspect", os.fspath(path)], _MAX_BUNDLE)
+async def inspect_async(path: PathLike, *, modules: Optional[Iterable[str]] = None,
+                        cli: Optional[PathLike] = None) -> Inspection:
+    code, out, stderr, _ = await _spawn_async(_cli(cli), _inspect_argv(os.fspath(path), modules), _MAX_BUNDLE)
     return _inspection(code, out, stderr)
 
 
-def inspect_source(source: str, *, name: str = "toolkit.ts", cli: Optional[PathLike] = None) -> Inspection:
+def inspect_source(source: str, *, name: str = "toolkit.ts", modules: Optional[Iterable[str]] = None,
+                   cli: Optional[PathLike] = None) -> Inspection:
     """:func:`inspect` on source text."""
-    argv = ["inspect", "-", f"--name={name}"]
+    argv = _inspect_argv("-", modules, name)
     code, out, stderr, _ = _sugarbun.spawn(_cli(cli), argv, _MAX_BUNDLE, DEFAULT_MAX_STDERR, source.encode())
     return _inspection(code, out, stderr)
 
 
-async def inspect_source_async(source: str, *, name: str = "toolkit.ts", cli: Optional[PathLike] = None) -> Inspection:
-    argv = ["inspect", "-", f"--name={name}"]
+async def inspect_source_async(source: str, *, name: str = "toolkit.ts", modules: Optional[Iterable[str]] = None,
+                               cli: Optional[PathLike] = None) -> Inspection:
+    argv = _inspect_argv("-", modules, name)
     code, out, stderr, _ = await _spawn_async(_cli(cli), argv, _MAX_BUNDLE, stdin=source.encode())
     return _inspection(code, out, stderr)
+
+
+def info(*, cli: Optional[PathLike] = None) -> dict:
+    """This host's memory cap: ``{"sugarbun": version, "memory_limit": "cgroup"
+    or "watchdog", "cgroup": path or None}``. ``watchdog`` means there is no
+    delegated cgroup and the supervisor kills a worker whose memory passes
+    the cap."""
+    code, out, stderr, _ = _sugarbun.spawn(_cli(cli), ["info"])
+    if code != 0:
+        _raise(code, stderr)
+    return json.loads(out)
 
 
 class Context:
@@ -529,7 +594,7 @@ class AsyncContext(Context):
 @dataclass(frozen=True)
 class CallResult:
     value: Any
-    """The parsed JSON return value."""
+    """The parsed JSON return value (``None`` when the tool returned nothing)."""
     stderr: str
     """This call's console output."""
     wall_ms: float
@@ -545,21 +610,45 @@ def _serve_argv(memory_mb, cpu, max_stdout_bytes, max_stderr_bytes, max_body_mb)
             f"--max-body-mb={int(max_body_mb)}"]
 
 
-def _load_request(bundle: Union[PathLike, Artifact, bytes]) -> dict:
+def _grants(allow_net, allow_env, allow_read, allow_private_net, ca_certs) -> dict:
+    """Grant keys for a serve request. ``None`` leaves a key out: at load
+    that grants nothing, on a call it keeps the load-time grant. ``[]``
+    grants nothing explicitly."""
+    g = {}
+    for key, v in (("allow_net", allow_net), ("allow_env", allow_env), ("allow_read", allow_read),
+                   ("ca_certs", ca_certs)):
+        if v is not None:
+            g[key] = _list(key, v)
+    if allow_private_net is not None:
+        g["allow_private_net"] = bool(allow_private_net)
+    return g
+
+
+def _load_request(bundle: Union[PathLike, Artifact, bytes], grants: dict, modules: Optional[dict]) -> dict:
     if isinstance(bundle, Artifact):
-        return {"op": "load", "sugar": bundle.bytes.decode()}
-    if isinstance(bundle, (bytes, bytearray)):
-        return {"op": "load", "sugar": bytes(bundle).decode()}
-    return {"op": "load", "path": os.path.abspath(os.fspath(bundle))}
+        req = {"op": "load", "sugar": bundle.bytes.decode()}
+    elif isinstance(bundle, (bytes, bytearray)):
+        req = {"op": "load", "sugar": bytes(bundle).decode()}
+    else:
+        req = {"op": "load", "path": os.path.abspath(os.fspath(bundle))}
+    if modules:
+        req["modules"] = dict(modules)
+    req.update(grants)
+    return req
 
 
-def _call_request(export, args, allow_net, allow_env, allow_read, allow_private_net, ca_certs, timeout_s) -> dict:
-    return {
-        "op": "call", "export": export, "args": {} if args is None else args,
-        "allow_net": _list("allow_net", allow_net), "allow_env": _list("allow_env", allow_env),
-        "allow_read": _list("allow_read", allow_read), "allow_private_net": bool(allow_private_net),
-        "ca_certs": _list("ca_certs", ca_certs), "timeout_s": float(timeout_s),
-    }
+def _call_request(export, args, grants: dict, timeout_s) -> dict:
+    req = {"op": "call", "export": export, "args": {} if args is None else args, "timeout_s": float(timeout_s)}
+    req.update(grants)
+    return req
+
+
+def _host_result(id_, value=None, error: Optional[BaseException] = None) -> bytes:
+    if error is not None:
+        msg = {"op": "host_result", "id": id_, "ok": False, "error": str(error) or type(error).__name__}
+    else:
+        msg = {"op": "host_result", "id": id_, "ok": True, "value": value}
+    return (json.dumps(msg) + "\n").encode()
 
 
 class _Answers:
@@ -572,6 +661,8 @@ class _Answers:
         """The bound bundle's tool previews."""
         self.alive = True
         """False once the worker was killed or died."""
+        self.memory_limit: str = ""
+        """``cgroup`` or ``watchdog``: how the worker's memory is capped."""
 
     def _check(self, line: Union[str, bytes]) -> dict:
         if not line:
@@ -597,24 +688,34 @@ class _Answers:
         return CallResult(value=r["value"], stderr=r["stderr"], wall_ms=r["wall_ms"])
 
 
+def _ready(first: bytes) -> dict:
+    return json.loads(first)
+
+
 class Worker(_Answers):
     """One warm sandboxed worker process, bound to one toolkit bundle.
 
     ``Worker.spawn`` starts ``sugarbun serve``, which starts the worker under
-    the memory and CPU caps. ``load`` binds it to one bundle (by hash); loading
-    another bundle raises :class:`UsageError`. Every ``call`` runs in a brand-new
-    JavaScript global context with that call's grants and timeout, so no
-    globals or module state carry over. A timeout, a crash, or the memory cap
-    kills the worker: the call raises with ``worker_alive = False`` and
-    :attr:`alive` turns false, so spawn a new one. One call at a time per
+    the memory and CPU caps. ``load`` binds it to one bundle (by hash) with
+    the grants every call gets; loading another bundle raises
+    :class:`UsageError`. Every ``call`` runs in a brand-new JavaScript global
+    context, so no globals or module state carry over. A grant argument left
+    ``None`` on a call keeps the load-time grant; any other value (``[]``
+    too) replaces it for that call. Nothing in the bundle grants anything.
+    ``host_call(name, payload)`` answers the guest's
+    ``sugarbun.hostCall(name, payload)``; what it returns (JSON) resolves the
+    guest's promise, and an exception rejects it. A timeout, a crash, or the
+    memory cap kills the worker: the call raises with ``worker_alive = False``
+    and :attr:`alive` turns false, so spawn a new one. One call at a time per
     worker; pooling and routing are the caller's.
     """
 
-    def __init__(self, proc: "subprocess.Popen[bytes]", pid: int):
+    def __init__(self, proc: "subprocess.Popen[bytes]", ready: dict):
         self._reset()
         self._proc = proc
-        self.pid = pid
+        self.pid = ready["worker_pid"]
         """The worker process id."""
+        self.memory_limit = ready.get("memory_limit", "")
         self._lock = threading.Lock()
 
     @classmethod
@@ -634,37 +735,67 @@ class Worker(_Answers):
             _raise(proc.returncode or 5, stderr)
         # serve writes nothing on stderr after it is ready; drain it anyway.
         threading.Thread(target=proc.stderr.read, daemon=True).start()
-        return cls(proc, json.loads(first)["worker_pid"])
+        return cls(proc, _ready(first))
 
-    def _ask(self, req: dict) -> bytes:
-        if not self.alive:
-            raise SandboxError("error: the worker is gone; spawn a new one", 5, "")
+    def _ask(self, req: dict, host_call: Optional[Callable[[str, Any], Any]] = None) -> bytes:
         with self._lock:
+            if not self.alive:
+                raise SandboxError("error: the worker is gone; spawn a new one", 5, "")
             try:
                 self._proc.stdin.write((json.dumps(req) + "\n").encode())
                 self._proc.stdin.flush()
-                return self._proc.stdout.readline()
+                while True:
+                    line = self._proc.stdout.readline()
+                    if not line.startswith(b'{"host_call"'):
+                        return line
+                    hc = json.loads(line)["host_call"]
+                    try:
+                        if host_call is None:
+                            raise LookupError(f"no host_call handler for {hc['name']!r}")
+                        reply = _host_result(hc["id"], host_call(hc["name"], hc["payload"]))
+                    except Exception as e:  # the guest's promise rejects with it
+                        reply = _host_result(hc["id"], error=e)
+                    try:
+                        self._proc.stdin.write(reply)
+                        self._proc.stdin.flush()
+                    except OSError:
+                        pass  # the call already ended (timeout); its answer line follows
             except BaseException:
                 self._kill()
                 raise
 
-    def load(self, bundle: Union[PathLike, Artifact, bytes]) -> str:
+    def load(self, bundle: Union[PathLike, Artifact, bytes], *, allow_net: Optional[Iterable[str]] = None,
+             allow_env: Optional[Iterable[str]] = None, allow_read: Optional[Iterable[PathLike]] = None,
+             allow_private_net: Optional[bool] = None, ca_certs: Optional[Iterable[PathLike]] = None,
+             modules: Optional[dict] = None) -> str:
         """Bind to a toolkit: a path (source or toolkit ``.sugar``), an
-        :class:`Artifact`, or ``.sugar`` bytes. Returns the bundle hash."""
-        return self._loaded(self._ask(_load_request(bundle)))
+        :class:`Artifact`, or ``.sugar`` bytes, with the grants every call
+        gets. ``modules`` maps virtual module names to source when bundling a
+        source path. Returns the bundle hash. Loading the bound bundle again
+        replaces the grants."""
+        g = _grants(allow_net, allow_env, allow_read, allow_private_net, ca_certs)
+        return self._loaded(self._ask(_load_request(bundle, g, modules)))
 
-    def load_source(self, source: str, *, name: str = "toolkit.ts") -> str:
+    def load_source(self, source: str, *, name: str = "toolkit.ts", allow_net: Optional[Iterable[str]] = None,
+                    allow_env: Optional[Iterable[str]] = None, allow_read: Optional[Iterable[PathLike]] = None,
+                    allow_private_net: Optional[bool] = None, ca_certs: Optional[Iterable[PathLike]] = None,
+                    modules: Optional[dict] = None) -> str:
         """Bundle source text as a toolkit (no ``node_modules``) and bind to it."""
-        return self._loaded(self._ask({"op": "load", "source": source, "name": name}))
+        req = {"op": "load", "source": source, "name": name}
+        if modules:
+            req["modules"] = dict(modules)
+        req.update(_grants(allow_net, allow_env, allow_read, allow_private_net, ca_certs))
+        return self._loaded(self._ask(req))
 
     def call(self, export: str, args: Optional[dict] = None, *, allow_net: Optional[Iterable[str]] = None,
              allow_env: Optional[Iterable[str]] = None, allow_read: Optional[Iterable[PathLike]] = None,
-             allow_private_net: bool = False, ca_certs: Optional[Iterable[PathLike]] = None,
-             timeout_s: float = 30) -> CallResult:
-        """Call one export with named ``args``. The network grant is the tool's
-        ``@allowNet``, narrowed to ``allow_net`` when you pass hosts."""
-        req = _call_request(export, args, allow_net, allow_env, allow_read, allow_private_net, ca_certs, timeout_s)
-        return self._called(self._ask(req))
+             allow_private_net: Optional[bool] = None, ca_certs: Optional[Iterable[PathLike]] = None,
+             timeout_s: float = 30, host_call: Optional[Callable[[str, Any], Any]] = None) -> CallResult:
+        """Call one export with named ``args``. ``host_call(name, payload)``
+        answers the guest's host calls; it runs while the call's timeout
+        keeps counting."""
+        g = _grants(allow_net, allow_env, allow_read, allow_private_net, ca_certs)
+        return self._called(self._ask(_call_request(export, args, g, timeout_s), host_call))
 
     def _kill(self) -> None:
         self.alive = False
@@ -692,17 +823,20 @@ class Worker(_Answers):
         proc = getattr(self, "_proc", None)
         if proc is not None and proc.poll() is None:
             proc.kill()
+            proc.wait()
 
 
 class AsyncWorker(_Answers):
     """:class:`Worker` on asyncio. ``await AsyncWorker.spawn(...)``, then
-    ``await w.load(...)`` and ``await w.call(...)``. Cancelling a call kills
-    the worker."""
+    ``await w.load(...)`` and ``await w.call(...)``. ``host_call`` may be a
+    plain function or a coroutine function. Cancelling a call kills the
+    worker."""
 
-    def __init__(self, proc, pid: int):
+    def __init__(self, proc, ready: dict):
         self._reset()
         self._proc = proc
-        self.pid = pid
+        self.pid = ready["worker_pid"]
+        self.memory_limit = ready.get("memory_limit", "")
         self._lock = asyncio.Lock()
 
     @classmethod
@@ -711,8 +845,9 @@ class AsyncWorker(_Answers):
                     cli: Optional[PathLike] = None) -> "AsyncWorker":
         argv = _serve_argv(memory_mb, cpu, max_stdout_bytes, max_stderr_bytes, max_body_mb)
         exe = _cli(cli)
-        # One answer line carries a result and its stderr, JSON-escaped.
-        limit = 8 * (int(max_stdout_bytes) + int(max_stderr_bytes)) + (1 << 20)
+        # One answer line carries a result and its stderr, JSON-escaped; a
+        # host-call line carries a payload of up to max_body_mb.
+        limit = 8 * (int(max_stdout_bytes) + int(max_stderr_bytes) + int(max_body_mb) * 1024 * 1024) + (1 << 20)
         try:
             proc = await asyncio.create_subprocess_exec(
                 exe, *argv, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
@@ -725,34 +860,65 @@ class AsyncWorker(_Answers):
             stderr = (await proc.stderr.read()).decode(errors="replace")
             await proc.wait()
             _raise(proc.returncode or 5, stderr)
-        w = cls(proc, json.loads(first)["worker_pid"])
+        w = cls(proc, _ready(first))
         w._drain = asyncio.ensure_future(proc.stderr.read())
         return w
 
-    async def _ask(self, req: dict) -> bytes:
-        if not self.alive:
-            raise SandboxError("error: the worker is gone; spawn a new one", 5, "")
+    async def _ask(self, req: dict, host_call=None) -> bytes:
         async with self._lock:
+            if not self.alive:
+                raise SandboxError("error: the worker is gone; spawn a new one", 5, "")
             try:
                 self._proc.stdin.write((json.dumps(req) + "\n").encode())
                 await self._proc.stdin.drain()
-                return await self._proc.stdout.readline()
+                while True:
+                    line = await self._proc.stdout.readline()
+                    if not line.startswith(b'{"host_call"'):
+                        return line
+                    hc = json.loads(line)["host_call"]
+                    try:
+                        if host_call is None:
+                            raise LookupError(f"no host_call handler for {hc['name']!r}")
+                        value = host_call(hc["name"], hc["payload"])
+                        if inspect_module.isawaitable(value):
+                            value = await value
+                        reply = _host_result(hc["id"], value)
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as e:
+                        reply = _host_result(hc["id"], error=e)
+                    try:
+                        self._proc.stdin.write(reply)
+                        await self._proc.stdin.drain()
+                    except OSError:
+                        pass  # the call already ended (timeout); its answer line follows
             except BaseException:
                 await self._kill()
                 raise
 
-    async def load(self, bundle: Union[PathLike, Artifact, bytes]) -> str:
-        return self._loaded(await self._ask(_load_request(bundle)))
+    async def load(self, bundle: Union[PathLike, Artifact, bytes], *, allow_net: Optional[Iterable[str]] = None,
+                   allow_env: Optional[Iterable[str]] = None, allow_read: Optional[Iterable[PathLike]] = None,
+                   allow_private_net: Optional[bool] = None, ca_certs: Optional[Iterable[PathLike]] = None,
+                   modules: Optional[dict] = None) -> str:
+        g = _grants(allow_net, allow_env, allow_read, allow_private_net, ca_certs)
+        return self._loaded(await self._ask(_load_request(bundle, g, modules)))
 
-    async def load_source(self, source: str, *, name: str = "toolkit.ts") -> str:
-        return self._loaded(await self._ask({"op": "load", "source": source, "name": name}))
+    async def load_source(self, source: str, *, name: str = "toolkit.ts", allow_net: Optional[Iterable[str]] = None,
+                          allow_env: Optional[Iterable[str]] = None, allow_read: Optional[Iterable[PathLike]] = None,
+                          allow_private_net: Optional[bool] = None, ca_certs: Optional[Iterable[PathLike]] = None,
+                          modules: Optional[dict] = None) -> str:
+        req = {"op": "load", "source": source, "name": name}
+        if modules:
+            req["modules"] = dict(modules)
+        req.update(_grants(allow_net, allow_env, allow_read, allow_private_net, ca_certs))
+        return self._loaded(await self._ask(req))
 
     async def call(self, export: str, args: Optional[dict] = None, *, allow_net: Optional[Iterable[str]] = None,
                    allow_env: Optional[Iterable[str]] = None, allow_read: Optional[Iterable[PathLike]] = None,
-                   allow_private_net: bool = False, ca_certs: Optional[Iterable[PathLike]] = None,
-                   timeout_s: float = 30) -> CallResult:
-        req = _call_request(export, args, allow_net, allow_env, allow_read, allow_private_net, ca_certs, timeout_s)
-        return self._called(await self._ask(req))
+                   allow_private_net: Optional[bool] = None, ca_certs: Optional[Iterable[PathLike]] = None,
+                   timeout_s: float = 30, host_call=None) -> CallResult:
+        g = _grants(allow_net, allow_env, allow_read, allow_private_net, ca_certs)
+        return self._called(await self._ask(_call_request(export, args, g, timeout_s), host_call))
 
     async def _kill(self) -> None:
         self.alive = False
