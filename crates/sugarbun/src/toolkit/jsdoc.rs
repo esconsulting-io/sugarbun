@@ -1,7 +1,7 @@
 //! The JSDoc block above a tool: body text and `@tag` lines.
 
-/// One `@tag`, with its text (continuation lines joined by a space) and the
-/// 0-based line inside the comment where it starts.
+/// One `@tag`, with its text (continuation lines kept, joined by `\n`) and
+/// the 0-based line inside the comment where it starts.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Tag {
     pub name: String,
@@ -18,11 +18,8 @@ pub struct JsDoc {
 
 /// Parse the full comment text, `/** ... */` included.
 pub fn parse(comment: &str) -> JsDoc {
-    let inner = comment
-        .strip_prefix("/**")
-        .unwrap_or(comment)
-        .strip_suffix("*/")
-        .unwrap_or(comment);
+    let inner = comment.strip_prefix("/**").unwrap_or(comment);
+    let inner = inner.strip_suffix("*/").unwrap_or(inner);
     let mut doc = JsDoc::default();
     let mut body: Vec<&str> = Vec::new();
     for (i, raw) in inner.lines().enumerate() {
@@ -42,18 +39,16 @@ pub fn parse(comment: &str) -> JsDoc {
                 line: i as u32,
             });
         } else if let Some(tag) = doc.tags.last_mut() {
-            let t = line.trim();
-            if !t.is_empty() {
-                if !tag.text.is_empty() {
-                    tag.text.push(' ');
-                }
-                tag.text.push_str(t);
-            }
+            tag.text.push('\n');
+            tag.text.push_str(line.trim());
         } else {
             body.push(line);
         }
     }
     doc.body = body.join("\n").trim().to_string();
+    for t in &mut doc.tags {
+        t.text = t.text.trim().to_string();
+    }
     doc
 }
 
@@ -112,9 +107,16 @@ mod tests {
         assert_eq!(d.body, "Look up the weather.\nSecond line.");
         assert_eq!(d.tags.len(), 3);
         assert_eq!(d.tags[0].name, "param");
-        assert_eq!(d.tags[0].text, "city The city name, in English");
+        assert_eq!(d.tags[0].text, "city The city\nname, in English");
         assert_eq!(d.tags[0].line, 4);
         assert_eq!(d.tags[2].text, "");
+    }
+
+    #[test]
+    fn unterminated_comment_keeps_its_text() {
+        let d = parse("/** Body\n * @name x");
+        assert_eq!(d.body, "Body");
+        assert_eq!(d.tags[0].text, "x");
     }
 
     #[test]

@@ -1366,10 +1366,43 @@
 
   // ---------------------------------------------------------------- sugarbun
 
+  // Host calls: a named request with a JSON payload, answered by the
+  // embedder's callback. What the names mean is the embedder's business.
+  const hostPending = new Map();
+  function hostCall(name, payload = null) {
+    const json = JSON.stringify(payload === undefined ? null : payload);
+    if (json === undefined) return Promise.reject(new TypeError("the host call payload has no JSON form"));
+    let id;
+    try {
+      id = H.hostSend(String(name), json);
+    } catch (e) {
+      return Promise.reject(e);
+    }
+    return new Promise((resolve, reject) => hostPending.set(id, { resolve, reject }));
+  }
+  function settleHost(id, ok, text) {
+    const p = hostPending.get(id);
+    if (!p) return;
+    hostPending.delete(id);
+    if (!ok) {
+      p.reject(new Error(text));
+      return;
+    }
+    let value;
+    try {
+      value = JSON.parse(text);
+    } catch (e) {
+      p.reject(new TypeError("the host answered with invalid JSON"));
+      return;
+    }
+    p.resolve(value);
+  }
+
   const sugarbun = Object.freeze({
     env: Object.freeze({ get: (name) => H.envGet(String(name)) }),
     readText: (path) => H.readText(String(path)),
     readBytes: (path) => H.readBytes(String(path)),
+    hostCall,
   });
   define(G, "sugarbun", sugarbun);
 
@@ -1377,7 +1410,7 @@
 
   function encodeResult(v) {
     const t = typeof v;
-    if (v === undefined) throw new TypeError("the tool returned undefined, which is not JSON");
+    if (v === undefined) return "null";
     if (t === "function" || t === "bigint" || t === "symbol") {
       throw new TypeError(`the tool returned a ${t}, which is not JSON`);
     }
@@ -1431,6 +1464,7 @@
       H.fail(...errorParts(e));
     },
     settleFetch,
+    settleHost,
     fireTimer,
   };
 })

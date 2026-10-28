@@ -2,14 +2,14 @@
 //!
 //! * [`inspect_source`] / [`inspect_path`] read the tools out of a module
 //!   without running it (a static parse with oxc) and report structured
-//!   diagnostics.
+//!   diagnostics. They report code facts only: names, parameters, an input
+//!   schema, the description, and the raw JSDoc tags. They do not interpret
+//!   tags such as `@allowNet`; that is the embedder's job.
 //! * [`map_args`] turns a call's named arguments into the export's
 //!   positional parameters, by `param_names`.
-//! * [`effective_grants`] narrows a call's network grant to the tool's
-//!   `@allowNet`.
 //!
-//! The format is AgentFlow's (JSDoc tags on `export function` declarations,
-//! TypeScript parameter types for `args_schema`); see docs/decisions.md.
+//! Nothing in a toolkit grants anything: network hosts, environment names,
+//! and read paths come only from the caller.
 
 mod inspect;
 mod jsdoc;
@@ -19,49 +19,38 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::permissions::Grants;
 use crate::{Error, Result};
 
-pub use inspect::inspect_source;
-
-/// The one bare specifier a toolkit may import. Everything else must be
-/// relative (`./`, `../`).
-pub const SANDBOX_MODULE: &str = "@agentflow/sandbox";
-
-/// At most this many hosts in one `@allowNet`.
-pub const MAX_ALLOW_NET: usize = 10;
+pub use inspect::{inspect_source, inspect_source_with};
 
 /// One exported function, as `sugarbun inspect` reports it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ToolPreview {
     /// The JavaScript export the call goes to.
     pub export_name: String,
-    /// `@name`, else the export name.
+    /// A non-empty `@name` tag, else the export name.
     pub name: String,
+    /// A non-empty `@description` tag, else the JSDoc body text, else the
+    /// export name with underscores turned into spaces.
     pub description: String,
-    /// JSON Schema (an object) for the named arguments.
+    /// JSON Schema (an object) for the named arguments, from the parameter
+    /// types (or literal defaults), with `@param` text as descriptions.
     pub args_schema: Value,
     /// Parameter names in declaration order: named arguments map onto
     /// positional parameters by this list.
     pub param_names: Vec<String>,
-    pub integration_dependencies: Vec<IntegrationDependency>,
-    /// `@allowNet` hostnames. Empty means the tool gets no network.
-    pub network_allowlist: Vec<String>,
-    pub tags: Vec<String>,
-    /// `@category` or `@group`.
-    pub category: Option<String>,
-    pub icon: Option<String>,
-    pub timeline_source: Option<String>,
-    pub require_approval: bool,
+    /// Every JSDoc tag on the tool, in order, uninterpreted.
+    pub jsdoc_tags: Vec<JsDocTag>,
     /// 1-based line of the export in the source.
     pub line: u32,
 }
 
+/// One JSDoc tag: `@name` without the `@`, and the rest of the tag's text
+/// (continuation lines joined by `\n`, trimmed).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct IntegrationDependency {
-    pub integration_id: String,
-    /// `required` or `optional`.
-    pub mode: String,
+pub struct JsDocTag {
+    pub name: String,
+    pub text: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -119,7 +108,8 @@ impl Inspection {
 }
 
 /// Inspect a source file, or read the tools recorded in a toolkit `.sugar`.
-pub fn inspect_path(path: &Path) -> Result<Inspection> {
+/// `modules` names the embedder's virtual modules the source may import.
+pub fn inspect_path(path: &Path, modules: &[String]) -> Result<Inspection> {
     match crate::file_kind(path)? {
         crate::FileKind::Source => {
             let text = std::fs::read_to_string(path)
@@ -128,7 +118,7 @@ pub fn inspect_path(path: &Path) -> Result<Inspection> {
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_default();
-            Ok(inspect_source(&text, &name))
+            Ok(inspect_source_with(&text, &name, modules))
         }
         crate::FileKind::Sugar => {
             let a = crate::artifact::read_sugar(path)?;
@@ -151,10 +141,10 @@ pub fn inspect_path(path: &Path) -> Result<Inspection> {
     }
 }
 
-/// Whether a toolkit may import `spec`: relative paths and
-/// [`SANDBOX_MODULE`] only.
-pub fn import_allowed(spec: &str) -> bool {
-    spec.starts_with("./") || spec.starts_with("../") || spec == SANDBOX_MODULE
+/// Whether a toolkit may import `spec`: relative paths, and the names of
+/// virtual modules the embedder supplies.
+pub fn import_allowed(spec: &str, modules: &[String]) -> bool {
+    spec.starts_with("./") || spec.starts_with("../") || modules.iter().any(|m| m == spec)
 }
 
 /// The positional parameters for a call, as a JSON array the prelude
@@ -196,30 +186,6 @@ pub fn map_args(tool: &ToolPreview, args: &Value) -> Result<String> {
         "args": Value::Object(obj.clone()),
     });
     Ok(call.to_string())
-}
-
-/// The grants for one call of `tool`: the caller's grants with the network
-/// narrowed to the tool's `@allowNet` (port 443). When the caller granted
-/// hosts too, only hosts on both lists remain. A tool without `@allowNet`
-/// gets no network.
-pub fn effective_grants(tool: &ToolPreview, caller: &Grants) -> Grants {
-    let caller_set_net = !caller.net.is_empty();
-    let mut g = caller.clone();
-    let mut tool_net = Grants::default();
-    for h in &tool.network_allowlist {
-        // Validated by inspect; a host that does not parse is dropped.
-        let _ = tool_net.add_net_host(h);
-    }
-    g.net = if caller_set_net {
-        tool_net
-            .net
-            .into_iter()
-            .filter(|n| caller.net.contains(n))
-            .collect()
-    } else {
-        tool_net.net
-    };
-    g
 }
 
 #[cfg(test)]

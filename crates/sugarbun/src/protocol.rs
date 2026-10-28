@@ -37,6 +37,12 @@ pub const MAX_IN_FLIGHT: usize = 8;
 /// At most this many `fetch` calls in one run, in total.
 pub const MAX_FETCHES_PER_RUN: usize = 1024;
 
+/// At most this many `sugarbun.hostCall` calls may wait on the host.
+pub const MAX_HOST_CALLS_IN_FLIGHT: usize = 8;
+
+/// The longest host-call name.
+pub const MAX_HOST_CALL_NAME: usize = 128;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Mode {
@@ -84,6 +90,9 @@ pub enum WorkerMsg {
         url: String,
         headers: Vec<(String, String)>,
     },
+    /// `sugarbun.hostCall(name, payload)`: the body is the payload as JSON.
+    /// The parent answers with [`ParentMsg::HostResult`] for the same id.
+    HostCall { id: u32, name: String },
     /// Answer to [`ParentMsg::Load`]. `error` is set when the worker refused.
     Loaded { hash: String, error: Option<String> },
     /// Answer to [`ParentMsg::Call`]. The body is `value_len` bytes of value
@@ -126,6 +135,12 @@ pub enum ParentMsg {
     /// rejected the promise; this only releases the worker's slot.
     Aborted {
         id: u32,
+    },
+    /// Answer to [`WorkerMsg::HostCall`]. The body is the result as JSON
+    /// when `ok`, else the error message.
+    HostResult {
+        id: u32,
+        ok: bool,
     },
     /// Warm worker: bind to this bundle (code in the body). A worker bound
     /// to another hash refuses.

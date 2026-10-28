@@ -1,13 +1,18 @@
 //! Static discovery of a toolkit's tools with the oxc parser. Nothing runs.
+//!
+//! Only code facts come out: each tool's name, description, parameter
+//! names, an input schema from the TypeScript types (or literal defaults),
+//! and the raw JSDoc tags. What a tag such as `@allowNet` means is the
+//! host's business. Error messages use AgentFlow's wording where AgentFlow
+//! has one.
 
 use std::collections::{HashMap, HashSet};
-use std::net::IpAddr;
 
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
     BindingPattern, Declaration, Expression, FormalParameter, FormalParameters, Function,
     ModuleDeclaration, PropertyKey, Statement, TSModuleReference, TSSignature, TSType, TSTypeName,
-    VariableDeclaration, VariableDeclarationKind,
+    UnaryOperator, VariableDeclaration, VariableDeclarationKind,
 };
 use oxc_ast_visit::{Visit, walk};
 use oxc_parser::Parser;
@@ -15,10 +20,7 @@ use oxc_span::{GetSpan, SourceType, Span};
 use serde_json::{Map, Value, json};
 
 use super::jsdoc::{self, JsDoc};
-use super::{
-    InspectDiagnostic, Inspection, IntegrationDependency, MAX_ALLOW_NET, SANDBOX_MODULE, Severity,
-    ToolPreview, import_allowed,
-};
+use super::{InspectDiagnostic, Inspection, JsDocTag, Severity, ToolPreview, import_allowed};
 
 struct Lines {
     starts: Vec<usize>,
@@ -31,14 +33,15 @@ impl Lines {
         Lines { starts }
     }
 
-    /// 1-based line and column (in characters) of a byte offset.
+    /// 1-based line and column of a byte offset. The column counts Unicode
+    /// characters (not bytes) from the start of the line.
     fn at(&self, src: &str, offset: u32) -> (u32, u32) {
-        let off = (offset as usize).min(src.len());
+        let mut off = (offset as usize).min(src.len());
+        while !src.is_char_boundary(off) {
+            off -= 1;
+        }
         let line = self.starts.partition_point(|s| *s <= off) - 1;
-        let col = src
-            .get(self.starts[line]..off)
-            .map(|s| s.chars().count())
-            .unwrap_or(0);
+        let col = src[self.starts[line]..off].chars().count();
         (line as u32 + 1, col as u32 + 1)
     }
 }
@@ -46,6 +49,7 @@ impl Lines {
 struct Inspector<'s> {
     src: &'s str,
     lines: Lines,
+    modules: &'s [String],
     diagnostics: Vec<InspectDiagnostic>,
 }
 
@@ -68,22 +72,11 @@ impl Inspector<'_> {
         self.push(Severity::Warning, offset, message);
     }
 
-    fn error_at_line(&mut self, line: u32, message: String) {
-        self.diagnostics.push(InspectDiagnostic {
-            severity: Severity::Error,
-            message,
-            line,
-            column: 1,
-        });
-    }
-
     fn check_import(&mut self, spec: &str, offset: u32) {
-        if !import_allowed(spec) {
+        if !import_allowed(spec, self.modules) {
             self.error(
                 offset,
-                format!(
-                    "import {spec:?} is not allowed in a toolkit; imports must be relative (./ or ../) or {SANDBOX_MODULE:?}"
-                ),
+                format!("'source' contains disallowed external import '{spec}'"),
             );
         }
     }
@@ -164,7 +157,14 @@ fn const_functions<'f, 'a>(
 
 /// Read the tools out of `source` without running it. `filename` picks
 /// TypeScript or JavaScript by extension (TypeScript when it has none).
+/// No bare imports are allowed.
 pub fn inspect_source(source: &str, filename: &str) -> Inspection {
+    inspect_source_with(source, filename, &[])
+}
+
+/// [`inspect_source`], also allowing imports of the embedder's virtual
+/// modules named in `modules`.
+pub fn inspect_source_with(source: &str, filename: &str, modules: &[String]) -> Inspection {
     let source_type = SourceType::from_path(filename)
         .unwrap_or_else(|_| SourceType::ts())
         .with_module(true);
@@ -173,11 +173,19 @@ pub fn inspect_source(source: &str, filename: &str) -> Inspection {
     let mut ins = Inspector {
         src: source,
         lines: Lines::new(source),
+        modules,
         diagnostics: Vec::new(),
     };
     for d in ret.diagnostics.iter() {
         let offset = d.labels.first().map(|l| l.offset()).unwrap_or(0);
-        ins.error(offset, format!("syntax error: {}", d.message));
+        let (line, column) = ins.lines.at(source, offset);
+        let msg = d.message.trim_end_matches('.');
+        ins.error(
+            offset,
+            format!(
+                "JavaScript syntax error at line {line}, column {column}: {msg}. Correct the function and validate again."
+            ),
+        );
     }
     if ret.fatal_error || !ret.diagnostics.is_empty() {
         return Inspection {
@@ -193,6 +201,7 @@ pub fn inspect_source(source: &str, filename: &str) -> Inspection {
         .filter(|c| c.is_block() && c.span.source_text(source).starts_with("/**"))
         .map(|c| c.span)
         .collect();
+    let comments: Vec<Span> = program.comments.iter().map(|c| c.span).collect();
 
     // Top-level functions an `export { name }` list may refer to:
     // name -> (statement start, function start, parameters).
@@ -214,6 +223,8 @@ pub fn inspect_source(source: &str, filename: &str) -> Inspection {
     }
 
     let mut candidates: Vec<Candidate> = Vec::new();
+    // Exported names with a body-less signature: (name, offset, declare).
+    let mut signatures: Vec<(String, u32, bool)> = Vec::new();
     for stmt in &program.body {
         let Some(decl) = stmt.as_module_declaration() else {
             continue;
@@ -238,15 +249,23 @@ pub fn inspect_source(source: &str, filename: &str) -> Inspection {
                         .into(),
                 );
             }
+            ModuleDeclaration::ExportDefaultDeclaration(d) => ins.error(
+                d.span.start,
+                "export default is not supported in a toolkit; export each tool by name".into(),
+            ),
             ModuleDeclaration::ExportDeclaration(d) => match &d.declaration {
                 Declaration::FunctionDeclaration(f) => {
-                    if let (Some(name), Some((at, params))) = (f.name(), declared(f)) {
-                        candidates.push(Candidate {
+                    let Some(name) = f.name() else { continue };
+                    match declared(f) {
+                        Some((at, params)) => candidates.push(Candidate {
                             export_name: name.as_str().to_string(),
                             doc_anchor: d.span.start,
                             at,
                             params,
-                        });
+                        }),
+                        None => {
+                            signatures.push((name.as_str().to_string(), d.span.start, f.declare))
+                        }
                     }
                 }
                 Declaration::VariableDeclaration(v) => {
@@ -270,8 +289,17 @@ pub fn inspect_source(source: &str, filename: &str) -> Inspection {
                 for s in &d.specifiers {
                     let local = s.local.name();
                     if let Some((anchor, at, params)) = local_fns.get(local.as_str()) {
+                        let exported = s.exported.name().as_str().to_string();
+                        if exported == "default" {
+                            ins.error(
+                                d.span.start,
+                                "export default is not supported in a toolkit; export each tool by name"
+                                    .into(),
+                            );
+                            continue;
+                        }
                         candidates.push(Candidate {
-                            export_name: s.exported.name().as_str().to_string(),
+                            export_name: exported,
                             doc_anchor: *anchor,
                             at: *at,
                             params,
@@ -294,26 +322,56 @@ pub fn inspect_source(source: &str, filename: &str) -> Inspection {
     }
     .visit_program(program);
 
+    let overloaded: HashSet<String> = signatures
+        .iter()
+        .filter(|(_, _, declare)| !declare)
+        .map(|(n, _, _)| n.clone())
+        .collect();
+    for (name, at, declare) in &signatures {
+        if *declare {
+            ins.error(
+                *at,
+                format!(
+                    "export declare function {name} has no implementation; a tool must be a function with a body"
+                ),
+            );
+        }
+    }
+    let mut reported_overloads: HashSet<String> = HashSet::new();
+    for (name, at, declare) in &signatures {
+        if !declare && reported_overloads.insert(name.clone()) {
+            ins.error(
+                *at,
+                format!(
+                    "exported function {name} is overloaded; a tool must have exactly one signature"
+                ),
+            );
+        }
+    }
+
     let mut tools: Vec<ToolPreview> = Vec::new();
     let mut names: HashSet<String> = HashSet::new();
     for c in &candidates {
-        let doc_span = doc_before(source, &jsdocs, c.doc_anchor);
+        if overloaded.contains(&c.export_name) {
+            continue;
+        }
+        let doc_span = doc_before(source, &jsdocs, &comments, c.doc_anchor);
         let doc = doc_span
             .map(|s| jsdoc::parse(s.source_text(source)))
             .unwrap_or_default();
-        let doc_line = doc_span
-            .map(|s| ins.lines.at(source, s.start).0)
-            .unwrap_or(0);
-        let Some(tool) = build_tool(&mut ins, c, &doc, doc_line) else {
+        let Some(tool) = build_tool(&mut ins, c, &doc) else {
             continue;
         };
         if !names.insert(tool.name.clone()) {
-            ins.error(c.at, format!("duplicate tool name {:?}", tool.name));
+            ins.error(
+                c.at,
+                format!("Duplicate tool name '{}' in module", tool.name),
+            );
             continue;
         }
         tools.push(tool);
     }
-    if candidates.is_empty() {
+    if candidates.is_empty() && signatures.is_empty() {
         ins.diagnostics.push(InspectDiagnostic {
             severity: Severity::Error,
             message: "No exported functions found in source".into(),
@@ -329,18 +387,24 @@ pub fn inspect_source(source: &str, filename: &str) -> Inspection {
     }
 }
 
-/// The JSDoc block that ends right before `anchor`, with only whitespace
-/// between them.
-fn doc_before(src: &str, jsdocs: &[Span], anchor: u32) -> Option<Span> {
-    jsdocs
+/// The JSDoc block nearest above `anchor`. Only whitespace and ordinary
+/// comments (`//`, `/* */`) may sit between them.
+fn doc_before(src: &str, jsdocs: &[Span], comments: &[Span], anchor: u32) -> Option<Span> {
+    let doc = jsdocs.iter().rev().find(|s| s.end <= anchor)?;
+    let mut pos = doc.end;
+    for c in comments
         .iter()
-        .rev()
-        .find(|s| s.end <= anchor)
-        .filter(|s| {
-            src.get(s.end as usize..anchor as usize)
-                .is_some_and(|gap| gap.trim().is_empty())
-        })
-        .copied()
+        .filter(|c| c.start >= doc.end && c.end <= anchor)
+    {
+        if !src.get(pos as usize..c.start as usize)?.trim().is_empty() {
+            return None;
+        }
+        pos = c.end;
+    }
+    src.get(pos as usize..anchor as usize)?
+        .trim()
+        .is_empty()
+        .then_some(*doc)
 }
 
 fn valid_tool_name(n: &str) -> bool {
@@ -350,99 +414,26 @@ fn valid_tool_name(n: &str) -> bool {
         && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
-fn build_tool(
-    ins: &mut Inspector,
-    c: &Candidate,
-    doc: &JsDoc,
-    doc_line: u32,
-) -> Option<ToolPreview> {
+fn valid_param_name(n: &str) -> bool {
+    let mut chars = n.chars();
+    matches!(chars.next(), Some(c) if c.is_ascii_alphabetic() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+fn build_tool(ins: &mut Inspector, c: &Candidate, doc: &JsDoc) -> Option<ToolPreview> {
     let at = c.at;
     let mut ok = true;
     let mut name: Option<String> = None;
     let mut description: Option<String> = None;
     let mut param_docs: HashMap<String, String> = HashMap::new();
-    let mut tags: Vec<String> = Vec::new();
-    let mut category = None;
-    let mut icon = None;
-    let mut timeline_source = None;
-    let mut require_approval = false;
-    let mut allow_net: Vec<String> = Vec::new();
-    let mut deps: Vec<IntegrationDependency> = Vec::new();
-
     for tag in &doc.tags {
-        let line = doc_line + tag.line;
         let text = tag.text.trim();
         match tag.name.as_str() {
-            "name" => name = Some(text.to_string()),
+            "name" if !text.is_empty() => name = Some(text.to_string()),
             "description" if !text.is_empty() => description = Some(text.to_string()),
             "param" => {
                 if let Some((n, d)) = jsdoc::param(text) {
                     param_docs.insert(n, d);
-                }
-            }
-            "tags" => {
-                let parts: Vec<&str> = if text.contains(',') {
-                    text.split(',').collect()
-                } else {
-                    text.split_whitespace().collect()
-                };
-                for p in parts.into_iter().map(str::trim).filter(|p| !p.is_empty()) {
-                    if !tags.iter().any(|t| t == p) {
-                        tags.push(p.to_string());
-                    }
-                }
-            }
-            "category" | "group" if !text.is_empty() => category = Some(text.to_string()),
-            "icon" if !text.is_empty() => icon = Some(text.to_string()),
-            "timelineSource" if !text.is_empty() => timeline_source = Some(text.to_string()),
-            "requireApproval" => match text {
-                "" | "true" => require_approval = true,
-                "false" => require_approval = false,
-                other => {
-                    ins.error_at_line(
-                        line,
-                        format!("@requireApproval takes true or false, not {other:?}"),
-                    );
-                    ok = false;
-                }
-            },
-            "allowNet" => match parse_allow_net(text) {
-                Ok(hosts) => allow_net = hosts,
-                Err(m) => {
-                    ins.error_at_line(line, format!("@allowNet on {}: {m}", c.export_name));
-                    ok = false;
-                }
-            },
-            "sourceType" => {
-                ins.error_at_line(
-                    line,
-                    "@sourceType is not allowed in toolkit source; the host sets it".into(),
-                );
-                ok = false;
-            }
-            t if t.starts_with("integrationDependencies.") => {
-                let id = &t["integrationDependencies.".len()..];
-                if id.is_empty()
-                    || !id
-                        .chars()
-                        .all(|ch| ch.is_ascii_alphanumeric() || "_-.".contains(ch))
-                {
-                    ins.error_at_line(line, format!("@{t}: invalid integration id {id:?}"));
-                    ok = false;
-                } else if text != "required" && text != "optional" {
-                    ins.error_at_line(
-                        line,
-                        format!("@{t} takes required or optional, not {text:?}"),
-                    );
-                    ok = false;
-                } else if deps.iter().any(|d| d.integration_id == id) {
-                    ins.error_at_line(line, format!("@{t} is declared twice"));
-                    ok = false;
-                } else {
-                    deps.push(IntegrationDependency {
-                        integration_id: id.to_string(),
-                        mode: text.to_string(),
-                    });
                 }
             }
             _ => {}
@@ -453,7 +444,7 @@ fn build_tool(
     if !valid_tool_name(&name) {
         ins.error(
             at,
-            format!("tool name {name:?} must match ^[A-Za-z_][A-Za-z0-9_]{{0,127}}$"),
+            format!("Invalid tool name '{name}' for export '{}'", c.export_name),
         );
         ok = false;
     }
@@ -465,7 +456,7 @@ fn build_tool(
     let mut properties = Map::new();
     let mut required = Vec::new();
     for (i, p) in c.params.items.iter().enumerate() {
-        let Some((pname, has_default)) = param_name(p) else {
+        let Some((pname, default)) = param_name(p) else {
             ins.error(
                 p.span.start,
                 format!(
@@ -477,16 +468,28 @@ fn build_tool(
             ok = false;
             continue;
         };
-        let mut schema = match &p.type_annotation {
-            Some(t) => type_schema(&t.type_annotation),
-            None => json!({ "type": "string" }),
+        if !valid_param_name(&pname) {
+            ins.error(
+                p.span.start,
+                format!(
+                    "Function '{}' has invalid parameter name '{pname}'",
+                    c.export_name
+                ),
+            );
+            ok = false;
+            continue;
+        }
+        let mut schema = match (&p.type_annotation, default) {
+            (Some(t), _) => type_schema(&t.type_annotation),
+            (None, Some(d)) => literal_schema(d).unwrap_or_else(|| json!({ "type": "string" })),
+            (None, None) => json!({ "type": "string" }),
         };
         if let (Some(d), Value::Object(o)) = (param_docs.get(&pname), &mut schema)
             && !d.is_empty()
         {
             o.insert("description".into(), Value::String(d.clone()));
         }
-        if !(p.optional || has_default) {
+        if !(p.optional || default.is_some()) {
             required.push(Value::String(pname.clone()));
         }
         properties.insert(pname.clone(), schema);
@@ -509,34 +512,76 @@ fn build_tool(
         export_name: c.export_name.clone(),
         name,
         description,
-        args_schema: json!({
-            "type": "object",
-            "properties": Value::Object(properties),
-            "required": required,
-        }),
+        args_schema: object_schema(properties, required),
         param_names,
-        integration_dependencies: deps,
-        network_allowlist: allow_net,
-        tags,
-        category,
-        icon,
-        timeline_source,
-        require_approval,
+        jsdoc_tags: doc
+            .tags
+            .iter()
+            .map(|t| JsDocTag {
+                name: t.name.clone(),
+                text: t.text.clone(),
+            })
+            .collect(),
         line: ins.lines.at(ins.src, c.doc_anchor).0,
     })
 }
 
-/// The parameter's name and whether it has a default, or `None` when it is
+/// `{"type": "object", "properties": ..., "required": ...}`, without
+/// `required` when nothing is.
+fn object_schema(properties: Map<String, Value>, required: Vec<Value>) -> Value {
+    let mut o = json!({ "type": "object", "properties": properties });
+    if !required.is_empty() {
+        o["required"] = Value::Array(required);
+    }
+    o
+}
+
+/// The parameter's name and default value, or `None` when it is
 /// destructured.
-fn param_name(p: &FormalParameter) -> Option<(String, bool)> {
+fn param_name<'p, 'a>(p: &'p FormalParameter<'a>) -> Option<(String, Option<&'p Expression<'a>>)> {
     match &p.pattern {
         BindingPattern::BindingIdentifier(b) => {
-            Some((b.name.as_str().to_string(), p.initializer.is_some()))
+            Some((b.name.as_str().to_string(), p.initializer.as_deref()))
         }
         BindingPattern::AssignmentPattern(a) => match &a.left {
-            BindingPattern::BindingIdentifier(b) => Some((b.name.as_str().to_string(), true)),
+            BindingPattern::BindingIdentifier(b) => {
+                Some((b.name.as_str().to_string(), Some(&a.right)))
+            }
             _ => None,
         },
+        _ => None,
+    }
+}
+
+/// The schema an untyped parameter gets from a literal default.
+fn literal_schema(e: &Expression) -> Option<Value> {
+    match e {
+        Expression::NumericLiteral(_) => Some(json!({ "type": "number" })),
+        Expression::UnaryExpression(u)
+            if matches!(
+                u.operator,
+                UnaryOperator::UnaryNegation | UnaryOperator::UnaryPlus
+            ) && matches!(u.argument, Expression::NumericLiteral(_)) =>
+        {
+            Some(json!({ "type": "number" }))
+        }
+        Expression::StringLiteral(_) => Some(json!({ "type": "string" })),
+        Expression::TemplateLiteral(t) if t.expressions.is_empty() => {
+            Some(json!({ "type": "string" }))
+        }
+        Expression::BooleanLiteral(_) => Some(json!({ "type": "boolean" })),
+        Expression::ParenthesizedExpression(p) => literal_schema(&p.expression),
+        Expression::ArrayExpression(a) => {
+            let first = a
+                .elements
+                .first()
+                .and_then(|el| el.as_expression())
+                .and_then(literal_schema);
+            Some(match first {
+                Some(items) => json!({ "type": "array", "items": items }),
+                None => json!({ "type": "array" }),
+            })
+        }
         _ => None,
     }
 }
@@ -577,11 +622,17 @@ fn type_schema(t: &TSType) -> Value {
                     _ => {}
                 }
             }
-            let mut o = json!({ "type": "object", "properties": props, "required": req });
-            if let Some(e) = extra {
-                o["additionalProperties"] = e;
+            match extra {
+                Some(e) if props.is_empty() => {
+                    json!({ "type": "object", "additionalProperties": e })
+                }
+                Some(e) => {
+                    let mut o = object_schema(props, req);
+                    o["additionalProperties"] = e;
+                    o
+                }
+                None => object_schema(props, req),
             }
-            o
         }
         TSType::TSTypeReference(r) => {
             let name = match &r.type_name {
@@ -595,7 +646,7 @@ fn type_schema(t: &TSType) -> Value {
                 .unwrap_or_default();
             match (name, args.as_slice()) {
                 ("integer", []) => json!({ "type": "integer" }),
-                ("Record", [TSType::TSStringKeyword(_), v]) => {
+                ("Record", [_, v]) => {
                     json!({ "type": "object", "additionalProperties": type_schema(v) })
                 }
                 ("Array", [item]) => json!({ "type": "array", "items": type_schema(item) }),
@@ -612,79 +663,4 @@ fn property_key(k: &PropertyKey) -> Option<String> {
         PropertyKey::StringLiteral(s) => s.value.as_str().map(str::to_string),
         _ => None,
     }
-}
-
-const PRIVATE_SUFFIXES: &[&str] = &["localhost", "local", "internal", "lan", "home.arpa"];
-
-/// `@allowNet` is a JSON array or a comma list of public DNS hostnames.
-fn parse_allow_net(text: &str) -> Result<Vec<String>, String> {
-    let raw: Vec<String> = if text.trim_start().starts_with('[') {
-        serde_json::from_str::<Vec<String>>(text)
-            .map_err(|e| format!("not a JSON array of strings: {e}"))?
-    } else {
-        text.split(',').map(str::to_string).collect()
-    };
-    let mut hosts: Vec<String> = Vec::new();
-    for h in raw {
-        let h = h.trim().to_ascii_lowercase();
-        if h.is_empty() {
-            continue;
-        }
-        check_host(&h)?;
-        if !hosts.contains(&h) {
-            hosts.push(h);
-        }
-    }
-    if hosts.is_empty() {
-        return Err("lists no hosts".into());
-    }
-    if hosts.len() > MAX_ALLOW_NET {
-        return Err(format!(
-            "lists {} hosts; at most {MAX_ALLOW_NET} are allowed",
-            hosts.len()
-        ));
-    }
-    Ok(hosts)
-}
-
-fn check_host(h: &str) -> Result<(), String> {
-    let bare = h.trim_start_matches('[').trim_end_matches(']');
-    if bare.parse::<IpAddr>().is_ok() {
-        return Err(format!(
-            "{h:?} is an IP address; only DNS hostnames are allowed"
-        ));
-    }
-    if h.contains('*') {
-        return Err(format!("{h:?} is a wildcard; list exact hostnames"));
-    }
-    if h.contains("://") || h.contains('/') || h.contains(':') || h.contains('@') {
-        return Err(format!(
-            "{h:?} is not a bare hostname (no scheme, port, path, or user)"
-        ));
-    }
-    let name = h.trim_end_matches('.');
-    if PRIVATE_SUFFIXES
-        .iter()
-        .any(|s| name == *s || name.ends_with(&format!(".{s}")))
-    {
-        return Err(format!("{h:?} is not a public hostname"));
-    }
-    let labels: Vec<&str> = name.split('.').collect();
-    let valid_label = |l: &&str| {
-        !l.is_empty()
-            && l.len() <= 63
-            && !l.starts_with('-')
-            && !l.ends_with('-')
-            && l.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
-    };
-    if name.len() > 253
-        || labels.len() < 2
-        || !labels.iter().all(valid_label)
-        || labels
-            .last()
-            .is_some_and(|t| t.chars().all(|c| c.is_ascii_digit()))
-    {
-        return Err(format!("{h:?} is not a public DNS hostname"));
-    }
-    Ok(())
 }

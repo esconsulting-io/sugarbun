@@ -25,7 +25,7 @@ use std::path::Path;
 
 pub use artifact::BundleArtifact;
 pub use permissions::{Grants, Limits};
-pub use prepare::Diagnostic;
+pub use prepare::{Diagnostic, PrepareOptions as BundleOptions};
 pub use supervisor::{RunConfig, RunOutput, RunStats, StderrMode};
 
 /// The sugarbun version recorded in `.sugar` files.
@@ -153,15 +153,16 @@ pub fn bundle_with(entry: &Path, report: &mut dyn FnMut(&Diagnostic)) -> Result<
     }
 }
 
-/// Bundle `entry`; as a toolkit when `toolkit` is set (inspect first, the
-/// toolkit import policy, and the tools recorded in the artifact).
+/// Bundle `entry` with options: as a toolkit (inspect first, the toolkit
+/// import policy, and the tools recorded in the artifact), and with the
+/// embedder's virtual modules.
 pub fn bundle_as(
     entry: &Path,
-    toolkit: bool,
+    opts: &BundleOptions,
     report: &mut dyn FnMut(&Diagnostic),
 ) -> Result<BundleArtifact> {
     match file_kind(entry)? {
-        FileKind::Source => prepare::prepare_source_as(entry, toolkit, report),
+        FileKind::Source => prepare::prepare_source_as(entry, opts, report),
         FileKind::Sugar => Err(Error::Usage(format!(
             "{} is already a .sugar file",
             entry.display()
@@ -174,17 +175,28 @@ pub fn bundle_as(
 pub fn bundle_source(
     source: &str,
     filename: &str,
-    toolkit: bool,
+    opts: &BundleOptions,
     report: &mut dyn FnMut(&Diagnostic),
 ) -> Result<BundleArtifact> {
-    prepare::prepare_string(source, filename, toolkit, report)
+    prepare::prepare_string(source, filename, opts, report)
 }
 
 /// Load a toolkit for `run --export` or a warm worker: a source file is
-/// bundled as a toolkit, a `.sugar` file must carry toolkit metadata.
-pub fn load_toolkit(path: &Path, report: &mut dyn FnMut(&Diagnostic)) -> Result<BundleArtifact> {
+/// bundled as a toolkit with `modules`, a `.sugar` file must carry toolkit
+/// metadata. The metadata only describes the tools; it grants nothing.
+pub fn load_toolkit(
+    path: &Path,
+    modules: &[(String, String)],
+    report: &mut dyn FnMut(&Diagnostic),
+) -> Result<BundleArtifact> {
     match file_kind(path)? {
-        FileKind::Source => prepare::prepare_source_as(path, true, report),
+        FileKind::Source => {
+            let opts = BundleOptions {
+                toolkit: true,
+                modules: modules.to_vec(),
+            };
+            prepare::prepare_source_as(path, &opts, report)
+        }
         FileKind::Sugar => {
             let a = artifact::read_sugar(path)?;
             if a.tools.is_none() {
@@ -201,8 +213,8 @@ pub fn load_toolkit(path: &Path, report: &mut dyn FnMut(&Diagnostic)) -> Result<
 
 /// Call one export of a toolkit in a worker. `args` is a JSON object of
 /// named arguments, mapped to positional parameters by the tool's
-/// `param_names`. The network grant is the tool's `@allowNet`, intersected
-/// with `grants.net` when that is not empty.
+/// `param_names`. `grants` are the call's whole grant: nothing in the
+/// toolkit adds to them.
 pub fn run_export(
     path: &Path,
     export: &str,
@@ -210,15 +222,15 @@ pub fn run_export(
     grants: &Grants,
     limits: &Limits,
     config: &RunConfig,
+    modules: &[(String, String)],
 ) -> Result<RunOutput> {
-    let a = load_toolkit(path, &mut |d| (config.on_diagnostic)(d))?;
+    let a = load_toolkit(path, modules, &mut |d| (config.on_diagnostic)(d))?;
     let tools = a.tools.as_deref().unwrap_or_default();
     let tool = tools
         .iter()
         .find(|t| t.export_name == export)
         .ok_or_else(|| no_such_tool(export, tools))?;
     let call = toolkit::map_args(tool, args)?;
-    let grants = toolkit::effective_grants(tool, grants);
     let script = supervisor::Script {
         mode: protocol::Mode::Module,
         code: a.code,
@@ -226,7 +238,7 @@ pub fn run_export(
         source_map: a.source_map,
         export: Some(export.to_string()),
     };
-    supervisor::execute(script, &grants, limits, Some(&call), config)
+    supervisor::execute(script, grants, limits, Some(&call), config)
 }
 
 pub(crate) fn no_such_tool(export: &str, tools: &[toolkit::ToolPreview]) -> Error {

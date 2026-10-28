@@ -472,11 +472,53 @@ pub unsafe extern "C" fn sugarbun_eval(
     })
 }
 
+/// The embedder's virtual modules: an import of exactly `names[i]` bundles
+/// `sources[i]` (TypeScript or JavaScript). In a toolkit these are the only
+/// bare imports allowed. `sources` may be NULL where only names matter
+/// (`sugarbun_inspect`).
+#[repr(C)]
+pub struct sugarbun_modules {
+    pub version: u32,
+    pub names: *const *const c_char,
+    pub sources: *const *const c_char,
+    pub count: usize,
+}
+
+unsafe fn modules_from(m: *const sugarbun_modules) -> Result<Vec<(String, String)>, (i32, String)> {
+    if m.is_null() {
+        return Ok(vec![]);
+    }
+    let m = unsafe { &*m };
+    if m.version != SUGARBUN_ABI_VERSION {
+        return Err((
+            SUGARBUN_ERR_INVALID,
+            format!(
+                "sugarbun_modules.version {} != {SUGARBUN_ABI_VERSION}",
+                m.version
+            ),
+        ));
+    }
+    let inv = |e: String| (SUGARBUN_ERR_INVALID, e);
+    let names = unsafe { list(m.names, m.count) }.map_err(inv)?;
+    let sources = if m.sources.is_null() {
+        vec![""; names.len()]
+    } else {
+        unsafe { list(m.sources, m.count) }.map_err(inv)?
+    };
+    Ok(names
+        .into_iter()
+        .zip(sources)
+        .map(|(n, s)| (n.to_string(), s.to_string()))
+        .collect())
+}
+
 /// Bundle a toolkit: inspect the entry (its errors fail the bundle), apply
 /// the toolkit import policy, and record the tools in the artifact.
+/// `modules` may be NULL.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sugarbun_bundle_toolkit(
     entry_path: *const c_char,
+    modules: *const sugarbun_modules,
     out: *mut *mut sugarbun_artifact,
     error_out: *mut *mut c_char,
 ) -> i32 {
@@ -486,7 +528,11 @@ pub unsafe extern "C" fn sugarbun_bundle_toolkit(
         }
         unsafe { *out = ptr::null_mut() };
         let entry = unsafe { str_arg(entry_path) }.map_err(|e| (SUGARBUN_ERR_INVALID, e))?;
-        let a = sugarbun::bundle_as(std::path::Path::new(entry), true, &mut |_| {})
+        let opts = sugarbun::BundleOptions {
+            toolkit: true,
+            modules: unsafe { modules_from(modules) }?,
+        };
+        let a = sugarbun::bundle_as(std::path::Path::new(entry), &opts, &mut |_| {})
             .map_err(|e| (e.exit_code(), e.to_string()))?;
         unsafe { *out = artifact_out(&a) };
         Ok(())
@@ -494,12 +540,13 @@ pub unsafe extern "C" fn sugarbun_bundle_toolkit(
 }
 
 /// Bundle one module given as a string, with no `node_modules`. `filename`
-/// (`toolkit.ts`) picks TypeScript or JavaScript.
+/// (`toolkit.ts`) picks TypeScript or JavaScript. `modules` may be NULL.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sugarbun_bundle_source(
     source: *const c_char,
     filename: *const c_char,
     toolkit: bool,
+    modules: *const sugarbun_modules,
     out: *mut *mut sugarbun_artifact,
     error_out: *mut *mut c_char,
 ) -> i32 {
@@ -510,7 +557,11 @@ pub unsafe extern "C" fn sugarbun_bundle_source(
         unsafe { *out = ptr::null_mut() };
         let src = unsafe { str_arg(source) }.map_err(|e| (SUGARBUN_ERR_INVALID, e))?;
         let name = unsafe { str_arg(filename) }.map_err(|e| (SUGARBUN_ERR_INVALID, e))?;
-        let a = sugarbun::bundle_source(src, name, toolkit, &mut |_| {})
+        let opts = sugarbun::BundleOptions {
+            toolkit,
+            modules: unsafe { modules_from(modules) }?,
+        };
+        let a = sugarbun::bundle_source(src, name, &opts, &mut |_| {})
             .map_err(|e| (e.exit_code(), e.to_string()))?;
         unsafe { *out = artifact_out(&a) };
         Ok(())
@@ -532,13 +583,21 @@ fn inspection_out(
     Ok(())
 }
 
+fn module_names(m: *const sugarbun_modules) -> Result<Vec<String>, (i32, String)> {
+    Ok(unsafe { modules_from(m) }?
+        .into_iter()
+        .map(|(n, _)| n)
+        .collect())
+}
+
 /// A toolkit's tools and diagnostics as JSON (`{"tools":[...],"diagnostics":[...]}`),
-/// from a source file or a toolkit `.sugar`. Nothing runs. When the
-/// diagnostics include an error the result is `SUGARBUN_ERR_PREPARE` and
-/// `*json_out` is still set.
+/// from a source file or a toolkit `.sugar`. Nothing runs. Only the names
+/// in `modules` (may be NULL) are used. When the diagnostics include an
+/// error the result is `SUGARBUN_ERR_PREPARE` and `*json_out` is still set.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sugarbun_inspect(
     path: *const c_char,
+    modules: *const sugarbun_modules,
     json_out: *mut *mut c_char,
     error_out: *mut *mut c_char,
 ) -> i32 {
@@ -548,7 +607,8 @@ pub unsafe extern "C" fn sugarbun_inspect(
         }
         unsafe { *json_out = ptr::null_mut() };
         let path = unsafe { str_arg(path) }.map_err(|e| (SUGARBUN_ERR_INVALID, e))?;
-        let i = sugarbun::toolkit::inspect_path(std::path::Path::new(path))
+        let names = module_names(modules)?;
+        let i = sugarbun::toolkit::inspect_path(std::path::Path::new(path), &names)
             .map_err(|e| (e.exit_code(), e.to_string()))?;
         inspection_out(i, json_out)
     })
@@ -560,6 +620,7 @@ pub unsafe extern "C" fn sugarbun_inspect(
 pub unsafe extern "C" fn sugarbun_inspect_source(
     source: *const c_char,
     filename: *const c_char,
+    modules: *const sugarbun_modules,
     json_out: *mut *mut c_char,
     error_out: *mut *mut c_char,
 ) -> i32 {
@@ -570,7 +631,11 @@ pub unsafe extern "C" fn sugarbun_inspect_source(
         unsafe { *json_out = ptr::null_mut() };
         let src = unsafe { str_arg(source) }.map_err(|e| (SUGARBUN_ERR_INVALID, e))?;
         let name = unsafe { str_arg(filename) }.map_err(|e| (SUGARBUN_ERR_INVALID, e))?;
-        inspection_out(sugarbun::toolkit::inspect_source(src, name), json_out)
+        let names = module_names(modules)?;
+        inspection_out(
+            sugarbun::toolkit::inspect_source_with(src, name, &names),
+            json_out,
+        )
     })
 }
 
@@ -589,14 +654,15 @@ fn parse_args(args_json: *const c_char) -> Result<serde_json::Value, (i32, Strin
 
 /// Call one export of a toolkit (source or toolkit `.sugar`) in a fresh
 /// sandboxed worker. `args_json` is a JSON object of named arguments, or
-/// NULL. The network grant is the tool's `@allowNet`, narrowed to
-/// `grants->net_hosts` when that list is not empty.
+/// NULL. `grants` are the call's only grants. `modules` (may be NULL)
+/// applies when `path` is source.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sugarbun_run_export(
     path: *const c_char,
     export_name: *const c_char,
     grants: *const sugarbun_config,
     limits: *const sugarbun_limits,
+    modules: *const sugarbun_modules,
     args_json: *const c_char,
     json_out: *mut *mut c_char,
     error_out: *mut *mut c_char,
@@ -610,6 +676,7 @@ pub unsafe extern "C" fn sugarbun_run_export(
         let export = unsafe { str_arg(export_name) }.map_err(|e| (SUGARBUN_ERR_INVALID, e))?;
         let g = unsafe { grants_from(grants) }?;
         let run = unsafe { limits_from(limits) }?;
+        let mods = unsafe { modules_from(modules) }?;
         let args = parse_args(args_json)?;
         let out = sugarbun::run_export(
             std::path::Path::new(path),
@@ -618,6 +685,7 @@ pub unsafe extern "C" fn sugarbun_run_export(
             &g,
             &run.limits,
             &run.config(),
+            &mods,
         )
         .map_err(|e| (e.exit_code(), e.to_string()))?;
         unsafe { *json_out = cstring(&out.value_json) };
@@ -625,10 +693,97 @@ pub unsafe extern "C" fn sugarbun_run_export(
     })
 }
 
+/// How workers' memory is capped on this host: `"cgroup"` (a delegated
+/// cgroup v2 tree, `SUGARBUN_CGROUP`) or `"watchdog"` (no cgroup: the
+/// parent polls the worker's memory and kills it past the cap). Static; do
+/// not free.
+#[unsafe(no_mangle)]
+pub extern "C" fn sugarbun_memory_limit() -> *const c_char {
+    match sugarbun::supervisor::memory_limit() {
+        sugarbun::supervisor::MemoryLimit::Cgroup => c"cgroup".as_ptr(),
+        sugarbun::supervisor::MemoryLimit::Watchdog => c"watchdog".as_ptr(),
+    }
+}
+
 /// One warm worker process. Calls on one worker run one at a time; it is
 /// safe to share between threads. Free with `sugarbun_worker_close`.
 pub struct sugarbun_worker {
     inner: std::sync::Mutex<sugarbun::warm::WarmWorker>,
+}
+
+/// The answer to one host call. Pass it to `sugarbun_host_reply_send`
+/// exactly once, from any thread, during or after the callback.
+pub struct sugarbun_host_reply {
+    reply: sugarbun::warm::HostReply,
+}
+
+/// The embedder's side of `sugarbun.hostCall(name, payload)` in the guest.
+/// Called on the thread inside `sugarbun_worker_call` with the call's
+/// `user` pointer; `name` and `payload_json` are valid only during the
+/// callback. It must not block for long: answer with
+/// `sugarbun_host_reply_send`, now or later. The call's timeout keeps
+/// running while the host works.
+pub type sugarbun_host_fn = Option<
+    unsafe extern "C" fn(
+        user: *mut std::ffi::c_void,
+        name: *const c_char,
+        payload_json: *const c_char,
+        reply: *mut sugarbun_host_reply,
+    ),
+>;
+
+/// Answer a host call and free `reply`. With `ok`, `text` is the result as
+/// JSON (NULL means null); otherwise it is the error message the guest's
+/// promise rejects with. Text that is not JSON answers with an error.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sugarbun_host_reply_send(
+    reply: *mut sugarbun_host_reply,
+    ok: bool,
+    text: *const c_char,
+) {
+    if reply.is_null() {
+        return;
+    }
+    let r = unsafe { Box::from_raw(reply) };
+    let text = if text.is_null() {
+        None
+    } else {
+        Some(
+            unsafe { CStr::from_ptr(text) }
+                .to_string_lossy()
+                .into_owned(),
+        )
+    };
+    let result = if ok {
+        match text {
+            None => Ok(serde_json::Value::Null),
+            Some(t) => {
+                serde_json::from_str(&t).map_err(|e| format!("the host's answer is not JSON: {e}"))
+            }
+        }
+    } else {
+        Err(text.unwrap_or_else(|| "the host call failed".into()))
+    };
+    r.reply.send(result);
+}
+
+struct CHost {
+    f: unsafe extern "C" fn(
+        *mut std::ffi::c_void,
+        *const c_char,
+        *const c_char,
+        *mut sugarbun_host_reply,
+    ),
+    user: *mut std::ffi::c_void,
+}
+
+impl sugarbun::warm::HostHandler for CHost {
+    fn call(&mut self, name: &str, payload: serde_json::Value, reply: sugarbun::warm::HostReply) {
+        let name = CString::new(name.replace('\0', "\u{FFFD}")).unwrap();
+        let payload = CString::new(payload.to_string()).unwrap();
+        let r = Box::into_raw(Box::new(sugarbun_host_reply { reply }));
+        unsafe { (self.f)(self.user, name.as_ptr(), payload.as_ptr(), r) };
+    }
 }
 
 /// Start a warm worker with these limits (`timeout_ms` is ignored; each
@@ -664,6 +819,7 @@ fn worker_ref<'a>(w: *const sugarbun_worker) -> Result<&'a sugarbun_worker, (i32
 
 fn load_with(
     w: *mut sugarbun_worker,
+    grants: *const sugarbun_config,
     hash_out: *mut *mut c_char,
     artifact: impl FnOnce() -> Result<sugarbun::BundleArtifact, sugarbun::Error>,
 ) -> Result<(), (i32, String)> {
@@ -671,29 +827,37 @@ fn load_with(
     if !hash_out.is_null() {
         unsafe { *hash_out = ptr::null_mut() };
     }
+    let g = unsafe { grants_from(grants) }?;
     let a = artifact().map_err(|e| (e.exit_code(), e.to_string()))?;
     let mut inner = w.inner.lock().unwrap_or_else(|p| p.into_inner());
-    inner.load(&a).map_err(|e| (e.exit_code(), e.to_string()))?;
+    inner
+        .load(&a, &g)
+        .map_err(|e| (e.exit_code(), e.to_string()))?;
     if !hash_out.is_null() {
         unsafe { *hash_out = cstring(&a.hash) };
     }
     Ok(())
 }
 
-/// Bind the worker to a toolkit: a source file (bundled as a toolkit) or a
-/// toolkit `.sugar`. Loading the bound bundle again is a no-op; another one
-/// is `SUGARBUN_ERR_USAGE`. `*hash_out` (if not NULL) is the bundle hash.
+/// Bind the worker to a toolkit: a source file (bundled as a toolkit with
+/// `modules`, which may be NULL) or a toolkit `.sugar`. `grants` (NULL
+/// grants nothing) are what every call gets unless it passes its own.
+/// Loading the bound bundle again replaces those grants; another bundle is
+/// `SUGARBUN_ERR_USAGE`. `*hash_out` (if not NULL) is the bundle hash.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sugarbun_worker_load(
     worker: *mut sugarbun_worker,
     path: *const c_char,
+    grants: *const sugarbun_config,
+    modules: *const sugarbun_modules,
     hash_out: *mut *mut c_char,
     error_out: *mut *mut c_char,
 ) -> i32 {
     guard(error_out, || {
         let path = unsafe { str_arg(path) }.map_err(|e| (SUGARBUN_ERR_INVALID, e))?;
-        load_with(worker, hash_out, || {
-            sugarbun::load_toolkit(std::path::Path::new(path), &mut |_| {})
+        let mods = unsafe { modules_from(modules) }?;
+        load_with(worker, grants, hash_out, || {
+            sugarbun::load_toolkit(std::path::Path::new(path), &mods, &mut |_| {})
         })
     })
 }
@@ -704,6 +868,7 @@ pub unsafe extern "C" fn sugarbun_worker_load_sugar(
     worker: *mut sugarbun_worker,
     bytes: *const u8,
     len: usize,
+    grants: *const sugarbun_config,
     hash_out: *mut *mut c_char,
     error_out: *mut *mut c_char,
 ) -> i32 {
@@ -716,19 +881,21 @@ pub unsafe extern "C" fn sugarbun_worker_load_sugar(
         } else {
             unsafe { std::slice::from_raw_parts(bytes, len) }
         };
-        load_with(worker, hash_out, || {
+        load_with(worker, grants, hash_out, || {
             sugarbun::artifact::parse_sugar(data, "bundle")
         })
     })
 }
 
 /// Call one export of the bound bundle in a fresh global context.
-/// `args_json` is a JSON object of named arguments, or NULL. `grants` are
-/// this call's; the network grant is the tool's `@allowNet`, narrowed to
-/// `grants->net_hosts` when that is not empty. Past `timeout_ms` (0 means
-/// 30 s) the worker is killed. `*stderr_out` (if not NULL) receives the
-/// call's console output on success and on a guest error. After a timeout,
-/// a crash, or the memory cap, `sugarbun_worker_alive` is false.
+/// `args_json` is a JSON object of named arguments, or NULL. `grants` NULL
+/// keeps the load-time grants; otherwise they are the call's whole grant
+/// (a config with no hosts means no network). `host` (may be NULL) answers
+/// the guest's `sugarbun.hostCall`, with `host_user` passed through. Past
+/// `timeout_ms` (0 means 30 s) the worker is killed. `*stderr_out` (if not
+/// NULL) receives the call's console output on success and on a guest
+/// error. After a timeout, a crash, or the memory cap,
+/// `sugarbun_worker_alive` is false.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sugarbun_worker_call(
     worker: *mut sugarbun_worker,
@@ -736,6 +903,8 @@ pub unsafe extern "C" fn sugarbun_worker_call(
     args_json: *const c_char,
     grants: *const sugarbun_config,
     timeout_ms: u64,
+    host: sugarbun_host_fn,
+    host_user: *mut std::ffi::c_void,
     json_out: *mut *mut c_char,
     stderr_out: *mut *mut c_char,
     error_out: *mut *mut c_char,
@@ -750,16 +919,30 @@ pub unsafe extern "C" fn sugarbun_worker_call(
         }
         let w = worker_ref(worker)?;
         let export = unsafe { str_arg(export_name) }.map_err(|e| (SUGARBUN_ERR_INVALID, e))?;
-        let g = unsafe { grants_from(grants) }?;
+        let overrides = if grants.is_null() {
+            sugarbun::permissions::GrantOverrides::default()
+        } else {
+            sugarbun::permissions::GrantOverrides::all(&unsafe { grants_from(grants) }?)
+        };
         let args = parse_args(args_json)?;
         let timeout = Duration::from_millis(if timeout_ms == 0 { 30_000 } else { timeout_ms });
+        let mut handler = host.map(|f| CHost { f, user: host_user });
         let mut inner = w.inner.lock().unwrap_or_else(|p| p.into_inner());
         let set_stderr = |b: &[u8]| {
             if !stderr_out.is_null() {
                 unsafe { *stderr_out = cstring(&String::from_utf8_lossy(b)) };
             }
         };
-        match inner.call(export, &args, &g, timeout) {
+        let result = inner.call(
+            export,
+            &args,
+            &overrides,
+            timeout,
+            handler
+                .as_mut()
+                .map(|h| h as &mut dyn sugarbun::warm::HostHandler),
+        );
+        match result {
             Ok(out) => {
                 set_stderr(&out.stderr);
                 unsafe { *json_out = cstring(&out.value_json) };

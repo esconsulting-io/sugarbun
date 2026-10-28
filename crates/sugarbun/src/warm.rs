@@ -20,20 +20,19 @@ use std::io::Read;
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-#[cfg(target_os = "macos")]
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::artifact::BundleArtifact;
-use crate::permissions::{Grants, Limits};
+use crate::permissions::{GrantOverrides, Grants, Limits};
 use crate::protocol::{
     self, CallStatus, FrameError, HEADER_BUDGET, Init, Mode, ParentMsg, WorkerMsg,
 };
 use crate::supervisor::{
-    ACTIVE, Channel, DEFAULT_MAX_STDERR, DEFAULT_MAX_STDOUT, FetchServer, HeadTail, channel_pair,
-    spawn_error, worker_command,
+    ACTIVE, Channel, DEFAULT_MAX_STDERR, DEFAULT_MAX_STDOUT, FetchServer, HeadTail, MemoryLimit,
+    channel_pair, spawn_error, worker_command,
 };
 use crate::toolkit::{self, ToolPreview};
 use crate::{Error, LimitKind, Result, net};
@@ -108,27 +107,89 @@ impl From<Error> for CallError {
     }
 }
 
-type Frame = std::result::Result<(WorkerMsg, Vec<u8>), String>;
+/// What the call loop waits for: frames from the worker, and answers from
+/// the embedder's host-call handler, on one channel so one deadline covers
+/// both.
+enum Event {
+    Frame(WorkerMsg, Vec<u8>),
+    /// The worker sent a frame that is over the cap or malformed.
+    Broken(String),
+    /// The worker's channel reached end of stream.
+    Closed,
+    Host {
+        id: u32,
+        result: std::result::Result<serde_json::Value, String>,
+    },
+}
+
+/// The embedder's side of `sugarbun.hostCall(name, payload)` in the guest.
+///
+/// `call` runs on the thread inside [`WarmWorker::call`] and must not block
+/// for long: answer through `reply`, now or later from any thread. The
+/// call's deadline keeps running while the host works; past it the worker
+/// is killed and a late answer is dropped. A `reply` dropped unsent answers
+/// with an error.
+pub trait HostHandler {
+    fn call(&mut self, name: &str, payload: serde_json::Value, reply: HostReply);
+}
+
+impl<F: FnMut(&str, serde_json::Value, HostReply)> HostHandler for F {
+    fn call(&mut self, name: &str, payload: serde_json::Value, reply: HostReply) {
+        self(name, payload, reply)
+    }
+}
+
+/// The answer to one host call. Send it once.
+pub struct HostReply {
+    id: u32,
+    tx: Option<mpsc::Sender<Event>>,
+}
+
+impl HostReply {
+    /// The value (any JSON) or an error message, which the guest's promise
+    /// rejects with.
+    pub fn send(mut self, result: std::result::Result<serde_json::Value, String>) {
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send(Event::Host {
+                id: self.id,
+                result,
+            });
+        }
+    }
+}
+
+impl Drop for HostReply {
+    fn drop(&mut self) {
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send(Event::Host {
+                id: self.id,
+                result: Err("the host did not answer".into()),
+            });
+        }
+    }
+}
 
 struct Bound {
     hash: String,
     tools: Vec<ToolPreview>,
+    /// The grants given at load; a call's overrides apply on top.
+    grants: Grants,
 }
 
 pub struct WarmWorker {
     pid: libc::pid_t,
     sock: UnixStream,
     writer: Arc<Mutex<Channel>>,
-    frames: mpsc::Receiver<Frame>,
+    frames: mpsc::Receiver<Event>,
+    events: mpsc::Sender<Event>,
     exited: mpsc::Receiver<()>,
     threads: Vec<thread::JoinHandle<()>>,
     worker_stderr: Arc<Mutex<HeadTail>>,
     #[cfg(target_os = "linux")]
     leaf: Option<crate::cgroup::Leaf>,
-    #[cfg(target_os = "macos")]
     mem_exceeded: Arc<AtomicBool>,
-    #[cfg(target_os = "macos")]
     watch_done: Arc<AtomicBool>,
+    memory_limit: MemoryLimit,
     options: WorkerOptions,
     bound: Option<Bound>,
     /// Why the worker is gone, once it is.
@@ -168,10 +229,17 @@ impl WarmWorker {
         }
         let exe = worker_exe(&options)?;
         let (parent_sock, child_sock) = channel_pair()?;
+        let memory_limit = crate::supervisor::memory_limit();
         #[cfg(target_os = "linux")]
-        let leaf = crate::cgroup::Leaf::create(limits)?;
+        let leaf = match memory_limit {
+            MemoryLimit::Cgroup => Some(crate::cgroup::Leaf::create(limits)?),
+            _ => None,
+        };
         #[cfg(target_os = "linux")]
-        let (procs, leaf_path) = (leaf.procs.clone(), leaf.path().to_path_buf());
+        let (procs, leaf_path) = (
+            leaf.as_ref().map(|l| l.procs.clone()),
+            leaf.as_ref().map(|l| l.path().to_path_buf()),
+        );
 
         // The spawning thread waits for the worker to exit. It must outlive
         // the worker: PR_SET_PDEATHSIG fires when the forking thread exits.
@@ -190,7 +258,6 @@ impl WarmWorker {
                     child_sock.as_raw_fd(),
                     #[cfg(target_os = "linux")]
                     procs,
-                    #[cfg(target_os = "macos")]
                     None,
                 );
                 let mut child = match cmd.spawn() {
@@ -199,7 +266,7 @@ impl WarmWorker {
                         let _ = spawned_tx.send(Err(spawn_error(
                             e,
                             #[cfg(target_os = "linux")]
-                            &leaf_path,
+                            leaf_path.as_deref(),
                             &exe,
                         )));
                         return;
@@ -276,31 +343,33 @@ impl WarmWorker {
         let mut reader = parent_sock
             .try_clone()
             .map_err(|e| Error::Sandbox(e.to_string()))?;
-        let (frames_tx, frames_rx) = mpsc::channel::<Frame>();
+        let (frames_tx, frames_rx) = mpsc::channel::<Event>();
+        let events = frames_tx.clone();
         threads.push(thread::spawn(move || {
             loop {
                 match protocol::read_frame::<_, WorkerMsg>(&mut reader, max_frame) {
-                    Ok(Some(f)) => {
-                        if frames_tx.send(Ok(f)).is_err() {
+                    Ok(Some((msg, body))) => {
+                        if frames_tx.send(Event::Frame(msg, body)).is_err() {
                             return;
                         }
                     }
-                    Ok(None) | Err(FrameError::Io(_)) => return,
+                    Ok(None) | Err(FrameError::Io(_)) => {
+                        let _ = frames_tx.send(Event::Closed);
+                        return;
+                    }
                     Err(e) => {
-                        let _ = frames_tx.send(Err(e.to_string()));
+                        let _ = frames_tx.send(Event::Broken(e.to_string()));
                         return;
                     }
                 }
             }
         }));
 
-        #[cfg(target_os = "macos")]
         let (mem_exceeded, watch_done) = (
             Arc::new(AtomicBool::new(false)),
             Arc::new(AtomicBool::new(false)),
         );
-        #[cfg(target_os = "macos")]
-        {
+        if memory_limit != MemoryLimit::Cgroup {
             let (exceeded, done) = (mem_exceeded.clone(), watch_done.clone());
             let cap = limits.memory_mb.saturating_mul(1024 * 1024);
             threads.push(thread::spawn(move || {
@@ -318,15 +387,15 @@ impl WarmWorker {
             sock: parent_sock,
             writer,
             frames: frames_rx,
+            events,
             exited: exited_rx,
             threads,
             worker_stderr,
             #[cfg(target_os = "linux")]
-            leaf: Some(leaf),
-            #[cfg(target_os = "macos")]
+            leaf,
             mem_exceeded,
-            #[cfg(target_os = "macos")]
             watch_done,
+            memory_limit,
             options,
             bound: None,
             dead: None,
@@ -358,6 +427,11 @@ impl WarmWorker {
         self.pid as u32
     }
 
+    /// Which memory cap applies to this worker.
+    pub fn memory_limit(&self) -> MemoryLimit {
+        self.memory_limit
+    }
+
     /// False once the worker has been killed or has died.
     pub fn alive(&self) -> bool {
         self.dead.is_none()
@@ -382,9 +456,11 @@ impl WarmWorker {
             .map(|why| Error::Sandbox(format!("the worker is gone ({why}); spawn a new one")))
     }
 
-    /// Bind the worker to a toolkit bundle. Loading the bundle it is
-    /// already bound to again is a no-op; any other bundle is refused.
-    pub fn load(&mut self, artifact: &BundleArtifact) -> Result<()> {
+    /// Bind the worker to a toolkit bundle, with the grants every call gets
+    /// unless it overrides them. Nothing in the bundle grants anything.
+    /// Loading the bundle it is already bound to again only replaces the
+    /// grants; any other bundle is refused.
+    pub fn load(&mut self, artifact: &BundleArtifact, grants: &Grants) -> Result<()> {
         if let Some(e) = self.gone() {
             return Err(e);
         }
@@ -394,8 +470,11 @@ impl WarmWorker {
                     .into(),
             )
         })?;
-        if let Some(b) = &self.bound {
+        grants.canonical_read_prefixes()?;
+        net::Client::new(grants).map_err(Error::Usage)?;
+        if let Some(b) = &mut self.bound {
             if b.hash == artifact.hash {
+                b.grants = grants.clone();
                 return Ok(());
             }
             return Err(Error::Usage(format!(
@@ -419,18 +498,35 @@ impl WarmWorker {
             self.kill(why.clone());
             return Err(Error::Sandbox(why));
         }
-        match self.frames.recv_timeout(LOAD_TIMEOUT) {
-            Ok(Ok((WorkerMsg::Loaded { hash, error }, _))) if hash == artifact.hash => {
+        let deadline = Instant::now() + LOAD_TIMEOUT;
+        let event = loop {
+            match self
+                .frames
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            {
+                // A late host answer from an earlier call.
+                Ok(Event::Host { .. }) => continue,
+                other => break other,
+            }
+        };
+        match event {
+            Ok(Event::Frame(WorkerMsg::Loaded { hash, error }, _)) if hash == artifact.hash => {
                 if let Some(e) = error {
                     return Err(Error::Usage(e));
                 }
                 self.bound = Some(Bound {
                     hash: artifact.hash.clone(),
                     tools,
+                    grants: grants.clone(),
                 });
                 Ok(())
             }
-            Ok(Ok(_)) | Ok(Err(_)) => {
+            Ok(Event::Closed) => {
+                let why = self.death_reason("it exited while loading the bundle");
+                self.kill(why);
+                Err(self.gone().unwrap())
+            }
+            Ok(_) => {
                 self.kill("it sent an unexpected frame".into());
                 Err(self.gone().unwrap())
             }
@@ -442,22 +538,31 @@ impl WarmWorker {
         }
     }
 
-    /// [`crate::load_toolkit`] then [`load`](Self::load).
-    pub fn load_path(&mut self, path: &Path) -> Result<()> {
-        let a = crate::load_toolkit(path, &mut |_| {})?;
-        self.load(&a)
+    /// [`crate::load_toolkit`] (with the embedder's virtual `modules` when
+    /// `path` is source) then [`load`](Self::load).
+    pub fn load_path(
+        &mut self,
+        path: &Path,
+        grants: &Grants,
+        modules: &[(String, String)],
+    ) -> Result<BundleArtifact> {
+        let a = crate::load_toolkit(path, modules, &mut |_| {})?;
+        self.load(&a, grants)?;
+        Ok(a)
     }
 
     /// Call one export of the bound bundle in a fresh global context.
-    /// `args` is a JSON object of named arguments. The network grant is the
-    /// tool's `@allowNet`, intersected with `grants.net` when that is not
-    /// empty. A call past `timeout` kills the worker.
+    /// `args` is a JSON object of named arguments. The call's grants are the
+    /// load-time grants with `overrides` applied. `host` answers the guest's
+    /// `sugarbun.hostCall`; without one, host calls fail. A call past
+    /// `timeout`, host calls included, kills the worker.
     pub fn call(
         &mut self,
         export: &str,
         args: &serde_json::Value,
-        grants: &Grants,
+        overrides: &GrantOverrides,
         timeout: Duration,
+        mut host: Option<&mut dyn HostHandler>,
     ) -> std::result::Result<CallOutput, CallError> {
         if let Some(e) = self.gone() {
             return Err(CallError {
@@ -479,7 +584,7 @@ impl WarmWorker {
             .find(|t| t.export_name == export)
             .ok_or_else(|| crate::no_such_tool(export, &bound.tools))?;
         let call_args = toolkit::map_args(tool, args)?;
-        let grants = toolkit::effective_grants(tool, grants);
+        let grants = overrides.apply(&bound.grants);
         let prefixes = grants.canonical_read_prefixes()?;
         let env = grants
             .env_names
@@ -512,10 +617,65 @@ impl WarmWorker {
             return Err(self.fail_dead(why));
         }
         let mut server = FetchServer::new(self.writer.clone(), grants, client, deadline, max_body);
+        let mut host_calls: std::collections::HashSet<u32> = std::collections::HashSet::new();
         let outcome = loop {
             let left = deadline.saturating_duration_since(Instant::now());
             match self.frames.recv_timeout(left) {
-                Ok(Ok((
+                Ok(Event::Frame(WorkerMsg::HostCall { id, name }, body)) => {
+                    if !host_calls.insert(id) {
+                        break Err("it reused a live host call id".to_string());
+                    }
+                    match (serde_json::from_slice(&body), host.as_deref_mut()) {
+                        (Err(_), _) => {
+                            let _ = self.events.send(Event::Host {
+                                id,
+                                result: Err("the host call payload is not JSON".into()),
+                            });
+                        }
+                        (Ok(_), None) => {
+                            let _ = self.events.send(Event::Host {
+                                id,
+                                result: Err(format!("no host handler for host call {name:?}")),
+                            });
+                        }
+                        (Ok(payload), Some(h)) => h.call(
+                            &name,
+                            payload,
+                            HostReply {
+                                id,
+                                tx: Some(self.events.clone()),
+                            },
+                        ),
+                    }
+                }
+                Ok(Event::Host { id, result }) => {
+                    if !host_calls.remove(&id) {
+                        continue;
+                    }
+                    let (ok, body) = match result {
+                        Ok(v) => {
+                            let text = v.to_string();
+                            if text.len() > max_body {
+                                (
+                                    false,
+                                    format!(
+                                        "the host's answer is {} bytes; the cap is {max_body} (max_body_mb)",
+                                        text.len()
+                                    ),
+                                )
+                            } else {
+                                (true, text)
+                            }
+                        }
+                        Err(m) => (false, m),
+                    };
+                    let _ = protocol::write_frame(
+                        &mut *self.writer.lock().unwrap(),
+                        &ParentMsg::HostResult { id, ok },
+                        body.as_bytes(),
+                    );
+                }
+                Ok(Event::Frame(
                     WorkerMsg::Fetch {
                         id,
                         method,
@@ -523,22 +683,22 @@ impl WarmWorker {
                         headers,
                     },
                     body,
-                ))) => {
+                )) => {
                     if !server.fetch(id, method, url, headers, body) {
                         break Err("it reused a live fetch id".to_string());
                     }
                 }
-                Ok(Ok((WorkerMsg::Abort { id }, _))) => server.abort(id),
-                Ok(Ok((
+                Ok(Event::Frame(WorkerMsg::Abort { id }, _)) => server.abort(id),
+                Ok(Event::Frame(
                     WorkerMsg::Result {
                         call: c,
                         status,
                         value_len,
                     },
                     body,
-                ))) if c == call && value_len <= body.len() => break Ok((status, value_len, body)),
-                Ok(Ok(_)) => break Err("it sent an unexpected frame".to_string()),
-                Ok(Err(e)) => break Err(format!("it sent a broken frame: {e}")),
+                )) if c == call && value_len <= body.len() => break Ok((status, value_len, body)),
+                Ok(Event::Frame(..)) => break Err("it sent an unexpected frame".to_string()),
+                Ok(Event::Broken(e)) => break Err(format!("it sent a broken frame: {e}")),
                 Err(mpsc::RecvTimeoutError::Timeout) => {
                     server.finish();
                     self.kill("a call hit its wall-clock limit".into());
@@ -548,7 +708,7 @@ impl WarmWorker {
                         worker_alive: false,
                     });
                 }
-                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                Ok(Event::Closed) | Err(mpsc::RecvTimeoutError::Disconnected) => {
                     server.finish();
                     let why = self.death_reason("it exited during a call");
                     return Err(self.fail_dead(why));
@@ -621,7 +781,8 @@ impl WarmWorker {
     fn fail_dead(&mut self, why: String) -> CallError {
         let status = self.kill(why.clone());
         #[cfg(target_os = "linux")]
-        let oom = self.leaf.as_ref().is_some_and(|l| l.stats().oom_kills > 0);
+        let oom = self.mem_exceeded.load(Ordering::SeqCst)
+            || self.leaf.as_ref().is_some_and(|l| l.stats().oom_kills > 0);
         #[cfg(target_os = "macos")]
         let oom = self.mem_exceeded.load(Ordering::SeqCst);
         let error = if oom {
@@ -672,7 +833,6 @@ impl WarmWorker {
         }
         self.reaped = true;
         ACTIVE.lock().unwrap().retain(|p| *p != self.pid);
-        #[cfg(target_os = "macos")]
         self.watch_done.store(true, Ordering::SeqCst);
         for t in self.threads.drain(..) {
             let _ = t.join();

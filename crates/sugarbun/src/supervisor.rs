@@ -20,7 +20,6 @@ use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
-#[cfg(target_os = "macos")]
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
@@ -119,6 +118,56 @@ pub struct RunStats {
     pub worker_max_rss_bytes: u64,
     /// `memory.peak` of the worker's cgroup leaf (Linux).
     pub cgroup_memory_peak_bytes: Option<u64>,
+    /// Which memory cap applied to the worker.
+    pub memory_limit: MemoryLimit,
+}
+
+/// How a worker's memory is capped on this host.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MemoryLimit {
+    /// Linux with a delegated cgroup v2 tree (`SUGARBUN_CGROUP`): the
+    /// worker's leaf has `memory.max`, `memory.swap.max = 0`, and `cpu.max`.
+    #[default]
+    Cgroup,
+    /// No cgroup (macOS, or Linux without `SUGARBUN_CGROUP`, such as ECS
+    /// Fargate): the parent polls the worker's memory every 5 ms (macOS:
+    /// physical footprint; Linux: anonymous resident memory) and kills it
+    /// past the cap. A fast allocation can overshoot between polls. CPU time
+    /// is `RLIMIT_CPU` on one-shot runs; there is no CPU share limit.
+    /// JavaScriptCore has no heap cap of its own, and `RLIMIT_AS` does not
+    /// work as one: the engine reserves tens of GiB of address space up
+    /// front and allocates typed arrays inside that reservation.
+    Watchdog,
+}
+
+impl MemoryLimit {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            MemoryLimit::Cgroup => "cgroup",
+            MemoryLimit::Watchdog => "watchdog",
+        }
+    }
+}
+
+/// The environment variable naming the delegated cgroup v2 directory.
+pub const CGROUP_ENV: &str = "SUGARBUN_CGROUP";
+
+/// The memory cap workers get here: a cgroup when `SUGARBUN_CGROUP` is set
+/// (Linux), else the fallback for the platform. A set but unusable
+/// `SUGARBUN_CGROUP` still fails the run: that is a misconfiguration.
+pub fn memory_limit() -> MemoryLimit {
+    #[cfg(target_os = "linux")]
+    {
+        if std::env::var_os(CGROUP_ENV).is_some() {
+            MemoryLimit::Cgroup
+        } else {
+            MemoryLimit::Watchdog
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        MemoryLimit::Watchdog
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -191,8 +240,8 @@ pub(crate) fn channel_pair() -> Result<(UnixStream, UnixStream)> {
 pub(crate) fn worker_command(
     exe: &std::path::Path,
     child_fd: i32,
-    #[cfg(target_os = "linux")] procs: std::ffi::CString,
-    #[cfg(target_os = "macos")] cpu_secs: Option<u64>,
+    #[cfg(target_os = "linux")] procs: Option<std::ffi::CString>,
+    cpu_secs: Option<u64>,
 ) -> Command {
     let mut cmd = Command::new(exe);
     cmd.arg("--worker")
@@ -235,21 +284,21 @@ pub(crate) fn worker_command(
                 {
                     return Err(fail(2));
                 }
-                let fd = libc::open(procs.as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC);
-                if fd < 0 {
-                    return Err(fail(3));
-                }
-                let n = libc::write(fd, b"0\n".as_ptr().cast(), 2);
-                let err = fail(3);
-                libc::close(fd);
-                if n != 2 {
-                    return Err(err);
+                if let Some(procs) = &procs {
+                    let fd = libc::open(procs.as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC);
+                    if fd < 0 {
+                        return Err(fail(3));
+                    }
+                    let n = libc::write(fd, b"0\n".as_ptr().cast(), 2);
+                    let err = fail(3);
+                    libc::close(fd);
+                    if n != 2 {
+                        return Err(err);
+                    }
                 }
             }
-            // macOS rejects RLIMIT_AS (EINVAL) because a process already
-            // maps far more address space than any useful cap; memory is
-            // watched from the parent instead (see `watch_memory`).
-            #[cfg(target_os = "macos")]
+            // Without a cgroup, CPU time is an rlimit and memory is watched
+            // from the parent (see `watch_memory`).
             if let Some(cpu_secs) = cpu_secs {
                 let cpu = libc::rlimit {
                     rlim_cur: cpu_secs,
@@ -268,7 +317,7 @@ pub(crate) fn worker_command(
 /// What a failed `spawn` of [`worker_command`] means.
 pub(crate) fn spawn_error(
     e: io::Error,
-    #[cfg(target_os = "linux")] leaf_path: &std::path::Path,
+    #[cfg(target_os = "linux")] leaf_path: Option<&std::path::Path>,
     exe: &std::path::Path,
 ) -> Error {
     let e = match e.raw_os_error() {
@@ -286,7 +335,9 @@ pub(crate) fn spawn_error(
         _ => e,
     };
     #[cfg(target_os = "linux")]
-    if e.kind() == io::ErrorKind::PermissionDenied {
+    if let Some(leaf_path) = leaf_path
+        && e.kind() == io::ErrorKind::PermissionDenied
+    {
         return Error::Sandbox(format!(
             "the worker could not join {}: {e}. The supervisor has to run inside the delegated \
              cgroup tree, in a sibling of the worker leaves (see scripts/setup-cgroup.sh)",
@@ -342,19 +393,21 @@ pub fn execute(
 
     let (parent_sock, child_sock) = channel_pair()?;
 
+    let mode = memory_limit();
     #[cfg(target_os = "linux")]
-    let leaf = crate::cgroup::Leaf::create(limits)?;
+    let leaf = match mode {
+        MemoryLimit::Cgroup => Some(crate::cgroup::Leaf::create(limits)?),
+        _ => None,
+    };
 
     let child_fd = child_sock.as_raw_fd();
-    #[cfg(target_os = "macos")]
     let mem_bytes = limits.memory_mb.saturating_mul(1024 * 1024);
     let mut cmd = worker_command(
         &exe,
         child_fd,
         #[cfg(target_os = "linux")]
-        leaf.procs.clone(),
-        #[cfg(target_os = "macos")]
-        Some(limits.timeout.as_secs().max(1) + 1),
+        leaf.as_ref().map(|l| l.procs.clone()),
+        (mode != MemoryLimit::Cgroup).then(|| limits.timeout.as_secs().max(1) + 1),
     );
 
     let started = Instant::now();
@@ -363,7 +416,7 @@ pub fn execute(
         spawn_error(
             e,
             #[cfg(target_os = "linux")]
-            leaf.path(),
+            leaf.as_ref().map(|l| l.path()),
             &exe,
         )
     })?;
@@ -390,16 +443,14 @@ pub fn execute(
     let proxy_thread =
         thread::spawn(move || serve(proxy_sock, init, proxy_grants, client, deadline, max_body));
 
-    #[cfg(target_os = "macos")]
     let (mem_exceeded, watch_done) = (
         Arc::new(AtomicBool::new(false)),
         Arc::new(AtomicBool::new(false)),
     );
-    #[cfg(target_os = "macos")]
-    let watchdog = {
+    let watchdog = (mode != MemoryLimit::Cgroup).then(|| {
         let (exceeded, done) = (mem_exceeded.clone(), watch_done.clone());
         thread::spawn(move || watch_memory(pid, mem_bytes, &exceeded, &done))
-    };
+    });
 
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
@@ -428,10 +479,9 @@ pub fn execute(
     );
     // Kill the whole group. On a normal exit this only sweeps up stragglers.
     unsafe { libc::kill(-pid, libc::SIGKILL) };
-    #[cfg(target_os = "macos")]
-    {
-        watch_done.store(true, Ordering::SeqCst);
-        let _ = watchdog.join();
+    watch_done.store(true, Ordering::SeqCst);
+    if let Some(w) = watchdog {
+        let _ = w.join();
     }
 
     let mut status: libc::c_int = 0;
@@ -453,7 +503,7 @@ pub fn execute(
     let _ = proxy_thread.join();
 
     #[cfg(target_os = "linux")]
-    let leaf_stats = leaf.stats();
+    let leaf_stats = leaf.as_ref().map(|l| l.stats()).unwrap_or_default();
     #[cfg(target_os = "linux")]
     drop(leaf);
 
@@ -468,6 +518,7 @@ pub fn execute(
         cgroup_memory_peak_bytes: leaf_stats.memory_peak,
         #[cfg(not(target_os = "linux"))]
         cgroup_memory_peak_bytes: None,
+        memory_limit: mode,
     };
 
     if timed_out {
@@ -477,7 +528,6 @@ pub fn execute(
     if leaf_stats.oom_kills > 0 {
         return Err(Error::Limit(LimitKind::Memory));
     }
-    #[cfg(target_os = "macos")]
     if mem_exceeded.load(Ordering::SeqCst) {
         return Err(Error::Limit(LimitKind::Memory));
     }
@@ -639,30 +689,50 @@ fn read_stderr(mut r: impl Read, cap: usize, forward: bool) -> Vec<u8> {
     }
 }
 
-/// macOS memory cap: poll the worker's physical footprint and kill its
-/// process group when it passes the cap. Coarser than a cgroup: a fast
+/// The parent-side memory cap without a cgroup: poll the worker's
+/// resident memory (macOS: physical footprint; Linux: anonymous resident
+/// memory) and kill
+/// its process group when it passes the cap. Coarser than a cgroup: a fast
 /// allocation can overshoot between polls.
-#[cfg(target_os = "macos")]
 pub(crate) fn watch_memory(pid: libc::pid_t, cap: u64, exceeded: &AtomicBool, done: &AtomicBool) {
     while !done.load(Ordering::SeqCst) {
-        let mut info: libc::rusage_info_v2 = unsafe { std::mem::zeroed() };
-        let r = unsafe {
-            libc::proc_pid_rusage(
-                pid,
-                libc::RUSAGE_INFO_V2,
-                (&mut info as *mut libc::rusage_info_v2).cast(),
-            )
-        };
-        if r != 0 {
+        let Some(used) = resident_bytes(pid) else {
             return;
-        }
-        if info.ri_phys_footprint > cap {
+        };
+        if used > cap {
             exceeded.store(true, Ordering::SeqCst);
             unsafe { libc::kill(-pid, libc::SIGKILL) };
             return;
         }
         thread::sleep(Duration::from_millis(5));
     }
+}
+
+#[cfg(target_os = "macos")]
+fn resident_bytes(pid: libc::pid_t) -> Option<u64> {
+    let mut info: libc::rusage_info_v2 = unsafe { std::mem::zeroed() };
+    let r = unsafe {
+        libc::proc_pid_rusage(
+            pid,
+            libc::RUSAGE_INFO_V2,
+            (&mut info as *mut libc::rusage_info_v2).cast(),
+        )
+    };
+    (r == 0).then_some(info.ri_phys_footprint)
+}
+
+/// Resident memory that is not file-backed (resident minus shared pages in
+/// `statm`): the JavaScriptCore and ICU libraries the worker maps count
+/// once in a cgroup, and not at all here.
+#[cfg(target_os = "linux")]
+fn resident_bytes(pid: libc::pid_t) -> Option<u64> {
+    let statm = std::fs::read_to_string(format!("/proc/{pid}/statm")).ok()?;
+    let mut fields = statm.split_whitespace().skip(1);
+    let resident: u64 = fields.next()?.parse().ok()?;
+    let shared: u64 = fields.next()?.parse().ok()?;
+    let pages = resident.saturating_sub(shared);
+    let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(1) as u64;
+    Some(pages * page)
 }
 
 /// The parent's fetch threads for one run.
@@ -770,6 +840,15 @@ fn serve(
                     break;
                 }
             }
+            Ok(Some((WorkerMsg::HostCall { id, .. }, _))) => {
+                let msg = ParentMsg::HostResult { id, ok: false };
+                let text = "host calls are only answered on a warm worker with a host handler";
+                let _ = protocol::write_frame(
+                    &mut *server.writer.lock().unwrap(),
+                    &msg,
+                    text.as_bytes(),
+                );
+            }
             Ok(None) | Err(FrameError::Io(_)) => break,
             // Hostile or broken input (a warm-worker frame here is too).
             // Stop serving this worker.
@@ -786,7 +865,7 @@ fn serve(
 /// request, performs it on its own thread under `grants`, and writes the
 /// answer on the channel.
 pub(crate) struct FetchServer {
-    writer: Arc<Mutex<Channel>>,
+    pub(crate) writer: Arc<Mutex<Channel>>,
     inflight: Arc<Mutex<InFlight>>,
     threads: Vec<thread::JoinHandle<()>>,
     grants: Arc<Grants>,

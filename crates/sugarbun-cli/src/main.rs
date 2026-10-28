@@ -21,10 +21,11 @@ Usage:
   sugarbun run <toolkit> --export NAME --args '{\"param\": ...}'
                                      call one tool of a toolkit, named arguments
   sugarbun eval <expression> [flags] one-off expression, same sandbox
-  sugarbun bundle <entry|-> -o <out.sugar> [--toolkit] [--name=FILE]
-  sugarbun inspect <file|-> [--name=FILE]
+  sugarbun bundle <entry|-> -o <out.sugar> [--toolkit] [--name=FILE] [--module=NAME=FILE...]
+  sugarbun inspect <file|-> [--name=FILE] [--module=NAME...]
                                      a toolkit's tools and diagnostics as JSON, without running it
   sugarbun serve [limits]            one warm worker, JSON lines on stdin and stdout
+  sugarbun info                      this host's memory cap (cgroup or fallback) as JSON
   sugarbun check <file>
 
 Grants (default deny; values are exact; flags may go before or after the file):
@@ -46,9 +47,13 @@ Other:
   --args=JSON     the single argument passed to the default export (with --export:
                   a JSON object of named arguments)
   --export=NAME   call this tool export of a toolkit instead of the default export;
-                  its @allowNet is the network grant, narrowed by any --allow-net
+                  the --allow-* flags are its only grants
   --toolkit       bundle as a toolkit: inspect, toolkit import policy, tools in the .sugar
   --name=FILE     the file name for source read from stdin (-); default toolkit.ts
+  --module=NAME=FILE
+                  an embedder-supplied module: an import of NAME bundles FILE
+                  (repeatable; in a toolkit these are the only bare imports allowed;
+                  inspect takes --module=NAME alone)
   -o, --output    bundle output path (- for stdout)
   -h, --help      -V, --version
 ";
@@ -121,6 +126,31 @@ struct Parsed {
     export: Option<String>,
     toolkit: bool,
     name: Option<String>,
+    /// (name, file) from `--module`; the file is empty for a bare name.
+    modules: Vec<(String, String)>,
+}
+
+impl Parsed {
+    /// The `--module` sources, read from their files.
+    fn module_sources(&self) -> Result<Vec<(String, String)>, Error> {
+        self.modules
+            .iter()
+            .map(|(name, file)| {
+                if file.is_empty() {
+                    return Err(Error::Usage(format!(
+                        "--module={name} needs a file: --module={name}=FILE"
+                    )));
+                }
+                std::fs::read_to_string(file)
+                    .map(|src| (name.clone(), src))
+                    .map_err(|e| Error::Usage(format!("--module={name}={file}: {e}")))
+            })
+            .collect()
+    }
+
+    fn module_names(&self) -> Vec<String> {
+        self.modules.iter().map(|(n, _)| n.clone()).collect()
+    }
 }
 
 fn split_flag(arg: &str) -> (&str, Option<&str>) {
@@ -245,6 +275,14 @@ fn parse(argv: &[String], allow_grants: bool) -> Result<Parsed, Error> {
             "--toolkit" if !allow_grants && inline.is_none() => p.toolkit = true,
             "--name" if !allow_grants => p.name = Some(value("--name")?),
             "--export" if allow_grants => p.export = Some(value("--export")?),
+            "--module" => {
+                let v = value("--module")?;
+                let (name, file) = v.split_once('=').unwrap_or((&v, ""));
+                if name.is_empty() {
+                    return Err(usage("--module needs NAME=FILE".into()));
+                }
+                p.modules.push((name.to_string(), file.to_string()));
+            }
             other => return Err(usage(format!("unknown flag {other}"))),
         }
     }
@@ -317,7 +355,13 @@ fn real_main(argv: Vec<String>) -> Result<ExitCode, Error> {
                         &p.grants,
                         &p.limits,
                         &run_config(&p),
+                        &p.module_sources()?,
                     )?
+                }
+                None if !p.modules.is_empty() => {
+                    return Err(Error::Usage(
+                        "--module applies to bundle, inspect, and run --export".into(),
+                    ));
                 }
                 None => sugarbun::run_with(
                     &file,
@@ -335,11 +379,12 @@ fn real_main(argv: Vec<String>) -> Result<ExitCode, Error> {
                 return Err(Error::Usage("inspect takes a file and --name only".into()));
             }
             let file = one_positional(&p, "file")?;
+            let names = p.module_names();
             let inspection = if file == "-" {
                 let name = p.name.as_deref().unwrap_or("toolkit.ts");
-                sugarbun::toolkit::inspect_source(&read_stdin()?, name)
+                sugarbun::toolkit::inspect_source_with(&read_stdin()?, name, &names)
             } else {
-                sugarbun::toolkit::inspect_path(&PathBuf::from(&file))?
+                sugarbun::toolkit::inspect_path(&PathBuf::from(&file), &names)?
             };
             let mut out = serde_json::to_string(&inspection).expect("inspection serializes");
             out.push('\n');
@@ -356,6 +401,7 @@ fn real_main(argv: Vec<String>) -> Result<ExitCode, Error> {
                 || p.grants != Grants::default()
                 || p.args.is_some()
                 || p.export.is_some()
+                || !p.modules.is_empty()
             {
                 return Err(Error::Usage(
                     "serve takes limits only; grants and arguments come with each call".into(),
@@ -376,15 +422,19 @@ fn real_main(argv: Vec<String>) -> Result<ExitCode, Error> {
         "bundle" => {
             let p = parse(rest, false)?;
             let entry = one_positional(&p, "entry")?;
-            let output = p.output.ok_or_else(|| {
+            let output = p.output.clone().ok_or_else(|| {
                 Error::Usage("bundle needs -o <out.sugar> (or -o - for stdout)".into())
             })?;
             let report = &mut |d: &sugarbun::Diagnostic| eprintln!("{d}");
+            let opts = sugarbun::BundleOptions {
+                toolkit: p.toolkit,
+                modules: p.module_sources()?,
+            };
             let artifact = if entry == "-" {
                 let name = p.name.as_deref().unwrap_or("toolkit.ts");
-                sugarbun::bundle_source(&read_stdin()?, name, p.toolkit, report)?
+                sugarbun::bundle_source(&read_stdin()?, name, &opts, report)?
             } else {
-                sugarbun::bundle_as(&PathBuf::from(entry), p.toolkit, report)?
+                sugarbun::bundle_as(&PathBuf::from(entry), &opts, report)?
             };
             let bytes = artifact.to_bytes();
             if output == "-" {
@@ -396,6 +446,15 @@ fn real_main(argv: Vec<String>) -> Result<ExitCode, Error> {
                 println!("{}  {output}", artifact.hash);
             }
             Ok(ExitCode::SUCCESS)
+        }
+        "info" => {
+            let mode = sugarbun::supervisor::memory_limit();
+            let info = serde_json::json!({
+                "sugarbun": sugarbun::VERSION,
+                "memory_limit": mode.as_str(),
+                "cgroup": std::env::var(sugarbun::supervisor::CGROUP_ENV).ok(),
+            });
+            print_result(&format!("{info}\n"))
         }
         "check" => {
             let p = parse(rest, false)?;

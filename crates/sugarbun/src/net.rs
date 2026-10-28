@@ -227,7 +227,7 @@ pub fn check_url(grants: &Grants, raw: &str) -> Result<url::Url, String> {
     let host = u.host().ok_or_else(|| format!("{raw} denied: no host"))?;
     let port = u.port_or_known_default().unwrap_or(443);
     if !grants.net_allowed(&host, port) {
-        return Err(format!("{raw} denied: {host}:{port} is not in --allow-net"));
+        return Err(format!("{raw} denied: {host}:{port} is not a granted host"));
     }
     let ip = match host {
         url::Host::Ipv4(a) => Some(std::net::IpAddr::V4(a)),
@@ -239,7 +239,7 @@ pub fn check_url(grants: &Grants, raw: &str) -> Result<url::Url, String> {
         && is_forbidden_ip(ip)
     {
         return Err(format!(
-            "{raw} denied: {ip} is a loopback, private, link-local, or metadata address (--allow-private-net is off)"
+            "{raw} denied: {ip} is a loopback, private, link-local, or metadata address and private networks are not granted"
         ));
     }
     Ok(u)
@@ -404,7 +404,7 @@ mod tests {
         assert!(
             check_url(&g, "https://api.example.com:8443/x")
                 .unwrap_err()
-                .contains("api.example.com:8443 is not in --allow-net")
+                .contains("api.example.com:8443 is not a granted host")
         );
         assert!(check_url(&g, "https://alt.example.com:8443/x").is_ok());
         assert!(
@@ -420,17 +420,17 @@ mod tests {
         assert!(
             check_url(&g, "https://other.example.com/")
                 .unwrap_err()
-                .contains("not in --allow-net")
+                .contains("is not a granted host")
         );
         assert!(check_url(&g, "https://93.184.215.14/").is_ok());
         assert!(
             check_url(&g, "https://93.184.215.15/")
                 .unwrap_err()
-                .contains("not in --allow-net")
+                .contains("is not a granted host")
         );
         let e = check_url(&g, "https://10.0.0.5:8080/").unwrap_err();
         assert!(
-            e.contains("private") && e.contains("--allow-private-net"),
+            e.contains("private") && e.contains("private networks are not granted"),
             "{e}"
         );
         let mut lab = g.clone();
@@ -439,13 +439,13 @@ mod tests {
         assert!(
             check_url(&g, "https://127.0.0.1/")
                 .unwrap_err()
-                .contains("not in --allow-net")
+                .contains("is not a granted host")
         );
         assert!(check_url(&g, "file:///etc/passwd").is_err());
         assert!(
             check_url(&Grants::default(), "https://api.example.com/")
                 .unwrap_err()
-                .contains("not in --allow-net")
+                .contains("is not a granted host")
         );
     }
 

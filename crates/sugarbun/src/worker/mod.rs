@@ -97,6 +97,8 @@ struct State {
     /// Warm calls keep their console output here (capped) instead of
     /// writing it to the process's stderr.
     capture: Option<HeadTail>,
+    /// The `pending` ids that are host calls rather than fetches.
+    host_calls: HashSet<u32>,
 }
 
 /// One evaluation: what to run and under which grants.
@@ -136,7 +138,6 @@ fn worker(mut chan: UnixStream) -> Result<i32, String> {
         }
     });
     let ids = Rc::new(Cell::new(1u32));
-
     if init.mode == Mode::Warm {
         return warm(chan, &rx, &ids);
     }
@@ -199,6 +200,7 @@ fn evaluate(
         read_prefixes: job.read_prefixes.iter().map(PathBuf::from).collect(),
         max_body: job.max_body,
         capture: job.capture.map(|cap| HeadTail::new(cap.max(2))),
+        host_calls: HashSet::new(),
     }));
 
     {
@@ -361,7 +363,10 @@ fn warm(mut chan: UnixStream, rx: &Inbox, ids: &Rc<Cell<u32>>) -> Result<i32, St
                 protocol::write_frame(&mut chan, &msg, &frame).map_err(|e| e.to_string())?;
             }
             // A late answer to a request of an earlier call.
-            ParentMsg::Response { .. } | ParentMsg::Error { .. } | ParentMsg::Aborted { .. } => {}
+            ParentMsg::Response { .. }
+            | ParentMsg::Error { .. }
+            | ParentMsg::Aborted { .. }
+            | ParentMsg::HostResult { .. } => {}
         }
     }
 }
@@ -503,6 +508,18 @@ fn pump(
             (ParentMsg::Aborted { id }, _) => {
                 release(state, id);
                 continue;
+            }
+            (ParentMsg::HostResult { id, ok }, body) => {
+                if !release(state, id) {
+                    continue;
+                }
+                state.borrow_mut().host_calls.remove(&id);
+                let text = String::from_utf8_lossy(&body).into_owned();
+                api.get("settleHost").call(&[
+                    ctx.number(id as f64),
+                    ctx.boolean(ok),
+                    ctx.string(&text),
+                ])
             }
             (ParentMsg::Load { .. } | ParentMsg::Call { .. }, _) => {
                 eprintln!("sugarbun worker: the parent sent a warm frame during a call");
@@ -914,6 +931,43 @@ fn install_host(ctx: &Context, host: &Value<'_>, state: &Rc<RefCell<State>>) {
             Throw::type_error(format!("the fetch channel to the parent failed: {e}"))
         })?;
         s.pending.insert(id);
+        Ok(ctx.number(id as f64))
+    });
+
+    let st = state.clone();
+    ctx.set_function(host, "hostSend", move |ctx, args| {
+        let name = str_arg(args, 0, "name")?;
+        let payload = str_arg(args, 1, "payload")?;
+        if name.is_empty() || name.len() > protocol::MAX_HOST_CALL_NAME {
+            return Err(Throw::type_error(format!(
+                "a host call name must be 1 to {} bytes",
+                protocol::MAX_HOST_CALL_NAME
+            )));
+        }
+        let mut s = st.borrow_mut();
+        if payload.len() > s.max_body {
+            return Err(Throw::type_error(format!(
+                "the host call payload is {} bytes; the cap is {} (--max-body-mb)",
+                payload.len(),
+                s.max_body
+            )));
+        }
+        if s.host_calls.len() >= protocol::MAX_HOST_CALLS_IN_FLIGHT {
+            return Err(Throw::type_error(format!(
+                "at most {} host calls may be in flight",
+                protocol::MAX_HOST_CALLS_IN_FLIGHT
+            )));
+        }
+        let id = s.next_id.get();
+        s.next_id.set(id.wrapping_add(1).max(1));
+        protocol::write_frame(
+            &mut s.chan,
+            &WorkerMsg::HostCall { id, name },
+            payload.as_bytes(),
+        )
+        .map_err(|e| Throw::type_error(format!("the channel to the host failed: {e}")))?;
+        s.pending.insert(id);
+        s.host_calls.insert(id);
         Ok(ctx.number(id as f64))
     });
 

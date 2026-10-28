@@ -319,8 +319,39 @@ fn confinement(root: &Path, resolved: &str) -> Result<PathBuf, String> {
 struct NodeBuiltinHook {
     root: PathBuf,
     found: Arc<Mutex<Vec<Diagnostic>>>,
-    /// Toolkit import policy: only relative imports and the sandbox module.
+    /// Toolkit import policy: only relative imports and the virtual modules.
     toolkit: bool,
+    /// Embedder-supplied modules: bare specifier -> TypeScript source.
+    modules: Arc<Vec<(String, String)>>,
+}
+
+/// The resolved id of an embedder-supplied module.
+const VIRTUAL_PREFIX: &str = "\0sugarbun-module:";
+
+/// How to bundle.
+#[derive(Debug, Clone, Default)]
+pub struct PrepareOptions {
+    /// Inspect the entry first (its errors fail the bundle), apply the
+    /// toolkit import policy, and record the tools in the artifact.
+    pub toolkit: bool,
+    /// Virtual modules the embedder supplies: an import of exactly `name`
+    /// resolves to `source` (TypeScript or JavaScript), which is bundled
+    /// like any other module. In toolkit mode these names are the only bare
+    /// imports allowed.
+    pub modules: Vec<(String, String)>,
+}
+
+impl PrepareOptions {
+    pub fn toolkit() -> Self {
+        PrepareOptions {
+            toolkit: true,
+            modules: vec![],
+        }
+    }
+
+    pub fn module_names(&self) -> Vec<String> {
+        self.modules.iter().map(|(n, _)| n.clone()).collect()
+    }
 }
 
 impl NodeBuiltinHook {
@@ -422,14 +453,19 @@ impl Plugin for NodeBuiltinHook {
     ) -> HookResolveIdReturn {
         let spec = args.specifier;
         let importer = args.importer.unwrap_or("");
+        if args.importer.is_some() && self.modules.iter().any(|(n, _)| n == spec) {
+            return Ok(Some(HookResolveIdOutput {
+                id: format!("{VIRTUAL_PREFIX}{spec}").into(),
+                ..Default::default()
+            }));
+        }
+        let names: Vec<String> = self.modules.iter().map(|(n, _)| n.clone()).collect();
         let message = if self.toolkit
             && args.importer.is_some()
-            && !crate::toolkit::import_allowed(spec)
+            && !crate::toolkit::import_allowed(spec, &names)
         {
             Some(format!(
-                "{} imports {spec:?}; a toolkit may only import relative paths (./ or ../) or {:?}",
-                self.display(importer),
-                crate::toolkit::SANDBOX_MODULE
+                "'source' contains disallowed external import '{spec}'"
             ))
         } else if let Some(why) = builtins::forbidden_specifier(spec) {
             Some(format!("{why}: {spec}"))
@@ -488,6 +524,19 @@ impl Plugin for NodeBuiltinHook {
     /// and package `main` files it resolves on its own.
     async fn load(&self, _ctx: SharedLoadPluginContext, args: &HookLoadArgs<'_>) -> HookLoadReturn {
         let id = args.id;
+        if let Some(name) = id.strip_prefix(VIRTUAL_PREFIX) {
+            let source = self
+                .modules
+                .iter()
+                .find(|(n, _)| n == name)
+                .map(|(_, src)| src.clone())
+                .unwrap_or_default();
+            return Ok(Some(rolldown::plugin::HookLoadOutput {
+                code: source.into(),
+                module_type: Some(rolldown_common::ModuleType::Ts),
+                ..Default::default()
+            }));
+        }
         let clean = id.split(['?', '#']).next().unwrap_or(id);
         if id.starts_with('\0') || !Path::new(clean).is_absolute() {
             return Ok(None);
@@ -530,21 +579,30 @@ fn project_root(
 /// entry, never `$HOME` or `/` (see `project_root`). The bundler may read
 /// nothing outside it.
 pub fn prepare_source(entry: &Path, report: &mut dyn FnMut(&Diagnostic)) -> Result<BundleArtifact> {
-    prepare_source_as(entry, false, report)
+    prepare_source_as(entry, &PrepareOptions::default(), report)
 }
 
-/// [`prepare_source`], as a toolkit when `toolkit` is set: the entry is
-/// inspected first (its errors fail the bundle), every import must pass the
-/// toolkit import policy, and the artifact records the tools.
+/// [`prepare_source`] with options. As a toolkit the entry is inspected
+/// first (its errors fail the bundle), every import must pass the toolkit
+/// import policy, and the artifact records the tools.
 pub fn prepare_source_as(
     entry: &Path,
-    toolkit: bool,
+    opts: &PrepareOptions,
     report: &mut dyn FnMut(&Diagnostic),
 ) -> Result<BundleArtifact> {
+    let toolkit = opts.toolkit;
+    for (name, _) in &opts.modules {
+        if name.is_empty() || name.starts_with('.') || name.starts_with('/') || name.contains('\0')
+        {
+            return Err(Error::Usage(format!(
+                "{name:?} cannot name a virtual module; use a bare specifier such as \"@host/sdk\""
+            )));
+        }
+    }
     let entry = std::fs::canonicalize(entry)
         .map_err(|e| Error::Usage(format!("{}: {e}", entry.display())))?;
     let inspection = if toolkit {
-        let i = crate::toolkit::inspect_path(&entry)?;
+        let i = crate::toolkit::inspect_path(&entry, &opts.module_names())?;
         let shown = entry
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
@@ -580,6 +638,7 @@ pub fn prepare_source_as(
         root: root.clone(),
         found: found.clone(),
         toolkit,
+        modules: Arc::new(opts.modules.clone()),
     };
     let options = BundlerOptions {
         input: Some(vec![InputItem {
@@ -703,7 +762,7 @@ pub fn prepare_source_as(
 pub fn prepare_string(
     source: &str,
     filename: &str,
-    toolkit: bool,
+    opts: &PrepareOptions,
     report: &mut dyn FnMut(&Diagnostic),
 ) -> Result<BundleArtifact> {
     if filename.is_empty()
@@ -719,7 +778,7 @@ pub fn prepare_string(
     let result = (|| {
         std::fs::write(dir.join("package.json"), "{}\n")?;
         std::fs::write(dir.join(filename), source)?;
-        prepare_source_as(&dir.join(filename), toolkit, report)
+        prepare_source_as(&dir.join(filename), opts, report)
     })();
     let _ = std::fs::remove_dir_all(&dir);
     result

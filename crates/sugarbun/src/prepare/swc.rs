@@ -126,11 +126,11 @@ pub fn wrap_esm(code: &str, display: &str) -> Result<String, Diagnostic> {
                         named.push((c.ident.sym.to_string(), c.ident.sym.to_string()))
                     }
                     swc_ecma_ast::Decl::Var(v) => {
+                        let mut ids = Vec::new();
                         for decl in &v.decls {
-                            if let swc_ecma_ast::Pat::Ident(i) = &decl.name {
-                                named.push((i.id.sym.to_string(), i.id.sym.to_string()));
-                            }
+                            pattern_names(&decl.name, &mut ids);
                         }
+                        named.extend(ids.into_iter().map(|n| (n.clone(), n)));
                     }
                     _ => {}
                 }
@@ -168,6 +168,31 @@ pub fn wrap_esm(code: &str, display: &str) -> Result<String, Diagnostic> {
         format!("return {{ {} }};", fields.join(", "))
     };
     Ok(format!("{WRAP_HEAD}{body}\n{ret}\n}})();\n"))
+}
+
+/// Every name a binding pattern binds: `a`, `{ a, b: c }`, `[d, ...e]`.
+fn pattern_names(p: &swc_ecma_ast::Pat, out: &mut Vec<String>) {
+    use swc_ecma_ast::{ObjectPatProp, Pat};
+    match p {
+        Pat::Ident(i) => out.push(i.id.sym.to_string()),
+        Pat::Array(a) => {
+            for el in a.elems.iter().flatten() {
+                pattern_names(el, out);
+            }
+        }
+        Pat::Object(o) => {
+            for prop in &o.props {
+                match prop {
+                    ObjectPatProp::KeyValue(kv) => pattern_names(&kv.value, out),
+                    ObjectPatProp::Assign(a) => out.push(a.key.id.sym.to_string()),
+                    ObjectPatProp::Rest(r) => pattern_names(&r.arg, out),
+                }
+            }
+        }
+        Pat::Assign(a) => pattern_names(&a.left, out),
+        Pat::Rest(r) => pattern_names(&r.arg, out),
+        _ => {}
+    }
 }
 
 fn export_name(n: &ModuleExportName) -> String {
