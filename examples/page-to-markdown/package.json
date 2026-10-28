@@ -1,0 +1,10 @@
+{
+  "name": "sugarbun-example-page-to-markdown",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@mozilla/readability": "0.6.0",
+    "linkedom": "0.18.14",
+    "turndown": "7.2.4"
+  }
+}

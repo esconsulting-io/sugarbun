@@ -298,6 +298,20 @@ fn serve_one<S: Read + Write>(s: &mut S, port: u16, broken: &AtomicUsize) -> std
             (200, vec![], b"\"slow\"".to_vec())
         }
         "/v1/chat/completions" => chat_completion(&body, &headers),
+        "/blog/article" => {
+            let ua = headers
+                .iter()
+                .find(|(k, _)| k == "user-agent")
+                .map(|(_, v)| v.replace('<', "&lt;"))
+                .unwrap_or_default();
+            let html = include_str!("../fixtures/page-to-markdown/article.html")
+                .replace("{{USER_AGENT}}", &ua);
+            (
+                200,
+                vec![("content-type".into(), "text/html; charset=utf-8".into())],
+                html.into_bytes(),
+            )
+        }
         _ => (404, vec![], b"{}".to_vec()),
     };
     let mut resp = format!(

@@ -2,7 +2,7 @@
 
 Most examples are sugarbun tools: a module whose default export is a function. Examples that need npm packages share a directory with one `package.json` and one `package-lock.json`. Python examples that call sugarbun from a host program get a directory of their own with a `pyproject.toml` for uv.
 
-SugarBun never runs npm. Run `npm ci --ignore-scripts` in the example's directory yourself before you run or bundle it. sugarbun bundles from the `node_modules` you installed, and it reads only inside the example's project root, which is the nearest `package.json` directory (`examples/agents/` for the JavaScript examples). Every lockfile here lists only registry tarballs with integrity hashes, which is all sugarbun accepts.
+SugarBun never runs npm. Run `npm ci --ignore-scripts` in the example's directory yourself before you run or bundle it. sugarbun bundles from the `node_modules` you installed, and it reads only inside the example's project root, which is the nearest `package.json` directory (`examples/agents/` for the agent examples, `examples/page-to-markdown/` for that one). Every lockfile here lists only registry tarballs with integrity hashes, which is all sugarbun accepts.
 
 Commands below run from the repository root, with a built `sugarbun` on `PATH` (`cargo build --release` puts it in `target/release/`). On Linux a run also needs a delegated cgroup; see [CONTRIBUTING.md](../CONTRIBUTING.md).
 
@@ -11,6 +11,7 @@ Commands below run from the repository root, with a built `sugarbun` on `PATH` (
 | [`agents/vercel-ai-sdk.ts`](agents/vercel-ai-sdk.ts) | The Vercel AI SDK (`ai` v6) against OpenRouter: `generateText` with a tool call, `generateObject`, and `streamText` | `--allow-net=openrouter.ai --allow-env=OPENROUTER_API_TOKEN` |
 | [`toolkits/weather/`](toolkits/weather/weather.ts) | A toolkit in AgentFlow's format: three exported functions (one an arrow function) with JSDoc tags and TypeScript types, one relative import, no npm packages | `get_forecast` needs `--allow-net=api.open-meteo.com`, the host its `@allowNet` tag names; SugarBun reports the tag and the caller grants the host |
 | [`agents/pydantic-ai-codemode/`](agents/pydantic-ai-codemode/README.md) | A Python pydantic-ai agent in code mode: the model writes one JavaScript program against the Star Wars API, and sugarbun runs it through the async Python API | the program gets only `allow_net=["swapi.dev"]`, 30 s, 128 MiB |
+| [`page-to-markdown/`](page-to-markdown/README.md) | A web page's main article as Markdown: linkedom's worker build for the DOM, Mozilla's Readability, and Turndown, with its own `package.json` and lockfile | `--allow-net=` the page's host |
 
 ## agents/vercel-ai-sdk.ts
 
