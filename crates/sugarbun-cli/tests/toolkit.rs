@@ -525,3 +525,55 @@ fn the_weather_example_inspects_and_runs_offline() {
     );
     assert_eq!(r.json(), json!(["d1: 1 to 5.1 °C, 0 mm"]));
 }
+
+#[test]
+fn the_swapi_example_inspects_and_needs_its_grant() {
+    let dir =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/toolkits/swapi");
+    let v = sugarbun(&["inspect", "swapi.ts"], &dir, &[]).json();
+    assert_eq!(v["diagnostics"], json!([]));
+    let names: Vec<&str> = v["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        names,
+        [
+            "search_characters",
+            "get_character",
+            "search_planets",
+            "get_planet",
+            "list_films",
+            "character_graph",
+            "planet_graph"
+        ]
+    );
+    for t in v["tools"].as_array().unwrap() {
+        assert!(
+            t["jsdoc_tags"]
+                .as_array()
+                .unwrap()
+                .contains(&json!({"name": "allowNet", "text": "swapi.dev"})),
+            "{t}"
+        );
+    }
+    let graph = &v["tools"][5]["args_schema"];
+    assert_eq!(graph["required"], json!(["character"]));
+    assert_eq!(graph["properties"]["depth"]["type"], "integer");
+
+    let r = sugarbun(
+        &[
+            "run",
+            "swapi.ts",
+            "--export",
+            "character_graph",
+            "--args",
+            r#"{"character":"1"}"#,
+        ],
+        &dir,
+        &[],
+    );
+    r.fails_with(1, "swapi.dev:443 is not a granted host");
+}

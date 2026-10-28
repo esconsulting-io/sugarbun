@@ -1,0 +1,688 @@
+{
+  "directed": true,
+  "multigraph": false,
+  "graph": {
+    "name": "Tatooine (planet)",
+    "root": "planet:1",
+    "tool": "planet_graph",
+    "depth": 2,
+    "max_nodes": 80,
+    "truncated": false,
+    "source": "https://swapi.dev/api",
+    "requests": 36
+  },
+  "nodes": [
+    {
+      "id": "planet:1",
+      "label": "Tatooine",
+      "type": "planet",
+      "depth": 0,
+      "climate": "arid",
+      "terrain": "desert",
+      "population": "200000",
+      "root": true
+    },
+    {
+      "id": "character:1",
+      "label": "Luke Skywalker",
+      "type": "character",
+      "depth": 1,
+      "gender": "male",
+      "birth_year": "19BBY"
+    },
+    {
+      "id": "character:2",
+      "label": "C-3PO",
+      "type": "character",
+      "depth": 1,
+      "gender": "n/a",
+      "birth_year": "112BBY"
+    },
+    {
+      "id": "character:4",
+      "label": "Darth Vader",
+      "type": "character",
+      "depth": 1,
+      "gender": "male",
+      "birth_year": "41.9BBY"
+    },
+    {
+      "id": "character:6",
+      "label": "Owen Lars",
+      "type": "character",
+      "depth": 1,
+      "gender": "male",
+      "birth_year": "52BBY"
+    },
+    {
+      "id": "character:7",
+      "label": "Beru Whitesun lars",
+      "type": "character",
+      "depth": 1,
+      "gender": "female",
+      "birth_year": "47BBY"
+    },
+    {
+      "id": "character:8",
+      "label": "R5-D4",
+      "type": "character",
+      "depth": 1,
+      "gender": "n/a",
+      "birth_year": "unknown"
+    },
+    {
+      "id": "character:9",
+      "label": "Biggs Darklighter",
+      "type": "character",
+      "depth": 1,
+      "gender": "male",
+      "birth_year": "24BBY"
+    },
+    {
+      "id": "character:11",
+      "label": "Anakin Skywalker",
+      "type": "character",
+      "depth": 1,
+      "gender": "male",
+      "birth_year": "41.9BBY"
+    },
+    {
+      "id": "character:43",
+      "label": "Shmi Skywalker",
+      "type": "character",
+      "depth": 1,
+      "gender": "female",
+      "birth_year": "72BBY"
+    },
+    {
+      "id": "character:62",
+      "label": "Cliegg Lars",
+      "type": "character",
+      "depth": 1,
+      "gender": "male",
+      "birth_year": "82BBY"
+    },
+    {
+      "id": "film:1",
+      "label": "A New Hope",
+      "type": "film",
+      "depth": 1,
+      "episode_id": 4,
+      "release_date": "1977-05-25",
+      "director": "George Lucas"
+    },
+    {
+      "id": "film:3",
+      "label": "Return of the Jedi",
+      "type": "film",
+      "depth": 1,
+      "episode_id": 6,
+      "release_date": "1983-05-25",
+      "director": "Richard Marquand"
+    },
+    {
+      "id": "film:4",
+      "label": "The Phantom Menace",
+      "type": "film",
+      "depth": 1,
+      "episode_id": 1,
+      "release_date": "1999-05-19",
+      "director": "George Lucas"
+    },
+    {
+      "id": "film:5",
+      "label": "Attack of the Clones",
+      "type": "film",
+      "depth": 1,
+      "episode_id": 2,
+      "release_date": "2002-05-16",
+      "director": "George Lucas"
+    },
+    {
+      "id": "film:6",
+      "label": "Revenge of the Sith",
+      "type": "film",
+      "depth": 1,
+      "episode_id": 3,
+      "release_date": "2005-05-19",
+      "director": "George Lucas"
+    },
+    {
+      "id": "film:2",
+      "label": "The Empire Strikes Back",
+      "type": "film",
+      "depth": 2,
+      "episode_id": 5,
+      "release_date": "1980-05-17",
+      "director": "Irvin Kershner"
+    },
+    {
+      "id": "planet:2",
+      "label": "Alderaan",
+      "type": "planet",
+      "depth": 2,
+      "climate": "temperate",
+      "terrain": "grasslands, mountains",
+      "population": "2000000000"
+    },
+    {
+      "id": "planet:3",
+      "label": "Yavin IV",
+      "type": "planet",
+      "depth": 2,
+      "climate": "temperate, tropical",
+      "terrain": "jungle, rainforests",
+      "population": "1000"
+    },
+    {
+      "id": "planet:5",
+      "label": "Dagobah",
+      "type": "planet",
+      "depth": 2,
+      "climate": "murky",
+      "terrain": "swamp, jungles",
+      "population": "unknown"
+    },
+    {
+      "id": "planet:7",
+      "label": "Endor",
+      "type": "planet",
+      "depth": 2,
+      "climate": "temperate",
+      "terrain": "forests, mountains, lakes",
+      "population": "30000000"
+    },
+    {
+      "id": "planet:8",
+      "label": "Naboo",
+      "type": "planet",
+      "depth": 2,
+      "climate": "temperate",
+      "terrain": "grassy hills, swamps, forests, mountains",
+      "population": "4500000000"
+    },
+    {
+      "id": "planet:9",
+      "label": "Coruscant",
+      "type": "planet",
+      "depth": 2,
+      "climate": "temperate",
+      "terrain": "cityscape, mountains",
+      "population": "1000000000000"
+    },
+    {
+      "id": "planet:10",
+      "label": "Kamino",
+      "type": "planet",
+      "depth": 2,
+      "climate": "temperate",
+      "terrain": "ocean",
+      "population": "1000000000"
+    },
+    {
+      "id": "planet:11",
+      "label": "Geonosis",
+      "type": "planet",
+      "depth": 2,
+      "climate": "temperate, arid",
+      "terrain": "rock, desert, mountain, barren",
+      "population": "100000000000"
+    },
+    {
+      "id": "planet:12",
+      "label": "Utapau",
+      "type": "planet",
+      "depth": 2,
+      "climate": "temperate, arid, windy",
+      "terrain": "scrublands, savanna, canyons, sinkholes",
+      "population": "95000000"
+    },
+    {
+      "id": "planet:13",
+      "label": "Mustafar",
+      "type": "planet",
+      "depth": 2,
+      "climate": "hot",
+      "terrain": "volcanoes, lava rivers, mountains, caves",
+      "population": "20000"
+    },
+    {
+      "id": "planet:14",
+      "label": "Kashyyyk",
+      "type": "planet",
+      "depth": 2,
+      "climate": "tropical",
+      "terrain": "jungle, forests, lakes, rivers",
+      "population": "45000000"
+    },
+    {
+      "id": "planet:15",
+      "label": "Polis Massa",
+      "type": "planet",
+      "depth": 2,
+      "climate": "artificial temperate ",
+      "terrain": "airless asteroid",
+      "population": "1000000"
+    },
+    {
+      "id": "planet:16",
+      "label": "Mygeeto",
+      "type": "planet",
+      "depth": 2,
+      "climate": "frigid",
+      "terrain": "glaciers, mountains, ice canyons",
+      "population": "19000000"
+    },
+    {
+      "id": "planet:17",
+      "label": "Felucia",
+      "type": "planet",
+      "depth": 2,
+      "climate": "hot, humid",
+      "terrain": "fungus forests",
+      "population": "8500000"
+    },
+    {
+      "id": "planet:18",
+      "label": "Cato Neimoidia",
+      "type": "planet",
+      "depth": 2,
+      "climate": "temperate, moist",
+      "terrain": "mountains, fields, forests, rock arches",
+      "population": "10000000"
+    },
+    {
+      "id": "planet:19",
+      "label": "Saleucami",
+      "type": "planet",
+      "depth": 2,
+      "climate": "hot",
+      "terrain": "caves, desert, mountains, volcanoes",
+      "population": "1400000000"
+    },
+    {
+      "id": "planet:4",
+      "label": "Hoth",
+      "type": "planet",
+      "depth": 2,
+      "climate": "frozen",
+      "terrain": "tundra, ice caves, mountain ranges",
+      "population": "unknown"
+    },
+    {
+      "id": "planet:6",
+      "label": "Bespin",
+      "type": "planet",
+      "depth": 2,
+      "climate": "temperate",
+      "terrain": "gas giant",
+      "population": "6000000"
+    },
+    {
+      "id": "planet:27",
+      "label": "Ord Mantell",
+      "type": "planet",
+      "depth": 2,
+      "climate": "temperate",
+      "terrain": "plains, seas, mesas",
+      "population": "4000000000"
+    }
+  ],
+  "edges": [
+    {
+      "source": "planet:1",
+      "target": "film:1",
+      "relation": "appears_in"
+    },
+    {
+      "source": "planet:1",
+      "target": "film:3",
+      "relation": "appears_in"
+    },
+    {
+      "source": "planet:1",
+      "target": "film:4",
+      "relation": "appears_in"
+    },
+    {
+      "source": "planet:1",
+      "target": "film:5",
+      "relation": "appears_in"
+    },
+    {
+      "source": "planet:1",
+      "target": "film:6",
+      "relation": "appears_in"
+    },
+    {
+      "source": "character:1",
+      "target": "planet:1",
+      "relation": "homeworld"
+    },
+    {
+      "source": "character:1",
+      "target": "film:1",
+      "relation": "appears_in"
+    },
+    {
+      "source": "character:1",
+      "target": "film:2",
+      "relation": "appears_in"
+    },
+    {
+      "source": "character:1",
+      "target": "film:3",
+      "relation": "appears_in"
+    },
+    {
+      "source": "character:1",
+      "target": "film:6",
+      "relation": "appears_in"
+    },
+    {
+      "source": "character:2",
+      "target": "planet:1",
+      "relation": "homeworld"
+    },
+    {
+      "source": "character:2",
+      "target": "film:1",
+      "relation": "appears_in"
+    },
+    {
+      "source": "character:2",
+      "target": "film:2",
+      "relation": "appears_in"
+    },
+    {
+      "source": "character:2",
+      "target": "film:3",
+      "relation": "appears_in"
+    },
+    {
+      "source": "character:2",
+      "target": "film:4",
+      "relation": "appears_in"
+    },
+    {
+      "source": "character:2",
+      "target": "film:5",
+      "relation": "appears_in"
+    },
+    {
+      "source": "character:2",
+      "target": "film:6",
+      "relation": "appears_in"
+    },
+    {
+      "source": "character:4",
+      "target": "planet:1",
+      "relation": "homeworld"
+    },
+    {
+      "source": "character:4",
+      "target": "film:1",
+      "relation": "appears_in"
+    },
+    {
+      "source": "character:4",
+      "target": "film:2",
+      "relation": "appears_in"
+    },
+    {
+      "source": "character:4",
+      "target": "film:3",
+      "relation": "appears_in"
+    },
+    {
+      "source": "character:4",
+      "target": "film:6",
+      "relation": "appears_in"
+    },
+    {
+      "source": "character:6",
+      "target": "planet:1",
+      "relation": "homeworld"
+    },
+    {
+      "source": "character:6",
+      "target": "film:1",
+      "relation": "appears_in"
+    },
+    {
+      "source": "character:6",
+      "target": "film:5",
+      "relation": "appears_in"
+    },
+    {
+      "source": "character:6",
+      "target": "film:6",
+      "relation": "appears_in"
+    },
+    {
+      "source": "character:7",
+      "target": "planet:1",
+      "relation": "homeworld"
+    },
+    {
+      "source": "character:7",
+      "target": "film:1",
+      "relation": "appears_in"
+    },
+    {
+      "source": "character:7",
+      "target": "film:5",
+      "relation": "appears_in"
+    },
+    {
+      "source": "character:7",
+      "target": "film:6",
+      "relation": "appears_in"
+    },
+    {
+      "source": "character:8",
+      "target": "planet:1",
+      "relation": "homeworld"
+    },
+    {
+      "source": "character:8",
+      "target": "film:1",
+      "relation": "appears_in"
+    },
+    {
+      "source": "character:9",
+      "target": "planet:1",
+      "relation": "homeworld"
+    },
+    {
+      "source": "character:9",
+      "target": "film:1",
+      "relation": "appears_in"
+    },
+    {
+      "source": "character:11",
+      "target": "planet:1",
+      "relation": "homeworld"
+    },
+    {
+      "source": "character:11",
+      "target": "film:4",
+      "relation": "appears_in"
+    },
+    {
+      "source": "character:11",
+      "target": "film:5",
+      "relation": "appears_in"
+    },
+    {
+      "source": "character:11",
+      "target": "film:6",
+      "relation": "appears_in"
+    },
+    {
+      "source": "character:43",
+      "target": "planet:1",
+      "relation": "homeworld"
+    },
+    {
+      "source": "character:43",
+      "target": "film:4",
+      "relation": "appears_in"
+    },
+    {
+      "source": "character:43",
+      "target": "film:5",
+      "relation": "appears_in"
+    },
+    {
+      "source": "character:62",
+      "target": "planet:1",
+      "relation": "homeworld"
+    },
+    {
+      "source": "character:62",
+      "target": "film:5",
+      "relation": "appears_in"
+    },
+    {
+      "source": "planet:2",
+      "target": "film:1",
+      "relation": "appears_in"
+    },
+    {
+      "source": "planet:2",
+      "target": "film:6",
+      "relation": "appears_in"
+    },
+    {
+      "source": "planet:3",
+      "target": "film:1",
+      "relation": "appears_in"
+    },
+    {
+      "source": "planet:5",
+      "target": "film:2",
+      "relation": "appears_in"
+    },
+    {
+      "source": "planet:5",
+      "target": "film:3",
+      "relation": "appears_in"
+    },
+    {
+      "source": "planet:5",
+      "target": "film:6",
+      "relation": "appears_in"
+    },
+    {
+      "source": "planet:7",
+      "target": "film:3",
+      "relation": "appears_in"
+    },
+    {
+      "source": "planet:8",
+      "target": "film:3",
+      "relation": "appears_in"
+    },
+    {
+      "source": "planet:8",
+      "target": "film:4",
+      "relation": "appears_in"
+    },
+    {
+      "source": "planet:8",
+      "target": "film:5",
+      "relation": "appears_in"
+    },
+    {
+      "source": "planet:8",
+      "target": "film:6",
+      "relation": "appears_in"
+    },
+    {
+      "source": "planet:9",
+      "target": "film:3",
+      "relation": "appears_in"
+    },
+    {
+      "source": "planet:9",
+      "target": "film:4",
+      "relation": "appears_in"
+    },
+    {
+      "source": "planet:9",
+      "target": "film:5",
+      "relation": "appears_in"
+    },
+    {
+      "source": "planet:9",
+      "target": "film:6",
+      "relation": "appears_in"
+    },
+    {
+      "source": "planet:10",
+      "target": "film:5",
+      "relation": "appears_in"
+    },
+    {
+      "source": "planet:11",
+      "target": "film:5",
+      "relation": "appears_in"
+    },
+    {
+      "source": "planet:12",
+      "target": "film:6",
+      "relation": "appears_in"
+    },
+    {
+      "source": "planet:13",
+      "target": "film:6",
+      "relation": "appears_in"
+    },
+    {
+      "source": "planet:14",
+      "target": "film:6",
+      "relation": "appears_in"
+    },
+    {
+      "source": "planet:15",
+      "target": "film:6",
+      "relation": "appears_in"
+    },
+    {
+      "source": "planet:16",
+      "target": "film:6",
+      "relation": "appears_in"
+    },
+    {
+      "source": "planet:17",
+      "target": "film:6",
+      "relation": "appears_in"
+    },
+    {
+      "source": "planet:18",
+      "target": "film:6",
+      "relation": "appears_in"
+    },
+    {
+      "source": "planet:19",
+      "target": "film:6",
+      "relation": "appears_in"
+    },
+    {
+      "source": "planet:4",
+      "target": "film:2",
+      "relation": "appears_in"
+    },
+    {
+      "source": "planet:6",
+      "target": "film:2",
+      "relation": "appears_in"
+    },
+    {
+      "source": "planet:27",
+      "target": "film:2",
+      "relation": "appears_in"
+    }
+  ]
+}

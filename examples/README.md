@@ -10,6 +10,8 @@ Commands below run from the repository root, with a built `sugarbun` on `PATH` (
 | --- | --- | --- |
 | [`agents/vercel-ai-sdk.ts`](agents/vercel-ai-sdk.ts) | The Vercel AI SDK (`ai` v6) against OpenRouter: `generateText` with a tool call, `generateObject`, and `streamText` | `--allow-net=openrouter.ai --allow-env=OPENROUTER_API_TOKEN` |
 | [`toolkits/weather/`](toolkits/weather/weather.ts) | A toolkit in AgentFlow's format: three exported functions (one an arrow function) with JSDoc tags and TypeScript types, one relative import, no npm packages | `get_forecast` needs `--allow-net=api.open-meteo.com`, the host its `@allowNet` tag names; SugarBun reports the tag and the caller grants the host |
+| [`toolkits/swapi/`](toolkits/swapi/README.md) | Seven related Star Wars API tools in one bundle: search, details, and two tools that return relationship graphs as node-link JSON | every tool needs `--allow-net=swapi.dev`, the host its `@allowNet` tag names |
+| [`agents/swapi-graph-agent/`](agents/swapi-graph-agent/README.md) | A Python pydantic-ai agent that loads the swapi toolkit into one warm worker, gives the model every tool from `inspect`, and saves each graph as JSON, PNG, and HTML | the worker gets only `allow_net=["swapi.dev"]`, 128 MiB, and 30 s per call |
 | [`agents/pydantic-ai-codemode/`](agents/pydantic-ai-codemode/README.md) | A Python pydantic-ai agent in code mode: the model writes one JavaScript program against the Star Wars API, and sugarbun runs it through the async Python API | the program gets only `allow_net=["swapi.dev"]`, 30 s, 128 MiB |
 
 ## agents/vercel-ai-sdk.ts
@@ -66,6 +68,16 @@ Bundle it once and keep a warm worker for many calls (see [Toolkits](../docs/get
 ```bash
 sugarbun bundle examples/toolkits/weather/weather.ts --toolkit -o weather.sugar
 printf '%s\n' '{"op":"load","path":"weather.sugar"}' '{"op":"call","export":"convert_temperature","args":{"value":100}}' | sugarbun serve
+```
+
+## toolkits/swapi/ and agents/swapi-graph-agent/
+
+The toolkit and its schema are in [toolkits/swapi/README.md](toolkits/swapi/README.md). The agent that drives it from one warm worker is in [agents/swapi-graph-agent/README.md](agents/swapi-graph-agent/README.md).
+
+```bash
+sugarbun inspect examples/toolkits/swapi/swapi.ts
+sugarbun run examples/toolkits/swapi/swapi.ts --export character_graph --allow-net=swapi.dev --args '{"character": "Luke Skywalker"}'
+(cd examples/agents/swapi-graph-agent && uv sync && uv run agent.py --demo)
 ```
 
 ## Adding an example

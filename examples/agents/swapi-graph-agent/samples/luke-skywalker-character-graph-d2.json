@@ -1,0 +1,1123 @@
+{
+  "directed": true,
+  "multigraph": false,
+  "graph": {
+    "name": "Luke Skywalker (character)",
+    "root": "character:1",
+    "tool": "character_graph",
+    "depth": 2,
+    "max_nodes": 80,
+    "truncated": false,
+    "source": "https://swapi.dev/api",
+    "requests": 63
+  },
+  "nodes": [
+    {
+      "id": "character:1",
+      "label": "Luke Skywalker",
+      "type": "character",
+      "depth": 0,
+      "gender": "male",
+      "birth_year": "19BBY",
+      "root": true
+    },
+    {
+      "id": "planet:1",
+      "label": "Tatooine",
+      "type": "planet",
+      "depth": 1,
+      "climate": "arid",
+      "terrain": "desert",
+      "population": "200000"
+    },
+    {
+      "id": "film:1",
+      "label": "A New Hope",
+      "type": "film",
+      "depth": 1,
+      "episode_id": 4,
+      "release_date": "1977-05-25",
+      "director": "George Lucas"
+    },
+    {
+      "id": "film:2",
+      "label": "The Empire Strikes Back",
+      "type": "film",
+      "depth": 1,
+      "episode_id": 5,
+      "release_date": "1980-05-17",
+      "director": "Irvin Kershner"
+    },
+    {
+      "id": "film:3",
+      "label": "Return of the Jedi",
+      "type": "film",
+      "depth": 1,
+      "episode_id": 6,
+      "release_date": "1983-05-25",
+      "director": "Richard Marquand"
+    },
+    {
+      "id": "film:6",
+      "label": "Revenge of the Sith",
+      "type": "film",
+      "depth": 1,
+      "episode_id": 3,
+      "release_date": "2005-05-19",
+      "director": "George Lucas"
+    },
+    {
+      "id": "starship:12",
+      "label": "X-wing",
+      "type": "starship",
+      "depth": 1,
+      "model": "T-65 X-wing",
+      "starship_class": "Starfighter"
+    },
+    {
+      "id": "starship:22",
+      "label": "Imperial shuttle",
+      "type": "starship",
+      "depth": 1,
+      "model": "Lambda-class T-4a shuttle",
+      "starship_class": "Armed government transport"
+    },
+    {
+      "id": "vehicle:14",
+      "label": "Snowspeeder",
+      "type": "vehicle",
+      "depth": 1,
+      "model": "t-47 airspeeder",
+      "vehicle_class": "airspeeder"
+    },
+    {
+      "id": "vehicle:30",
+      "label": "Imperial Speeder Bike",
+      "type": "vehicle",
+      "depth": 1,
+      "model": "74-Z speeder bike",
+      "vehicle_class": "speeder"
+    },
+    {
+      "id": "character:2",
+      "label": "C-3PO",
+      "type": "character",
+      "depth": 2,
+      "gender": "n/a",
+      "birth_year": "112BBY"
+    },
+    {
+      "id": "character:4",
+      "label": "Darth Vader",
+      "type": "character",
+      "depth": 2,
+      "gender": "male",
+      "birth_year": "41.9BBY"
+    },
+    {
+      "id": "character:6",
+      "label": "Owen Lars",
+      "type": "character",
+      "depth": 2,
+      "gender": "male",
+      "birth_year": "52BBY"
+    },
+    {
+      "id": "character:7",
+      "label": "Beru Whitesun lars",
+      "type": "character",
+      "depth": 2,
+      "gender": "female",
+      "birth_year": "47BBY"
+    },
+    {
+      "id": "character:8",
+      "label": "R5-D4",
+      "type": "character",
+      "depth": 2,
+      "gender": "n/a",
+      "birth_year": "unknown"
+    },
+    {
+      "id": "character:9",
+      "label": "Biggs Darklighter",
+      "type": "character",
+      "depth": 2,
+      "gender": "male",
+      "birth_year": "24BBY"
+    },
+    {
+      "id": "character:11",
+      "label": "Anakin Skywalker",
+      "type": "character",
+      "depth": 2,
+      "gender": "male",
+      "birth_year": "41.9BBY"
+    },
+    {
+      "id": "character:43",
+      "label": "Shmi Skywalker",
+      "type": "character",
+      "depth": 2,
+      "gender": "female",
+      "birth_year": "72BBY"
+    },
+    {
+      "id": "character:62",
+      "label": "Cliegg Lars",
+      "type": "character",
+      "depth": 2,
+      "gender": "male",
+      "birth_year": "82BBY"
+    },
+    {
+      "id": "character:3",
+      "label": "R2-D2",
+      "type": "character",
+      "depth": 2,
+      "gender": "n/a",
+      "birth_year": "33BBY"
+    },
+    {
+      "id": "character:5",
+      "label": "Leia Organa",
+      "type": "character",
+      "depth": 2,
+      "gender": "female",
+      "birth_year": "19BBY"
+    },
+    {
+      "id": "character:10",
+      "label": "Obi-Wan Kenobi",
+      "type": "character",
+      "depth": 2,
+      "gender": "male",
+      "birth_year": "57BBY"
+    },
+    {
+      "id": "character:12",
+      "label": "Wilhuff Tarkin",
+      "type": "character",
+      "depth": 2,
+      "gender": "male",
+      "birth_year": "64BBY"
+    },
+    {
+      "id": "character:13",
+      "label": "Chewbacca",
+      "type": "character",
+      "depth": 2,
+      "gender": "male",
+      "birth_year": "200BBY"
+    },
+    {
+      "id": "character:14",
+      "label": "Han Solo",
+      "type": "character",
+      "depth": 2,
+      "gender": "male",
+      "birth_year": "29BBY"
+    },
+    {
+      "id": "character:15",
+      "label": "Greedo",
+      "type": "character",
+      "depth": 2,
+      "gender": "male",
+      "birth_year": "44BBY"
+    },
+    {
+      "id": "character:16",
+      "label": "Jabba Desilijic Tiure",
+      "type": "character",
+      "depth": 2,
+      "gender": "hermaphrodite",
+      "birth_year": "600BBY"
+    },
+    {
+      "id": "character:18",
+      "label": "Wedge Antilles",
+      "type": "character",
+      "depth": 2,
+      "gender": "male",
+      "birth_year": "21BBY"
+    },
+    {
+      "id": "character:19",
+      "label": "Jek Tono Porkins",
+      "type": "character",
+      "depth": 2,
+      "gender": "male",
+      "birth_year": "unknown"
+    },
+    {
+      "id": "character:81",
+      "label": "Raymus Antilles",
+      "type": "character",
+      "depth": 2,
+      "gender": "male",
+      "birth_year": "unknown"
+    },
+    {
+      "id": "character:20",
+      "label": "Yoda",
+      "type": "character",
+      "depth": 2,
+      "gender": "male",
+      "birth_year": "896BBY"
+    },
+    {
+      "id": "character:21",
+      "label": "Palpatine",
+      "type": "character",
+      "depth": 2,
+      "gender": "male",
+      "birth_year": "82BBY"
+    },
+    {
+      "id": "character:22",
+      "label": "Boba Fett",
+      "type": "character",
+      "depth": 2,
+      "gender": "male",
+      "birth_year": "31.5BBY"
+    },
+    {
+      "id": "character:23",
+      "label": "IG-88",
+      "type": "character",
+      "depth": 2,
+      "gender": "none",
+      "birth_year": "15BBY"
+    },
+    {
+      "id": "character:24",
+      "label": "Bossk",
+      "type": "character",
+      "depth": 2,
+      "gender": "male",
+      "birth_year": "53BBY"
+    },
+    {
+      "id": "character:25",
+      "label": "Lando Calrissian",
+      "type": "character",
+      "depth": 2,
+      "gender": "male",
+      "birth_year": "31BBY"
+    },
+    {
+      "id": "character:26",
+      "label": "Lobot",
+      "type": "character",
+      "depth": 2,
+      "gender": "male",
+      "birth_year": "37BBY"
+    },
+    {
+      "id": "character:27",
+      "label": "Ackbar",
+      "type": "character",
+      "depth": 2,
+      "gender": "male",
+      "birth_year": "41BBY"
+    },
+    {
+      "id": "character:28",
+      "label": "Mon Mothma",
+      "type": "character",
+      "depth": 2,
+      "gender": "female",
+      "birth_year": "48BBY"
+    },
+    {
+      "id": "character:29",
+      "label": "Arvel Crynyd",
+      "type": "character",
+      "depth": 2,
+      "gender": "male",
+      "birth_year": "unknown"
+    },
+    {
+      "id": "character:30",
+      "label": "Wicket Systri Warrick",
+      "type": "character",
+      "depth": 2,
+      "gender": "male",
+      "birth_year": "8BBY"
+    },
+    {
+      "id": "character:31",
+      "label": "Nien Nunb",
+      "type": "character",
+      "depth": 2,
+      "gender": "male",
+      "birth_year": "unknown"
+    },
+    {
+      "id": "character:45",
+      "label": "Bib Fortuna",
+      "type": "character",
+      "depth": 2,
+      "gender": "male",
+      "birth_year": "unknown"
+    },
+    {
+      "id": "character:33",
+      "label": "Nute Gunray",
+      "type": "character",
+      "depth": 2,
+      "gender": "male",
+      "birth_year": "unknown"
+    },
+    {
+      "id": "character:35",
+      "label": "Padmé Amidala",
+      "type": "character",
+      "depth": 2,
+      "gender": "female",
+      "birth_year": "46BBY"
+    },
+    {
+      "id": "character:46",
+      "label": "Ayla Secura",
+      "type": "character",
+      "depth": 2,
+      "gender": "female",
+      "birth_year": "48BBY"
+    },
+    {
+      "id": "character:51",
+      "label": "Mace Windu",
+      "type": "character",
+      "depth": 2,
+      "gender": "male",
+      "birth_year": "72BBY"
+    },
+    {
+      "id": "character:52",
+      "label": "Ki-Adi-Mundi",
+      "type": "character",
+      "depth": 2,
+      "gender": "male",
+      "birth_year": "92BBY"
+    },
+    {
+      "id": "character:53",
+      "label": "Kit Fisto",
+      "type": "character",
+      "depth": 2,
+      "gender": "male",
+      "birth_year": "unknown"
+    },
+    {
+      "id": "character:54",
+      "label": "Eeth Koth",
+      "type": "character",
+      "depth": 2,
+      "gender": "male",
+      "birth_year": "unknown"
+    },
+    {
+      "id": "character:55",
+      "label": "Adi Gallia",
+      "type": "character",
+      "depth": 2,
+      "gender": "female",
+      "birth_year": "unknown"
+    },
+    {
+      "id": "character:56",
+      "label": "Saesee Tiin",
+      "type": "character",
+      "depth": 2,
+      "gender": "male",
+      "birth_year": "unknown"
+    },
+    {
+      "id": "character:58",
+      "label": "Plo Koon",
+      "type": "character",
+      "depth": 2,
+      "gender": "male",
+      "birth_year": "22BBY"
+    },
+    {
+      "id": "character:63",
+      "label": "Poggle the Lesser",
+      "type": "character",
+      "depth": 2,
+      "gender": "male",
+      "birth_year": "unknown"
+    },
+    {
+      "id": "character:64",
+      "label": "Luminara Unduli",
+      "type": "character",
+      "depth": 2,
+      "gender": "female",
+      "birth_year": "58BBY"
+    },
+    {
+      "id": "character:67",
+      "label": "Dooku",
+      "type": "character",
+      "depth": 2,
+      "gender": "male",
+      "birth_year": "102BBY"
+    },
+    {
+      "id": "character:68",
+      "label": "Bail Prestor Organa",
+      "type": "character",
+      "depth": 2,
+      "gender": "male",
+      "birth_year": "67BBY"
+    },
+    {
+      "id": "character:75",
+      "label": "R4-P17",
+      "type": "character",
+      "depth": 2,
+      "gender": "female",
+      "birth_year": "unknown"
+    },
+    {
+      "id": "character:78",
+      "label": "Shaak Ti",
+      "type": "character",
+      "depth": 2,
+      "gender": "female",
+      "birth_year": "unknown"
+    },
+    {
+      "id": "character:79",
+      "label": "Grievous",
+      "type": "character",
+      "depth": 2,
+      "gender": "male",
+      "birth_year": "unknown"
+    },
+    {
+      "id": "character:80",
+      "label": "Tarfful",
+      "type": "character",
+      "depth": 2,
+      "gender": "male",
+      "birth_year": "unknown"
+    },
+    {
+      "id": "character:82",
+      "label": "Sly Moore",
+      "type": "character",
+      "depth": 2,
+      "gender": "female",
+      "birth_year": "unknown"
+    },
+    {
+      "id": "character:83",
+      "label": "Tion Medon",
+      "type": "character",
+      "depth": 2,
+      "gender": "male",
+      "birth_year": "unknown"
+    }
+  ],
+  "edges": [
+    {
+      "source": "character:1",
+      "target": "planet:1",
+      "relation": "homeworld"
+    },
+    {
+      "source": "character:1",
+      "target": "film:1",
+      "relation": "appears_in"
+    },
+    {
+      "source": "character:1",
+      "target": "film:2",
+      "relation": "appears_in"
+    },
+    {
+      "source": "character:1",
+      "target": "film:3",
+      "relation": "appears_in"
+    },
+    {
+      "source": "character:1",
+      "target": "film:6",
+      "relation": "appears_in"
+    },
+    {
+      "source": "character:1",
+      "target": "starship:12",
+      "relation": "pilots"
+    },
+    {
+      "source": "character:1",
+      "target": "starship:22",
+      "relation": "pilots"
+    },
+    {
+      "source": "character:1",
+      "target": "vehicle:14",
+      "relation": "pilots"
+    },
+    {
+      "source": "character:1",
+      "target": "vehicle:30",
+      "relation": "pilots"
+    },
+    {
+      "source": "planet:1",
+      "target": "film:1",
+      "relation": "appears_in"
+    },
+    {
+      "source": "planet:1",
+      "target": "film:3",
+      "relation": "appears_in"
+    },
+    {
+      "source": "planet:1",
+      "target": "film:6",
+      "relation": "appears_in"
+    },
+    {
+      "source": "starship:12",
+      "target": "film:1",
+      "relation": "appears_in"
+    },
+    {
+      "source": "starship:12",
+      "target": "film:2",
+      "relation": "appears_in"
+    },
+    {
+      "source": "starship:12",
+      "target": "film:3",
+      "relation": "appears_in"
+    },
+    {
+      "source": "starship:22",
+      "target": "film:2",
+      "relation": "appears_in"
+    },
+    {
+      "source": "starship:22",
+      "target": "film:3",
+      "relation": "appears_in"
+    },
+    {
+      "source": "vehicle:14",
+      "target": "film:2",
+      "relation": "appears_in"
+    },
+    {
+      "source": "vehicle:30",
+      "target": "film:3",
+      "relation": "appears_in"
+    },
+    {
+      "source": "character:2",
+      "target": "planet:1",
+      "relation": "homeworld"
+    },
+    {
+      "source": "character:2",
+      "target": "film:1",
+      "relation": "appears_in"
+    },
+    {
+      "source": "character:2",
+      "target": "film:2",
+      "relation": "appears_in"
+    },
+    {
+      "source": "character:2",
+      "target": "film:3",
+      "relation": "appears_in"
+    },
+    {
+      "source": "character:2",
+      "target": "film:6",
+      "relation": "appears_in"
+    },
+    {
+      "source": "character:4",
+      "target": "planet:1",
+      "relation": "homeworld"
+    },
+    {
+      "source": "character:4",
+      "target": "film:1",
+      "relation": "appears_in"
+    },
+    {
+      "source": "character:4",
+      "target": "film:2",
+      "relation": "appears_in"
+    },
+    {
+      "source": "character:4",
+      "target": "film:3",
+      "relation": "appears_in"
+    },
+    {
+      "source": "character:4",
+      "target": "film:6",
+      "relation": "appears_in"
+    },
+    {
+      "source": "character:6",
+      "target": "planet:1",
+      "relation": "homeworld"
+    },
+    {
+      "source": "character:6",
+      "target": "film:1",
+      "relation": "appears_in"
+    },
+    {
+      "source": "character:6",
+      "target": "film:6",
+      "relation": "appears_in"
+    },
+    {
+      "source": "character:7",
+      "target": "planet:1",
+      "relation": "homeworld"
+    },
+    {
+      "source": "character:7",
+      "target": "film:1",
+      "relation": "appears_in"
+    },
+    {
+      "source": "character:7",
+      "target": "film:6",
+      "relation": "appears_in"
+    },
+    {
+      "source": "character:8",
+      "target": "planet:1",
+      "relation": "homeworld"
+    },
+    {
+      "source": "character:8",
+      "target": "film:1",
+      "relation": "appears_in"
+    },
+    {
+      "source": "character:9",
+      "target": "planet:1",
+      "relation": "homeworld"
+    },
+    {
+      "source": "character:9",
+      "target": "film:1",
+      "relation": "appears_in"
+    },
+    {
+      "source": "character:9",
+      "target": "starship:12",
+      "relation": "pilots"
+    },
+    {
+      "source": "character:11",
+      "target": "planet:1",
+      "relation": "homeworld"
+    },
+    {
+      "source": "character:11",
+      "target": "film:6",
+      "relation": "appears_in"
+    },
+    {
+      "source": "character:43",
+      "target": "planet:1",
+      "relation": "homeworld"
+    },
+    {
+      "source": "character:62",
+      "target": "planet:1",
+      "relation": "homeworld"
+    },
+    {
+      "source": "character:3",
+      "target": "film:1",
+      "relation": "appears_in"
+    },
+    {
+      "source": "character:3",
+      "target": "film:2",
+      "relation": "appears_in"
+    },
+    {
+      "source": "character:3",
+      "target": "film:3",
+      "relation": "appears_in"
+    },
+    {
+      "source": "character:3",
+      "target": "film:6",
+      "relation": "appears_in"
+    },
+    {
+      "source": "character:5",
+      "target": "film:1",
+      "relation": "appears_in"
+    },
+    {
+      "source": "character:5",
+      "target": "film:2",
+      "relation": "appears_in"
+    },
+    {
+      "source": "character:5",
+      "target": "film:3",
+      "relation": "appears_in"
+    },
+    {
+      "source": "character:5",
+      "target": "film:6",
+      "relation": "appears_in"
+    },
+    {
+      "source": "character:5",
+      "target": "vehicle:30",
+      "relation": "pilots"
+    },
+    {
+      "source": "character:10",
+      "target": "film:1",
+      "relation": "appears_in"
+    },
+    {
+      "source": "character:10",
+      "target": "film:2",
+      "relation": "appears_in"
+    },
+    {
+      "source": "character:10",
+      "target": "film:3",
+      "relation": "appears_in"
+    },
+    {
+      "source": "character:10",
+      "target": "film:6",
+      "relation": "appears_in"
+    },
+    {
+      "source": "character:12",
+      "target": "film:1",
+      "relation": "appears_in"
+    },
+    {
+      "source": "character:12",
+      "target": "film:6",
+      "relation": "appears_in"
+    },
+    {
+      "source": "character:13",
+      "target": "film:1",
+      "relation": "appears_in"
+    },
+    {
+      "source": "character:13",
+      "target": "film:2",
+      "relation": "appears_in"
+    },
+    {
+      "source": "character:13",
+      "target": "film:3",
+      "relation": "appears_in"
+    },
+    {
+      "source": "character:13",
+      "target": "film:6",
+      "relation": "appears_in"
+    },
+    {
+      "source": "character:13",
+      "target": "starship:22",
+      "relation": "pilots"
+    },
+    {
+      "source": "character:14",
+      "target": "film:1",
+      "relation": "appears_in"
+    },
+    {
+      "source": "character:14",
+      "target": "film:2",
+      "relation": "appears_in"
+    },
+    {
+      "source": "character:14",
+      "target": "film:3",
+      "relation": "appears_in"
+    },
+    {
+      "source": "character:14",
+      "target": "starship:22",
+      "relation": "pilots"
+    },
+    {
+      "source": "character:15",
+      "target": "film:1",
+      "relation": "appears_in"
+    },
+    {
+      "source": "character:16",
+      "target": "film:1",
+      "relation": "appears_in"
+    },
+    {
+      "source": "character:16",
+      "target": "film:3",
+      "relation": "appears_in"
+    },
+    {
+      "source": "character:18",
+      "target": "film:1",
+      "relation": "appears_in"
+    },
+    {
+      "source": "character:18",
+      "target": "film:2",
+      "relation": "appears_in"
+    },
+    {
+      "source": "character:18",
+      "target": "film:3",
+      "relation": "appears_in"
+    },
+    {
+      "source": "character:18",
+      "target": "starship:12",
+      "relation": "pilots"
+    },
+    {
+      "source": "character:18",
+      "target": "vehicle:14",
+      "relation": "pilots"
+    },
+    {
+      "source": "character:19",
+      "target": "film:1",
+      "relation": "appears_in"
+    },
+    {
+      "source": "character:19",
+      "target": "starship:12",
+      "relation": "pilots"
+    },
+    {
+      "source": "character:81",
+      "target": "film:1",
+      "relation": "appears_in"
+    },
+    {
+      "source": "character:81",
+      "target": "film:6",
+      "relation": "appears_in"
+    },
+    {
+      "source": "character:20",
+      "target": "film:2",
+      "relation": "appears_in"
+    },
+    {
+      "source": "character:20",
+      "target": "film:3",
+      "relation": "appears_in"
+    },
+    {
+      "source": "character:20",
+      "target": "film:6",
+      "relation": "appears_in"
+    },
+    {
+      "source": "character:21",
+      "target": "film:2",
+      "relation": "appears_in"
+    },
+    {
+      "source": "character:21",
+      "target": "film:3",
+      "relation": "appears_in"
+    },
+    {
+      "source": "character:21",
+      "target": "film:6",
+      "relation": "appears_in"
+    },
+    {
+      "source": "character:22",
+      "target": "film:2",
+      "relation": "appears_in"
+    },
+    {
+      "source": "character:22",
+      "target": "film:3",
+      "relation": "appears_in"
+    },
+    {
+      "source": "character:23",
+      "target": "film:2",
+      "relation": "appears_in"
+    },
+    {
+      "source": "character:24",
+      "target": "film:2",
+      "relation": "appears_in"
+    },
+    {
+      "source": "character:25",
+      "target": "film:2",
+      "relation": "appears_in"
+    },
+    {
+      "source": "character:25",
+      "target": "film:3",
+      "relation": "appears_in"
+    },
+    {
+      "source": "character:26",
+      "target": "film:2",
+      "relation": "appears_in"
+    },
+    {
+      "source": "character:27",
+      "target": "film:3",
+      "relation": "appears_in"
+    },
+    {
+      "source": "character:28",
+      "target": "film:3",
+      "relation": "appears_in"
+    },
+    {
+      "source": "character:29",
+      "target": "film:3",
+      "relation": "appears_in"
+    },
+    {
+      "source": "character:30",
+      "target": "film:3",
+      "relation": "appears_in"
+    },
+    {
+      "source": "character:31",
+      "target": "film:3",
+      "relation": "appears_in"
+    },
+    {
+      "source": "character:45",
+      "target": "film:3",
+      "relation": "appears_in"
+    },
+    {
+      "source": "character:33",
+      "target": "film:6",
+      "relation": "appears_in"
+    },
+    {
+      "source": "character:35",
+      "target": "film:6",
+      "relation": "appears_in"
+    },
+    {
+      "source": "character:46",
+      "target": "film:6",
+      "relation": "appears_in"
+    },
+    {
+      "source": "character:51",
+      "target": "film:6",
+      "relation": "appears_in"
+    },
+    {
+      "source": "character:52",
+      "target": "film:6",
+      "relation": "appears_in"
+    },
+    {
+      "source": "character:53",
+      "target": "film:6",
+      "relation": "appears_in"
+    },
+    {
+      "source": "character:54",
+      "target": "film:6",
+      "relation": "appears_in"
+    },
+    {
+      "source": "character:55",
+      "target": "film:6",
+      "relation": "appears_in"
+    },
+    {
+      "source": "character:56",
+      "target": "film:6",
+      "relation": "appears_in"
+    },
+    {
+      "source": "character:58",
+      "target": "film:6",
+      "relation": "appears_in"
+    },
+    {
+      "source": "character:63",
+      "target": "film:6",
+      "relation": "appears_in"
+    },
+    {
+      "source": "character:64",
+      "target": "film:6",
+      "relation": "appears_in"
+    },
+    {
+      "source": "character:67",
+      "target": "film:6",
+      "relation": "appears_in"
+    },
+    {
+      "source": "character:68",
+      "target": "film:6",
+      "relation": "appears_in"
+    },
+    {
+      "source": "character:75",
+      "target": "film:6",
+      "relation": "appears_in"
+    },
+    {
+      "source": "character:78",
+      "target": "film:6",
+      "relation": "appears_in"
+    },
+    {
+      "source": "character:79",
+      "target": "film:6",
+      "relation": "appears_in"
+    },
+    {
+      "source": "character:80",
+      "target": "film:6",
+      "relation": "appears_in"
+    },
+    {
+      "source": "character:82",
+      "target": "film:6",
+      "relation": "appears_in"
+    },
+    {
+      "source": "character:83",
+      "target": "film:6",
+      "relation": "appears_in"
+    }
+  ]
+}
