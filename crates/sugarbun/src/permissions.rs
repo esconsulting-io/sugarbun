@@ -21,6 +21,12 @@ pub struct Grants {
     /// Lab opt-in: let the parent connect to loopback, private, link-local,
     /// and metadata addresses. Off by default.
     pub allow_private_net: bool,
+    /// Hostnames that may resolve to loopback, private, link-local, and
+    /// metadata addresses, when `allow_private_net` is off. Each still needs
+    /// its own `net` grant; every other granted host stays public-only, on
+    /// every redirect hop. IP literals are not names: they need
+    /// `allow_private_net`.
+    pub private_hosts: Vec<String>,
     /// PEM files of CA certificates the parent trusts for `fetch`, in
     /// addition to the built-in Mozilla roots. Not a guest grant.
     pub ca_certs: Vec<PathBuf>,
@@ -36,6 +42,7 @@ pub struct GrantOverrides {
     pub env_names: Option<Vec<String>>,
     pub read_prefixes: Option<Vec<PathBuf>>,
     pub allow_private_net: Option<bool>,
+    pub private_hosts: Option<Vec<String>>,
     pub ca_certs: Option<Vec<PathBuf>>,
 }
 
@@ -47,6 +54,7 @@ impl GrantOverrides {
             env_names: Some(g.env_names.clone()),
             read_prefixes: Some(g.read_prefixes.clone()),
             allow_private_net: Some(g.allow_private_net),
+            private_hosts: Some(g.private_hosts.clone()),
             ca_certs: Some(g.ca_certs.clone()),
         }
     }
@@ -63,6 +71,10 @@ impl GrantOverrides {
                 .clone()
                 .unwrap_or_else(|| base.read_prefixes.clone()),
             allow_private_net: self.allow_private_net.unwrap_or(base.allow_private_net),
+            private_hosts: self
+                .private_hosts
+                .clone()
+                .unwrap_or_else(|| base.private_hosts.clone()),
             ca_certs: self
                 .ca_certs
                 .clone()
@@ -127,6 +139,26 @@ impl Grants {
         Ok(())
     }
 
+    /// One `--allow-private-host` name: a DNS name, never an IP literal or a port.
+    pub fn add_private_host(&mut self, raw: &str) -> Result<(), Error> {
+        let bad = |why: &str| Error::Usage(format!("--allow-private-host {raw:?}: {why}"));
+        let s = raw.trim();
+        if s.is_empty() || s.contains(':') || s.contains('/') || s.contains('*') || s.contains('@')
+        {
+            return Err(bad("a hostname only (no scheme, port, path, or wildcard)"));
+        }
+        match url::Host::parse(s).map_err(|e| bad(&format!("invalid host: {e}")))? {
+            url::Host::Domain(d) => {
+                let name = d.trim_end_matches('.').to_string();
+                if !self.private_hosts.contains(&name) {
+                    self.private_hosts.push(name);
+                }
+                Ok(())
+            }
+            _ => Err(bad("IP literals need --allow-private-net")),
+        }
+    }
+
     pub fn add_ca_cert(&mut self, raw: &str) -> Result<(), Error> {
         if raw.trim().is_empty() {
             return Err(Error::Usage("--ca-cert needs a path to a PEM file".into()));
@@ -181,6 +213,13 @@ impl Grants {
             })
             .collect()
     }
+}
+
+/// Case-insensitive, trailing-dot-insensitive match of a URL host against
+/// listed private names. `url` stores domains lowercased and IDNs in punycode.
+pub(crate) fn private_name_listed(names: &[String], host: &str) -> bool {
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    names.contains(&host)
 }
 
 fn parse_net_grant(raw: &str) -> Result<NetGrant, Error> {
@@ -415,6 +454,38 @@ mod tests {
         assert!(g.net_allowed(&url::Host::Ipv6("::1".parse().unwrap()), 8443));
         // An IP grant does not cover a name that resolves to it.
         assert!(!g.net_allowed(&url::Host::Domain("localhost"), 8443));
+    }
+
+    #[test]
+    fn private_hosts_are_bare_names_matched_case_and_dot_insensitively() {
+        let mut g = Grants::default();
+        g.add_private_host("Printer.Local.").unwrap();
+        g.add_private_host("metadata.google.internal").unwrap();
+        assert_eq!(
+            g.private_hosts,
+            vec!["printer.local", "metadata.google.internal"]
+        );
+        for bad in [
+            "",
+            "printer.local:443",
+            "https://printer.local",
+            "10.0.0.1",
+            "[::1]",
+            "*.local",
+        ] {
+            assert!(g.add_private_host(bad).is_err(), "{bad}");
+        }
+        assert!(private_name_listed(&g.private_hosts, "PRINTER.local."));
+        assert!(!private_name_listed(&g.private_hosts, "api.example.com"));
+        let o = GrantOverrides {
+            private_hosts: Some(vec![]),
+            ..Default::default()
+        };
+        assert!(o.apply(&g).private_hosts.is_empty());
+        assert_eq!(
+            GrantOverrides::default().apply(&g).private_hosts,
+            g.private_hosts
+        );
     }
 
     #[test]

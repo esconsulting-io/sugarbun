@@ -63,6 +63,8 @@ pub struct FetchResponse {
 struct GuardResolver {
     inner: DefaultResolver,
     allow_private: bool,
+    /// Names that may resolve to private addresses (see `Grants::private_hosts`).
+    private_hosts: Arc<Vec<String>>,
     /// DNS helper threads still running for this request. `getaddrinfo`
     /// cannot be interrupted, so the caller keeps the request's slot until
     /// this drops to zero.
@@ -115,10 +117,17 @@ impl Resolver for GuardResolver {
         let host = uri.host().ok_or(ureq::Error::HostNotFound)?;
         let port = uri.port_u16().unwrap_or(443);
         let addrs = lookup(host, port, &self.helpers).map_err(ureq::Error::Io)?;
+        let is_ip = host
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .parse::<IpAddr>()
+            .is_ok();
+        let private_ok = self.allow_private
+            || (!is_ip && crate::permissions::private_name_listed(&self.private_hosts, host));
         let mut kept = self.inner.empty();
         let mut refused = None;
         for a in addrs.iter().take(16) {
-            if self.allow_private {
+            if private_ok {
                 kept.push(*a);
                 continue;
             }
@@ -151,6 +160,7 @@ impl Resolver for GuardResolver {
 pub struct Client {
     config: ureq::config::Config,
     allow_private: bool,
+    private_hosts: Arc<Vec<String>>,
 }
 
 impl Client {
@@ -198,6 +208,7 @@ impl Client {
         Ok(Client {
             config,
             allow_private: grants.allow_private_net,
+            private_hosts: Arc::new(grants.private_hosts.clone()),
         })
     }
 
@@ -211,6 +222,7 @@ impl Client {
             GuardResolver {
                 inner: DefaultResolver::default(),
                 allow_private: self.allow_private,
+                private_hosts: self.private_hosts.clone(),
                 helpers: helpers.clone(),
             },
         );

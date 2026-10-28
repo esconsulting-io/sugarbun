@@ -33,6 +33,8 @@ Grants (default deny; values are exact; flags may go before or after the file):
   --allow-env=NAME[,NAME...]     names sugarbun.env.get may read
   --allow-read=PATH[,PATH...]    path prefixes sugarbun.readText/readBytes may read
   --allow-private-net            lab only: let fetch reach loopback/private/metadata addresses
+  --allow-private-host=NAME[,NAME...]
+                                 only these granted names may resolve to such addresses
   --ca-cert=PATH                 extra CA certificates (PEM) for fetch, added to the Mozilla roots
 
 HOST is a hostname or an IP literal; a bare HOST means port 443, HOST:PORT that port.
@@ -213,6 +215,12 @@ fn parse(argv: &[String], allow_grants: bool) -> Result<Parsed, Error> {
             }
             "--allow-private-net" if allow_grants && inline.is_none() => {
                 p.grants.allow_private_net = true
+            }
+            "--allow-private-host" if allow_grants => {
+                let v = value("--allow-private-host")?;
+                for item in v.split(',') {
+                    p.grants.add_private_host(item)?;
+                }
             }
             "--args" if allow_grants => p.args = Some(value("--args")?),
             "--memory-mb" if allow_grants => {

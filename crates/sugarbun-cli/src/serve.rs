@@ -17,7 +17,8 @@
 //! ```
 //!
 //! Grants: `load` takes `allow_net`, `allow_env`, `allow_read`,
-//! `allow_private_net`, and `ca_certs`; a missing key grants nothing. A
+//! `allow_private_net`, `allow_private_hosts`, and `ca_certs`; a missing key
+//! grants nothing. A
 //! `call` may carry the same keys: a missing key keeps the load-time grant,
 //! a present one (even `[]`) replaces it for that call. Nothing in the
 //! bundle grants anything.
@@ -123,11 +124,22 @@ fn overrides(req: &Value) -> Result<GrantOverrides, Error> {
             ));
         }
     };
+    let private_hosts = match strings(req, "allow_private_hosts")? {
+        None => None,
+        Some(names) => {
+            let mut g = Grants::default();
+            for n in names {
+                g.add_private_host(&n)?;
+            }
+            Some(g.private_hosts)
+        }
+    };
     Ok(GrantOverrides {
         net,
         env_names,
         read_prefixes,
         allow_private_net,
+        private_hosts,
         ca_certs,
     })
 }
