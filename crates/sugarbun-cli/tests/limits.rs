@@ -114,6 +114,7 @@ fn cgroup_is_cleaned_up() {
     assert!(mine.is_empty(), "stale leaves: {mine:?}");
 }
 
+#[cfg(target_os = "linux")]
 fn without_cgroup(t: &Tool, args: &[&str]) -> std::process::Output {
     std::process::Command::new(BIN)
         .args(args)

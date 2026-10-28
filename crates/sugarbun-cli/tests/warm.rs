@@ -466,6 +466,24 @@ fn without_a_cgroup_the_watchdog_caps_memory() {
 }
 
 #[test]
+fn private_hosts_are_reachable_only_when_the_caller_allows_them() {
+    let srv = tls_server();
+    let t = kit();
+    let mut s = Serve::start(&t.path(), &[]);
+    let host = format!("localhost:{}", srv.port);
+    let ca = srv.ca_file.to_str().unwrap();
+    let r =
+        s.send(json!({"op": "load", "path": "kit.sugar", "allow_net": [host], "ca_certs": [ca]}));
+    assert_eq!(r["ok"], true, "{r}");
+    let v = s.value("probe", json!({"host": host}));
+    assert!(v.as_str().unwrap().contains("loopback"), "{v}");
+    let r = s.send(
+        json!({"op": "call", "export": "probe", "args": {"host": host}, "allow_private_net": true}),
+    );
+    assert_eq!(r["value"], "fetched", "{r}");
+}
+
+#[test]
 fn grants_are_per_call() {
     let t = kit();
     let mut s = loaded(&t, &[]);
