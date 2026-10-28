@@ -1,14 +1,16 @@
 // A toolkit in AgentFlow's format: every exported function (a declaration,
 // or a const arrow or function expression) is a tool, its JSDoc is the
-// tool's metadata, and its TypeScript parameter types become
-// the tool's args_schema. No npm packages; one relative import.
+// tool's metadata, and its TypeScript parameter types become the tool's
+// args_schema. No npm packages; one relative import.
 //
 //   sugarbun inspect examples/toolkits/weather/weather.ts
 //   sugarbun run examples/toolkits/weather/weather.ts --export convert_temperature --args '{"value": 21}'
-//   sugarbun run examples/toolkits/weather/weather.ts --export get_forecast --args '{"latitude": 59.91, "longitude": 10.75}'
+//   sugarbun run examples/toolkits/weather/weather.ts --export get_forecast --allow-net=api.open-meteo.com \
+//     --args '{"latitude": 59.91, "longitude": 10.75}'
 //
-// get_forecast's @allowNet is its whole network grant. Nothing else here
-// can reach the network.
+// SugarBun reports tags such as @allowNet and @tags raw and grants nothing
+// from them: a host (AgentFlow) reads get_forecast's @allowNet and passes
+// that host as the call's network grant.
 
 import { round, summarizeDay } from "./format.ts";
 

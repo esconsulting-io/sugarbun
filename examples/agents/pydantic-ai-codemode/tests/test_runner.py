@@ -21,7 +21,7 @@ async def test_another_host_is_refused_and_the_error_is_data():
     r = await CodeRunner().run(reference.OTHER_HOST)
     assert r["ok"] is False
     assert r["error"] == "GuestError"
-    assert "example.com:443 is not in --allow-net" in r["message"]
+    assert "example.com:443 is not a granted host" in r["message"]
 
 
 async def test_no_node_apis():

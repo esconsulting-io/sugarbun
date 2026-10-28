@@ -47,7 +47,7 @@ async def test_a_refused_host_goes_back_to_the_model_which_retries():
     result = await build_agent(CodeRunner(), model).run("fetch example.com")
     first, second = json.loads(result.output)
     assert first["ok"] is False
-    assert "example.com:443 is not in --allow-net" in first["message"]
+    assert "example.com:443 is not a granted host" in first["message"]
     assert second == {"ok": True, "result": {"fixed": True}}
 
 
