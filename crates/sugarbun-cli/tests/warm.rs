@@ -55,6 +55,29 @@ export function hog() {
   for (;;) keep.push(new Array(1 << 20).fill(7));
 }
 
+export async function ask(question: string) {
+  const answer = await sugarbun.hostCall("ask", { question });
+  return { answer };
+}
+
+export async function ask_twice() {
+  const [a, b] = await Promise.all([sugarbun.hostCall("one"), sugarbun.hostCall("two", 2)]);
+  return [a, b];
+}
+
+export async function ask_and_catch() {
+  try {
+    await sugarbun.hostCall("refused");
+    return "resolved";
+  } catch (e) {
+    return "rejected: " + e.message;
+  }
+}
+
+export async function probe(host: string) {
+  try { await fetch(`https://${host}/`); return "fetched"; } catch (e) { return String(e.message); }
+}
+
 export function nap(ms: number) {
   return new Promise((r) => setTimeout(() => r(ms), ms));
 }
@@ -69,8 +92,16 @@ struct Serve {
 
 impl Serve {
     fn start(dir: &std::path::Path, flags: &[&str]) -> Serve {
+        Self::start_with(dir, flags, true)
+    }
+
+    fn start_with(dir: &std::path::Path, flags: &[&str], cgroup: bool) -> Serve {
         require_cgroup();
-        let mut child = Command::new(BIN)
+        let mut cmd = Command::new(BIN);
+        if !cgroup {
+            cmd.env_remove("SUGARBUN_CGROUP");
+        }
+        let mut child = cmd
             .arg("serve")
             .args(flags)
             .current_dir(dir)
@@ -87,6 +118,12 @@ impl Serve {
         let ready: Value = serde_json::from_str(&first).unwrap();
         assert_eq!(ready["ready"], true, "{first}");
         let worker_pid = ready["worker_pid"].as_i64().unwrap() as i32;
+        let expected = if cgroup && cfg!(target_os = "linux") {
+            "cgroup"
+        } else {
+            "watchdog"
+        };
+        assert_eq!(ready["memory_limit"], expected, "{first}");
         Serve {
             child,
             stdin,
@@ -99,6 +136,18 @@ impl Serve {
         let stdin = self.stdin.as_mut().unwrap();
         writeln!(stdin, "{req}").unwrap();
         stdin.flush().unwrap();
+        let mut line = String::new();
+        self.out.read_line(&mut line).unwrap();
+        serde_json::from_str(&line).unwrap_or_else(|e| panic!("{e}: {line:?}"))
+    }
+
+    fn write(&mut self, req: Value) {
+        let stdin = self.stdin.as_mut().unwrap();
+        writeln!(stdin, "{req}").unwrap();
+        stdin.flush().unwrap();
+    }
+
+    fn read(&mut self) -> Value {
         let mut line = String::new();
         self.out.read_line(&mut line).unwrap();
         serde_json::from_str(&line).unwrap_or_else(|e| panic!("{e}: {line:?}"))
@@ -296,6 +345,124 @@ fn calls_before_load_and_unknown_exports_are_usage_errors() {
     assert_eq!(r["exit_code"], 2);
     let r = s.send(json!({"op": "call", "export": "bump", "allow_net": ["*"]}));
     assert_eq!(r["exit_code"], 2);
+}
+
+#[test]
+fn load_time_grants_apply_and_calls_can_replace_them() {
+    let t = kit();
+    let mut s = Serve::start(&t.path(), &[]);
+    let r = s.send(json!({"op": "load", "path": "kit.sugar", "allow_net": ["a.sugarbun-test.example"], "allow_env": ["SUGARBUN_TEST_TOKEN"]}));
+    assert_eq!(r["ok"], true, "{r}");
+    let granted = |v: &Value| !v.as_str().unwrap().contains("is not a granted host");
+    let v = s.value("probe", json!({"host": "a.sugarbun-test.example"}));
+    assert!(granted(&v), "{v}");
+    assert_eq!(
+        s.value("env", json!({"name": "SUGARBUN_TEST_TOKEN"})),
+        "tok"
+    );
+    // An empty list replaces the load-time grant: no network for this call.
+    let r = s.send(json!({"op": "call", "export": "probe", "args": {"host": "a.sugarbun-test.example"}, "allow_net": []}));
+    assert!(!granted(&r["value"]), "{r}");
+    // A missing key keeps it; other keys are untouched.
+    let r = s.send(json!({"op": "call", "export": "env", "args": {"name": "SUGARBUN_TEST_TOKEN"}, "allow_net": []}));
+    assert_eq!(r["value"], "tok", "{r}");
+    let r = s.send(json!({"op": "call", "export": "probe", "args": {"host": "b.sugarbun-test.example"}, "allow_net": ["b.sugarbun-test.example"]}));
+    assert!(granted(&r["value"]), "{r}");
+    // Loading the same bundle again replaces the load-time grants.
+    s.send(json!({"op": "load", "path": "kit.sugar"}));
+    let v = s.value("probe", json!({"host": "a.sugarbun-test.example"}));
+    assert!(!granted(&v), "{v}");
+}
+
+#[test]
+fn host_calls_round_trip_through_the_caller() {
+    let t = kit();
+    let mut s = loaded(&t, &[]);
+    s.write(json!({"op": "call", "export": "ask", "args": {"question": "why"}, "timeout_s": 10}));
+    let hc = s.read();
+    assert_eq!(hc["host_call"]["name"], "ask", "{hc}");
+    assert_eq!(hc["host_call"]["payload"], json!({"question": "why"}));
+    s.write(json!({"op": "host_result", "id": hc["host_call"]["id"], "ok": true, "value": {"because": 42}}));
+    let r = s.read();
+    assert_eq!(r["value"], json!({"answer": {"because": 42}}), "{r}");
+
+    s.write(json!({"op": "call", "export": "ask_twice", "args": {}}));
+    let (a, b) = (s.read(), s.read());
+    // Answer out of order.
+    s.write(json!({"op": "host_result", "id": b["host_call"]["id"], "ok": true, "value": "B"}));
+    s.write(json!({"op": "host_result", "id": a["host_call"]["id"], "ok": true, "value": "A"}));
+    let names = (
+        a["host_call"]["name"].clone(),
+        b["host_call"]["name"].clone(),
+    );
+    assert_eq!(names, (json!("one"), json!("two")));
+    assert_eq!(b["host_call"]["payload"], 2);
+    assert_eq!(s.read()["value"], json!(["A", "B"]));
+
+    s.write(json!({"op": "call", "export": "ask_and_catch", "args": {}}));
+    let hc = s.read();
+    s.write(json!({"op": "host_result", "id": hc["host_call"]["id"], "ok": false, "error": "not allowed here"}));
+    assert_eq!(s.read()["value"], "rejected: not allowed here");
+    assert!(running(s.worker_pid));
+}
+
+#[test]
+fn a_host_that_never_answers_hits_the_call_timeout() {
+    let t = kit();
+    let mut s = loaded(&t, &[]);
+    let pid = s.worker_pid;
+    let started = Instant::now();
+    s.write(json!({"op": "call", "export": "ask", "args": {"question": "?"}, "timeout_s": 0.5}));
+    let hc = s.read();
+    assert!(hc.get("host_call").is_some(), "{hc}");
+    let r = s.read();
+    assert!(started.elapsed() < Duration::from_secs(3));
+    assert_eq!(
+        (r["exit_code"].as_i64(), r["alive"].as_bool()),
+        (Some(4), Some(false)),
+        "{r}"
+    );
+    assert!(gone_within(pid, Duration::from_secs(2)));
+    // A late answer goes nowhere and breaks nothing.
+    s.write(json!({"op": "host_result", "id": hc["host_call"]["id"], "ok": true, "value": 1}));
+    assert_eq!(s.child.wait().unwrap().code(), Some(0));
+}
+
+#[test]
+fn host_calls_without_a_handler_fail_in_one_shot_runs() {
+    let t = kit();
+    let r = t.run(&[
+        "run",
+        "kit.sugar",
+        "--export",
+        "ask_and_catch",
+        "--args",
+        "{}",
+    ]);
+    assert_eq!(
+        r.json(),
+        json!("rejected: host calls are only answered on a warm worker with a host handler")
+    );
+}
+
+#[test]
+fn without_a_cgroup_the_watchdog_caps_memory() {
+    let t = kit();
+    let mut s = Serve::start_with(&t.path(), &["--memory-mb=64"], false);
+    assert_eq!(
+        s.send(json!({"op": "load", "path": "kit.sugar"}))["ok"],
+        true
+    );
+    assert_eq!(s.value("bump", json!({})), json!({"calls": 1, "leaked": 1}));
+    let pid = s.worker_pid;
+    let r = s.send(json!({"op": "call", "export": "hog", "args": {}, "timeout_s": 20}));
+    assert_eq!(
+        (r["exit_code"].as_i64(), r["alive"].as_bool()),
+        (Some(4), Some(false)),
+        "{r}"
+    );
+    assert!(r["error"].as_str().unwrap().contains("memory"), "{r}");
+    assert!(gone_within(pid, Duration::from_secs(2)));
 }
 
 #[test]

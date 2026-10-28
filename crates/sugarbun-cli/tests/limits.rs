@@ -114,20 +114,56 @@ fn cgroup_is_cleaned_up() {
     assert!(mine.is_empty(), "stale leaves: {mine:?}");
 }
 
-#[test]
-#[cfg(target_os = "linux")]
-fn no_cgroup_fails_closed() {
-    let t = Tool::new();
-    t.file("ok.js", "export default () => 1");
-    let out = std::process::Command::new(BIN)
-        .args(["run", "ok.js"])
+fn without_cgroup(t: &Tool, args: &[&str]) -> std::process::Output {
+    std::process::Command::new(BIN)
+        .args(args)
         .current_dir(t.dir.path())
         .env_remove("SUGARBUN_CGROUP")
         .output()
-        .unwrap();
-    assert_eq!(out.status.code(), Some(5));
-    assert!(out.stdout.is_empty());
-    assert!(String::from_utf8_lossy(&out.stderr).contains("SUGARBUN_CGROUP is not set"));
+        .unwrap()
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn no_cgroup_falls_back_to_the_watchdog() {
+    let t = Tool::new();
+    t.file("ok.js", "export default () => 1");
+    t.file(
+        "hog.js",
+        "export default () => { const k = []; for (;;) k.push(new Array(1 << 16).fill(7)); }",
+    );
+    t.file(
+        "fifty.js",
+        "export default () => { const k = []; for (let i = 0; i < 100; i++) k.push(new Array(1 << 16).fill(i)); return k.length; }",
+    );
+    t.file("spin.js", "export default () => { for (;;) {} }");
+    let out = without_cgroup(&t, &["run", "ok.js"]);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(out.stdout, b"1");
+    let out = without_cgroup(&t, &["run", "fifty.js", "--memory-mb=96"]);
+    assert_eq!(
+        out.stdout,
+        b"100",
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let out = without_cgroup(&t, &["run", "hog.js", "--memory-mb=64", "--timeout-s=20"]);
+    assert_eq!(out.status.code(), Some(4));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("memory limit"));
+    let out = without_cgroup(&t, &["run", "spin.js", "--timeout-s=1"]);
+    assert_eq!(out.status.code(), Some(4));
+    let info: serde_json::Value =
+        serde_json::from_slice(&without_cgroup(&t, &["info"]).stdout).unwrap();
+    assert_eq!(info["memory_limit"], "watchdog");
+    assert_eq!(info["cgroup"], serde_json::Value::Null);
+    let info = sugarbun(&["info"], t.dir.path(), &[]).json();
+    assert_eq!(info["memory_limit"], "cgroup");
+    assert!(info["cgroup"].is_string());
 }
 
 #[test]

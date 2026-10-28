@@ -158,7 +158,7 @@ fn eval_runs_in_a_sandboxed_worker() {
         unsafe { sugarbun_eval(engine, f.as_ptr(), &mut json, &mut err) },
         SUGARBUN_ERR_GUEST
     );
-    assert!(take(err).contains("not in --allow-net"));
+    assert!(take(err).contains("is not a granted host"));
     // The worker refuses a body over the default 1 MiB cap before it asks the parent.
     let big = CString::new(
         "fetch('https://example.com/', { method: 'POST', body: new Uint8Array(1536 * 1024) }).then(() => 'sent')",
@@ -181,7 +181,7 @@ fn eval_runs_in_a_sandboxed_worker() {
         unsafe { sugarbun_eval(engine, big.as_ptr(), &mut json, &mut err) },
         SUGARBUN_ERR_GUEST
     );
-    assert!(take(err).contains("not in --allow-net"));
+    assert!(take(err).contains("is not a granted host"));
     unsafe { sugarbun_engine_free(engine) };
     let too_big = sugarbun_limits {
         max_body_mb: 4096,
@@ -492,28 +492,61 @@ fn toolkits_and_warm_workers_through_the_abi() {
         );
     }
     let src = CString::new(
-        "let n = 0;\n/** Counts. */\nexport function count(step: number = 1) { n += step; console.log('n', n); return n; }\nexport function spin() { for (;;) {} }\n",
+        "import { tag } from '@host/sdk';\nlet n = 0;\n/** Counts.\n * @allowNet api.example.com */\nexport function count(step: number = 1) { n += step; console.log('n', n); return tag(n); }\nexport function spin() { for (;;) {} }\nexport async function ask(q: string) { return await sugarbun.hostCall('ask', { q }); }\nexport async function probe() { try { await fetch('https://a.sugarbun-test.example/'); return 'fetched'; } catch (e) { return String(e.message); } }\n",
     )
     .unwrap();
     let name = CString::new("kit.ts").unwrap();
+    let mod_name = CString::new("@host/sdk").unwrap();
+    let mod_src = CString::new("export const tag = (n: number) => n;").unwrap();
+    let names = [mod_name.as_ptr()];
+    let sources = [mod_src.as_ptr()];
+    let modules = sugarbun_modules {
+        version: SUGARBUN_ABI_VERSION,
+        names: names.as_ptr(),
+        sources: sources.as_ptr(),
+        count: 1,
+    };
     let (mut json, mut err) = (ptr::null_mut(), ptr::null_mut());
     assert_eq!(
-        unsafe { sugarbun_inspect_source(src.as_ptr(), name.as_ptr(), &mut json, &mut err) },
+        unsafe {
+            sugarbun_inspect_source(src.as_ptr(), name.as_ptr(), &modules, &mut json, &mut err)
+        },
         SUGARBUN_OK
     );
     let v: serde_json::Value = serde_json::from_str(&take(json)).unwrap();
     assert_eq!(v["tools"][0]["description"], "Counts.");
-    let bad = CString::new("export const f = 1;").unwrap();
     assert_eq!(
-        unsafe { sugarbun_inspect_source(bad.as_ptr(), name.as_ptr(), &mut json, &mut err) },
+        v["tools"][0]["jsdoc_tags"][0],
+        serde_json::json!({"name": "allowNet", "text": "api.example.com"})
+    );
+    // Without the module name the import is refused.
+    assert_eq!(
+        unsafe {
+            sugarbun_inspect_source(
+                src.as_ptr(),
+                name.as_ptr(),
+                ptr::null(),
+                &mut json,
+                &mut err,
+            )
+        },
         SUGARBUN_ERR_PREPARE
     );
-    assert!(take(json).contains("No exported functions found in source"));
+    assert!(take(json).contains("'source' contains disallowed external import '@host/sdk'"));
     take(err);
 
     let mut art = ptr::null_mut();
     assert_eq!(
-        unsafe { sugarbun_bundle_source(src.as_ptr(), name.as_ptr(), true, &mut art, &mut err) },
+        unsafe {
+            sugarbun_bundle_source(
+                src.as_ptr(),
+                name.as_ptr(),
+                true,
+                &modules,
+                &mut art,
+                &mut err,
+            )
+        },
         SUGARBUN_OK
     );
     let (bytes, hash, tools) = unsafe {
@@ -551,6 +584,7 @@ fn toolkits_and_warm_workers_through_the_abi() {
                 export.as_ptr(),
                 &cfg,
                 &limits,
+                ptr::null(),
                 args.as_ptr(),
                 &mut json,
                 &mut err,
@@ -559,45 +593,137 @@ fn toolkits_and_warm_workers_through_the_abi() {
         SUGARBUN_OK
     );
     assert_eq!(take(json), "5");
+    let mode = unsafe { CStr::from_ptr(sugarbun_memory_limit()) }
+        .to_str()
+        .unwrap();
+    assert_eq!(
+        mode,
+        if cfg!(target_os = "linux") {
+            "cgroup"
+        } else {
+            "watchdog"
+        }
+    );
 
     let w = unsafe { sugarbun_worker_spawn(&limits) };
     assert!(!w.is_null());
     let pid = unsafe { sugarbun_worker_pid(w) };
     assert!(pid > 0);
+    let host = CString::new("a.sugarbun-test.example").unwrap();
+    let hosts = [host.as_ptr()];
+    let with_net = sugarbun_config {
+        net_hosts: hosts.as_ptr(),
+        net_host_count: 1,
+        ..empty_config()
+    };
     let mut hash_out = ptr::null_mut();
     assert_eq!(
         unsafe {
-            sugarbun_worker_load_sugar(w, bytes.as_ptr(), bytes.len(), &mut hash_out, &mut err)
+            sugarbun_worker_load_sugar(
+                w,
+                bytes.as_ptr(),
+                bytes.len(),
+                &with_net,
+                &mut hash_out,
+                &mut err,
+            )
         },
         SUGARBUN_OK
     );
     assert_eq!(take(hash_out), hash);
-    // Loading the same file by path is the same bundle.
-    assert_eq!(
-        unsafe { sugarbun_worker_load(w, path.as_ptr(), ptr::null_mut(), &mut err) },
-        SUGARBUN_OK
-    );
-    let mut stderr = ptr::null_mut();
+    let call = |export: &CString,
+                args: *const c_char,
+                grants: *const sugarbun_config,
+                host: sugarbun_host_fn,
+                user: *mut std::ffi::c_void,
+                timeout_ms: u64|
+     -> (i32, String, String) {
+        let (mut json, mut stderr, mut err) = (ptr::null_mut(), ptr::null_mut(), ptr::null_mut());
+        let code = unsafe {
+            sugarbun_worker_call(
+                w,
+                export.as_ptr(),
+                args,
+                grants,
+                timeout_ms,
+                host,
+                user,
+                &mut json,
+                &mut stderr,
+                &mut err,
+            )
+        };
+        let out = |p: *mut c_char| if p.is_null() { String::new() } else { take(p) };
+        let text = if code == SUGARBUN_OK {
+            out(json)
+        } else {
+            out(err)
+        };
+        (code, text, out(stderr))
+    };
     for _ in 0..3 {
-        assert_eq!(
-            unsafe {
-                sugarbun_worker_call(
-                    w,
-                    export.as_ptr(),
-                    args.as_ptr(),
-                    &cfg,
-                    0,
-                    &mut json,
-                    &mut stderr,
-                    &mut err,
-                )
-            },
-            SUGARBUN_OK
+        let (code, json, stderr) = call(
+            &export,
+            args.as_ptr(),
+            ptr::null(),
+            None,
+            ptr::null_mut(),
+            0,
         );
+        assert_eq!(code, SUGARBUN_OK, "{json}");
         // No module state carries over: every call starts from n = 0.
-        assert_eq!(take(json), "5");
-        assert_eq!(take(stderr), "n 5\n");
+        assert_eq!(json, "5");
+        assert_eq!(stderr, "n 5\n");
     }
+    // NULL grants keep the load-time hosts; a config with none means no network.
+    let probe = CString::new("probe").unwrap();
+    let (_, inherited, _) = call(&probe, ptr::null(), ptr::null(), None, ptr::null_mut(), 0);
+    assert!(!inherited.contains("is not a granted host"), "{inherited}");
+    let (_, replaced, _) = call(&probe, ptr::null(), &cfg, None, ptr::null_mut(), 0);
+    assert!(replaced.contains("is not a granted host"), "{replaced}");
+
+    unsafe extern "C" fn answer(
+        user: *mut std::ffi::c_void,
+        name: *const c_char,
+        payload: *const c_char,
+        reply: *mut sugarbun_host_reply,
+    ) {
+        let seen = unsafe { &mut *(user as *mut Vec<String>) };
+        let name = unsafe { CStr::from_ptr(name) }.to_str().unwrap();
+        let payload = unsafe { CStr::from_ptr(payload) }.to_str().unwrap();
+        seen.push(format!("{name} {payload}"));
+        let text = CString::new(r#"{"answered":true}"#).unwrap();
+        // Answer from another thread, after the callback has returned.
+        let (reply, text) = (reply as usize, text);
+        std::thread::spawn(move || unsafe {
+            sugarbun_host_reply_send(reply as *mut sugarbun_host_reply, true, text.as_ptr())
+        });
+    }
+    let ask = CString::new("ask").unwrap();
+    let ask_args = CString::new(r#"{"q":"why"}"#).unwrap();
+    let mut seen: Vec<String> = Vec::new();
+    let (code, json, _) = call(
+        &ask,
+        ask_args.as_ptr(),
+        ptr::null(),
+        Some(answer),
+        (&mut seen as *mut Vec<String>).cast(),
+        0,
+    );
+    assert_eq!((code, json.as_str()), (SUGARBUN_OK, r#"{"answered":true}"#));
+    assert_eq!(seen, [r#"ask {"q":"why"}"#]);
+    // Without a handler the guest's promise rejects.
+    let (code, msg, _) = call(
+        &ask,
+        ask_args.as_ptr(),
+        ptr::null(),
+        None,
+        ptr::null_mut(),
+        0,
+    );
+    assert_eq!(code, SUGARBUN_ERR_GUEST);
+    assert!(msg.contains("no host handler"), "{msg}");
+
     assert_eq!(unsafe { sugarbun_worker_pid(w) }, pid);
     let other = CString::new("export function other() {}").unwrap();
     let mut other_art = ptr::null_mut();
@@ -606,6 +732,7 @@ fn toolkits_and_warm_workers_through_the_abi() {
             other.as_ptr(),
             name.as_ptr(),
             true,
+            ptr::null(),
             &mut other_art,
             &mut err,
         )
@@ -622,6 +749,7 @@ fn toolkits_and_warm_workers_through_the_abi() {
                 w,
                 other_bytes.as_ptr(),
                 other_bytes.len(),
+                ptr::null(),
                 ptr::null_mut(),
                 &mut err,
             )
@@ -630,39 +758,12 @@ fn toolkits_and_warm_workers_through_the_abi() {
     );
     assert!(take(err).contains("bound to bundle"));
     let spin = CString::new("spin").unwrap();
-    assert_eq!(
-        unsafe {
-            sugarbun_worker_call(
-                w,
-                spin.as_ptr(),
-                ptr::null(),
-                &cfg,
-                300,
-                &mut json,
-                ptr::null_mut(),
-                &mut err,
-            )
-        },
-        SUGARBUN_ERR_LIMIT
-    );
-    take(err);
+    let (code, _, _) = call(&spin, ptr::null(), &cfg, None, ptr::null_mut(), 300);
+    assert_eq!(code, SUGARBUN_ERR_LIMIT);
     assert!(!unsafe { sugarbun_worker_alive(w) });
-    assert_eq!(
-        unsafe {
-            sugarbun_worker_call(
-                w,
-                export.as_ptr(),
-                args.as_ptr(),
-                &cfg,
-                0,
-                &mut json,
-                ptr::null_mut(),
-                &mut err,
-            )
-        },
-        SUGARBUN_ERR_SANDBOX
-    );
-    assert!(take(err).contains("the worker is gone"));
+    let (code, msg, _) = call(&export, args.as_ptr(), &cfg, None, ptr::null_mut(), 0);
+    assert_eq!(code, SUGARBUN_ERR_SANDBOX);
+    assert!(msg.contains("the worker is gone"));
     unsafe { sugarbun_worker_close(w) };
     assert_eq!(unsafe { libc_kill(pid as i32, 0) }, -1);
 }

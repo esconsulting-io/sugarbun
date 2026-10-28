@@ -48,7 +48,7 @@ fn no_grant_no_network() {
         serde_json::json!({ "url": srv.url("/json") }),
         &[srv.ca_flag()],
     );
-    denied(&v, "is not in --allow-net");
+    denied(&v, "is not a granted host");
 }
 
 #[test]
@@ -59,7 +59,7 @@ fn other_host_denied() {
         serde_json::json!({ "url": "https://other.example.com/" }),
         &flags(&["--allow-net=api.example.com"]),
     );
-    denied(&v, "other.example.com:443 is not in --allow-net");
+    denied(&v, "other.example.com:443 is not a granted host");
 }
 
 #[test]
@@ -74,7 +74,7 @@ fn bare_host_means_port_443() {
             &srv.ca_flag(),
         ]),
     );
-    denied(&v, &format!("localhost:{} is not in --allow-net", srv.port));
+    denied(&v, &format!("localhost:{} is not a granted host", srv.port));
 }
 
 #[test]
@@ -94,7 +94,7 @@ fn ip_literals_must_be_listed_exactly_and_stay_private_without_the_lab_flag() {
     // Granting the name does not grant the address.
     denied(
         &call(&t, serde_json::json!({ "url": ip }), &srv.lab()),
-        "is not in --allow-net",
+        "is not a granted host",
     );
     // Listed exactly, but loopback: still refused without the lab flag.
     let grant = format!("--allow-net=127.0.0.1:{}", srv.port);
@@ -211,7 +211,7 @@ fn redirects_are_rechecked() {
         serde_json::json!({ "url": srv.url("/redirect?to=https://localhost/json") }),
         &srv.lab(),
     );
-    denied(&v, "localhost:443 is not in --allow-net");
+    denied(&v, "localhost:443 is not a granted host");
     let v = call(
         &t,
         serde_json::json!({ "url": srv.url("/redirect?to=http://localhost:PORT/json") }),

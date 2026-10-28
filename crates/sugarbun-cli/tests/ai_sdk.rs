@@ -77,7 +77,7 @@ fn the_example_bundles_and_loads() {
         &dir,
         &[("OPENROUTER_API_TOKEN", "not-a-real-key")],
     );
-    r.fails_with(1, "openrouter.ai:443 is not in --allow-net");
+    r.fails_with(1, "openrouter.ai:443 is not a granted host");
 }
 
 #[test]

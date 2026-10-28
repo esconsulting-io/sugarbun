@@ -33,9 +33,8 @@ export const shout = async function (text: string) {
   return text.toUpperCase();
 };
 
-export default function () {
-  return "the default export is not a tool";
-}
+/** Returns nothing. */
+export function nothing() {}
 "#;
 
 fn toolkit() -> Tool {
@@ -81,7 +80,10 @@ fn inspect_prints_previews() {
         .iter()
         .map(|t| t["name"].as_str().unwrap())
         .collect();
-    assert_eq!(names, ["greet", "add_numbers", "echo", "join", "shout"]);
+    assert_eq!(
+        names,
+        ["greet", "add_numbers", "echo", "join", "shout", "nothing"]
+    );
     assert_eq!(v["tools"][0]["description"], "Greets someone.");
     assert_eq!(v["tools"][0]["param_names"], json!(["who", "punctuation"]));
     assert_eq!(v["tools"][1]["export_name"], "add");
@@ -93,7 +95,7 @@ fn inspect_reports_structured_diagnostics_and_exits_3() {
     let t = Tool::new();
     t.file(
         "bad.ts",
-        "import _ from 'lodash';\n/** @allowNet 10.0.0.1 */\nexport function f() {}\n",
+        "import _ from 'lodash';\nexport function f($x: string) {}\n",
     );
     let r = t.run(&["inspect", "bad.ts"]);
     assert_eq!(r.code, 3, "{}", r.stderr);
@@ -105,9 +107,15 @@ fn inspect_reports_structured_diagnostics_and_exits_3() {
         (d[0]["line"].as_u64(), d[0]["column"].as_u64()),
         (Some(1), Some(1))
     );
-    assert!(d[0]["message"].as_str().unwrap().contains("\"lodash\""));
+    assert_eq!(
+        d[0]["message"],
+        "'source' contains disallowed external import 'lodash'"
+    );
     assert_eq!(d[1]["line"], 2);
-    assert!(d[1]["message"].as_str().unwrap().contains("IP address"));
+    assert_eq!(
+        d[1]["message"],
+        "Function 'f' has invalid parameter name '$x'"
+    );
 }
 
 #[test]
@@ -187,24 +195,95 @@ fn toolkit_import_policy_applies_to_every_module() {
     );
     t.run(&["bundle", "plain.ts", "-o", "-"]).ok();
     let r = t.run(&["bundle", "entry.ts", "--toolkit", "-o", "-"]);
-    r.fails_with(
-        3,
-        "helper.ts imports \"leftpad\"; a toolkit may only import relative paths",
-    );
+    r.fails_with(3, "'source' contains disallowed external import 'leftpad'");
+    assert!(r.stderr.contains("helper.ts"), "{}", r.stderr);
     t.file(
         "direct.ts",
         "import pad from 'leftpad';\nexport function f() { return pad('x') }\n",
     );
     let r = t.run(&["bundle", "direct.ts", "--toolkit", "-o", "-"]);
-    r.fails_with(3, "is not allowed in a toolkit");
+    r.fails_with(3, "'source' contains disallowed external import 'leftpad'");
+}
+
+#[test]
+fn embedder_modules_are_bundled_and_allowed() {
+    let t = Tool::new();
+    t.file(
+        "sdk.ts",
+        "export const greet = (n: string): string => `hi ${n} from the host module`;\n",
+    );
+    t.file(
+        "kit.ts",
+        "import { greet } from '@host/sdk';\nexport function hello(n: string) { return greet(n) }\n",
+    );
+    let r = t.run(&["inspect", "kit.ts"]);
+    assert_eq!(r.code, 3);
+    assert!(
+        r.stdout.contains("disallowed external import '@host/sdk'"),
+        "{}",
+        r.stdout
+    );
+    t.run(&["inspect", "kit.ts", "--module=@host/sdk"]).json();
+    t.run(&["bundle", "kit.ts", "--toolkit", "-o", "-"])
+        .fails_with(
+            3,
+            "'source' contains disallowed external import '@host/sdk'",
+        );
+    t.run(&[
+        "bundle",
+        "kit.ts",
+        "--toolkit",
+        "--module=@host/sdk=sdk.ts",
+        "-o",
+        "kit.sugar",
+    ])
+    .ok();
+    let r = t.run(&[
+        "run",
+        "kit.sugar",
+        "--export",
+        "hello",
+        "--args",
+        r#"{"n":"ada"}"#,
+    ]);
+    assert_eq!(r.json(), json!("hi ada from the host module"));
+    let r = t.run(&[
+        "run",
+        "kit.ts",
+        "--export",
+        "hello",
+        "--module=@host/sdk=sdk.ts",
+        "--args",
+        r#"{"n":"bo"}"#,
+    ]);
+    assert_eq!(r.json(), json!("hi bo from the host module"));
+    // A plain (non-toolkit) bundle can use one too.
+    t.file(
+        "plain.ts",
+        "import { greet } from '@host/sdk';\nexport default () => greet('c');\n",
+    );
+    t.run(&[
+        "bundle",
+        "plain.ts",
+        "--module=@host/sdk=sdk.ts",
+        "-o",
+        "plain.sugar",
+    ])
+    .ok();
+    assert_eq!(
+        t.run(&["run", "plain.sugar"]).json(),
+        json!("hi c from the host module")
+    );
+    t.run(&["bundle", "kit.ts", "--module=./x=sdk.ts", "-o", "-"])
+        .fails_with(2, "cannot name a virtual module");
 }
 
 #[test]
 fn bundle_toolkit_fails_on_inspect_errors() {
     let t = Tool::new();
-    t.file("t.ts", "/** @sourceType x */\nexport function f() {}\n");
+    t.file("t.ts", "export function f() {}\nexport default () => 1;\n");
     t.run(&["bundle", "t.ts", "--toolkit", "-o", "-"])
-        .fails_with(3, "@sourceType is not allowed");
+        .fails_with(3, "export default is not supported in a toolkit");
     t.file("none.ts", "export const f = 1;\n");
     t.run(&["bundle", "none.ts", "--toolkit", "-o", "-"])
         .fails_with(3, "No exported functions found in source");
@@ -260,11 +339,9 @@ fn export_maps_named_args_to_positional_params() {
         r#"{"text":"hi"}"#,
     ]);
     assert_eq!(r.json(), json!("HI"));
-    // The default export still runs without --export.
-    assert_eq!(
-        t.run(&["run", "tools.ts"]).json(),
-        json!("the default export is not a tool")
-    );
+    // A tool that returns nothing returns null.
+    let r = t.run(&["run", "tools.ts", "--export", "nothing"]);
+    assert_eq!(r.ok(), "null");
 }
 
 #[test]
@@ -318,63 +395,85 @@ async function probe(url: string) {
   }
 }
 
-/** @allowNet a.sugarbun-test.example, b.sugarbun-test.example */
-export async function with_net(host: string) {
-  return probe(`https://${host}/`);
-}
-
-export async function without_net(host: string) {
+/** @allowNet a.sugarbun-test.example */
+export async function with_tag(host: string) {
   return probe(`https://${host}/`);
 }
 "#;
 
-fn probe(t: &Tool, export: &str, host: &str, flags: &[&str]) -> String {
+fn probe(t: &Tool, host: &str, flags: &[&str]) -> String {
     let args = json!({ "host": host }).to_string();
-    let mut argv = vec!["run", "net.ts", "--export", export, "--args", &args];
+    let mut argv = vec!["run", "net.ts", "--export", "with_tag", "--args", &args];
     argv.extend_from_slice(flags);
     t.run(&argv).json().as_str().unwrap().to_string()
 }
 
 fn granted(msg: &str) -> bool {
-    !msg.contains("is not in --allow-net")
+    !msg.contains("is not a granted host")
 }
 
 #[test]
-fn allow_net_is_the_calls_net_grant() {
+fn network_comes_only_from_the_callers_grant() {
     let t = Tool::new();
     t.file("net.ts", NET);
-    // The tool's own hosts are granted (the request then fails on DNS,
-    // after the grant check); any other host is not.
-    let m = probe(&t, "with_net", "a.sugarbun-test.example", &[]);
-    assert!(granted(&m), "{m}");
-    let m = probe(&t, "with_net", "c.sugarbun-test.example", &[]);
+    // @allowNet is a tag for the embedder; it grants nothing.
+    let m = probe(&t, "a.sugarbun-test.example", &[]);
     assert!(
-        m.contains("c.sugarbun-test.example:443 is not in --allow-net"),
+        m.contains("a.sugarbun-test.example:443 is not a granted host"),
         "{m}"
     );
-    // No @allowNet means no network, whatever the CLI grants.
+    // The caller's grant is the whole grant: the host is granted (the
+    // request then fails on DNS, after the grant check).
     let m = probe(
         &t,
-        "without_net",
+        "b.sugarbun-test.example",
+        &["--allow-net=b.sugarbun-test.example"],
+    );
+    assert!(granted(&m), "{m}");
+    let m = probe(
+        &t,
         "a.sugarbun-test.example",
-        &["--allow-net=a.sugarbun-test.example"],
+        &["--allow-net=b.sugarbun-test.example"],
     );
     assert!(!granted(&m), "{m}");
 }
 
 #[test]
-fn cli_grants_narrow_allow_net_to_the_intersection() {
+fn a_crafted_sugar_cannot_grant_itself_hosts() {
     let t = Tool::new();
     t.file("net.ts", NET);
-    let flags = ["--allow-net=b.sugarbun-test.example,c.sugarbun-test.example"];
-    let m = probe(&t, "with_net", "b.sugarbun-test.example", &flags);
-    assert!(granted(&m), "{m}");
-    // On the tool's list but not the CLI's.
-    let m = probe(&t, "with_net", "a.sugarbun-test.example", &flags);
-    assert!(!granted(&m), "{m}");
-    // On the CLI's list but not the tool's.
-    let m = probe(&t, "with_net", "c.sugarbun-test.example", &flags);
-    assert!(!granted(&m), "{m}");
+    t.run(&["bundle", "net.ts", "--toolkit", "-o", "net.sugar"])
+        .ok();
+    let mut v: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(t.path().join("net.sugar")).unwrap())
+            .unwrap();
+    let tool = &mut v["toolkit"]["tools"][0];
+    tool["network_allowlist"] = json!(["a.sugarbun-test.example"]);
+    tool["allow_net"] = json!(["a.sugarbun-test.example"]);
+    std::fs::write(t.path().join("crafted.sugar"), v.to_string()).unwrap();
+    let args = json!({ "host": "a.sugarbun-test.example" }).to_string();
+    let m = t
+        .run(&[
+            "run",
+            "crafted.sugar",
+            "--export",
+            "with_tag",
+            "--args",
+            &args,
+        ])
+        .json();
+    assert!(!granted(m.as_str().unwrap()), "{m}");
+}
+
+#[test]
+fn internal_and_local_hosts_are_grantable() {
+    let t = Tool::new();
+    t.file("net.ts", NET);
+    for host in ["metadata.google.internal", "printer.local", "1password.com"] {
+        let flag = format!("--allow-net={host}");
+        let m = probe(&t, host, &[&flag]);
+        assert!(granted(&m), "{host}: {m}");
+    }
 }
 
 #[test]
@@ -386,7 +485,14 @@ fn the_weather_example_inspects_and_runs_offline() {
     assert_eq!(tools.len(), 3);
     assert_eq!(tools[0]["export_name"], "convert_temperature");
     assert_eq!(tools[0]["args_schema"]["required"], json!(["value"]));
-    assert_eq!(tools[1]["network_allowlist"], json!(["api.open-meteo.com"]));
+    assert!(
+        tools[1]["jsdoc_tags"]
+            .as_array()
+            .unwrap()
+            .contains(&json!({"name": "allowNet", "text": "api.open-meteo.com"})),
+        "{}",
+        tools[1]
+    );
     assert_eq!(
         tools[1]["args_schema"]["properties"]["days"]["type"],
         "integer"
