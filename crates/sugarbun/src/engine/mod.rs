@@ -8,9 +8,9 @@
 
 use std::marker::PhantomData;
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "android"))]
 mod apple;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "android"))]
 use apple as backend;
 
 #[cfg(target_os = "linux")]
@@ -148,6 +148,14 @@ impl Context {
         F: for<'c> Fn(&'c Context, &[Value<'c>]) -> HostResult<'c> + 'static,
     {
         self.wrap(backend::function(&self.raw, name, Box::new(f)))
+    }
+
+    /// Cap script execution on Android, where there is no worker to kill.
+    /// `JSContextGroupSetExecutionTimeLimit` is exported by Android `libjsc`.
+    /// The callback terminates the script when the limit is reached.
+    #[cfg(target_os = "android")]
+    pub fn set_execution_time_limit(&self, seconds: f64) {
+        backend::set_execution_time_limit(&self.raw, seconds);
     }
 
     /// Install a host function as a property of `target`.

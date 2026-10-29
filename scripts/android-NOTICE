@@ -1,0 +1,21 @@
+SugarBun is MIT. See LICENSE.
+
+This tarball also ships two shared libraries SugarBun does not own:
+
+libjsc.so
+  JavaScriptCore from the Maven Central artifact
+  io.github.react-native-community:jsc-android:2026004.0.1
+  (the prebuilt published for https://github.com/jectivex/jsc-android,
+  WebKitGTK 2.26.4, built with Android NDK r27b).
+  JavaScriptCore is BSD-2-Clause. Copyright is the WebKit / Apple /
+  JavaScriptCore authors. The AAR does not carry a license file; the
+  WebKit license is https://webkit.org/licensing-webkit/
+  ICU data linked into that build is ICU's own license
+  (https://github.com/unicode-org/icu).
+
+libc++_shared.so
+  LLVM libc++ from Android NDK r27b, the same NDK this libjsc was built
+  with. Apache License 2.0 with LLVM Exceptions.
+  https://android.googlesource.com/toolchain/llvm-project/
+
+Do not treat those two files as MIT.

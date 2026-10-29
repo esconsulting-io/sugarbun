@@ -77,7 +77,7 @@ Runnable examples, including the Vercel AI SDK against OpenRouter, are in [examp
 
 ## Installation
 
-Not published yet. The wheel below is the target. Until then, build from source. Tagged releases will attach Linux wheels and CLI tarballs (x86_64 and aarch64) to a GitHub Release; how that works, and the one-time PyPI and macOS signing setup, is in [Releasing](docs/releasing.md).
+Not published yet. The wheel below is the target. Until then, build from source. Tagged releases will attach Linux wheels, CLI tarballs (x86_64 and aarch64), and Android `libsugarbun.so` tarballs to a GitHub Release; how that works, and the one-time PyPI and macOS signing setup, is in [Releasing](docs/releasing.md). Embedding the Android library is in [Android](docs/android.md).
 
 ```bash
 pip install sugarbun

@@ -20,7 +20,20 @@ fn main() {
                 println!("cargo:rustc-link-lib=dylib=glib-2.0");
             }
         }
-        other => panic!("sugarbun-sys supports macOS and glibc Linux only, not {other}"),
+        "android" => {
+            // scripts/build-android.sh points this at the jsc-android
+            // prebuild for the target ABI (libjsc.so). Do not build WebKit.
+            let dir = std::env::var("SUGARBUN_JSC_LIB_DIR").unwrap_or_else(|_| {
+                panic!(
+                    "Android builds need SUGARBUN_JSC_LIB_DIR set to the directory \
+                     containing libjsc.so (see scripts/build-android.sh)"
+                )
+            });
+            println!("cargo:rerun-if-env-changed=SUGARBUN_JSC_LIB_DIR");
+            println!("cargo:rustc-link-search=native={dir}");
+            println!("cargo:rustc-link-lib=dylib=jsc");
+        }
+        other => panic!("sugarbun-sys supports macOS, glibc Linux, and Android, not {other}"),
     }
     println!("cargo:rerun-if-changed=build.rs");
 }

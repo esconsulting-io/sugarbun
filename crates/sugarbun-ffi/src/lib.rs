@@ -3,8 +3,9 @@
 //! * `sugarbun_run` takes a path (source or `.sugar`), prepares it in the
 //!   caller, and forks a worker under the grants and limits. Sandboxed.
 //! * `sugarbun_bundle` prepares a `.sugar` artifact. No sandbox.
-//! * `sugarbun_eval` evaluates one expression in a sandboxed worker, with
-//!   the engine's grants and limits. There is no in-process execution path.
+//! * `sugarbun_eval` evaluates one expression under the engine's grants and
+//!   limits. On Linux and macOS that is a sandboxed worker. On Android the
+//!   expression runs in-process; see `docs/android.md`.
 //! * `sugarbun_inspect` and `sugarbun_inspect_source` read a toolkit's tools
 //!   without running it. `sugarbun_run_export` calls one tool.
 //! * `sugarbun_worker_*` keep one warm worker process bound to one toolkit
@@ -119,13 +120,18 @@ pub struct sugarbun_engine {
 /// What a `sugarbun_limits` turns into.
 struct RunLimits {
     limits: Limits,
+    /// The CLI to exec. Android runs in-process and does not read this.
+    #[cfg_attr(target_os = "android", allow(dead_code))]
     worker: PathBuf,
+    #[cfg_attr(target_os = "android", allow(dead_code))]
     max_stdout: usize,
+    #[cfg_attr(target_os = "android", allow(dead_code))]
     max_stderr: usize,
 }
 
 impl RunLimits {
     /// Captured stderr, capped; diagnostics go to the caller's stderr.
+    #[cfg_attr(target_os = "android", allow(dead_code))]
     fn config(&self) -> RunConfig {
         RunConfig {
             worker_exe: Some(self.worker.clone()),
@@ -226,6 +232,7 @@ fn guard(error_out: *mut *mut c_char, f: impl FnOnce() -> Result<(), (i32, Strin
     }
 }
 
+#[cfg_attr(target_os = "android", allow(dead_code))]
 fn find_worker(explicit: *const c_char) -> Result<PathBuf, (i32, String)> {
     if !explicit.is_null() {
         return unsafe { str_arg(explicit) }
@@ -287,6 +294,12 @@ unsafe fn limits_from(limits: *const sugarbun_limits) -> Result<RunLimits, (i32,
     }
     Ok(RunLimits {
         limits: l,
+        #[cfg(target_os = "android")]
+        worker: {
+            let _ = worker;
+            PathBuf::new()
+        },
+        #[cfg(not(target_os = "android"))]
         worker: find_worker(worker)?,
         max_stdout,
         max_stderr,
@@ -322,10 +335,12 @@ pub extern "C" fn sugarbun_last_error() -> *const c_char {
     })
 }
 
-/// Run a source file or a `.sugar` file in a sandboxed worker.
+/// Run a source file or a `.sugar` file.
 ///
-/// On success `*json_out` is the JSON return value. On failure `*error_out`
-/// (if not NULL) describes it, including the guest's stderr.
+/// On Linux and macOS this is a sandboxed worker. On Android it runs
+/// in-process, and grants are not enforced. On success `*json_out` is the
+/// JSON return value. On failure `*error_out` (if not NULL) describes it,
+/// including the guest's stderr on Linux and macOS.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sugarbun_run(
     path: *const c_char,
@@ -348,10 +363,20 @@ pub unsafe extern "C" fn sugarbun_run(
         } else {
             Some(unsafe { str_arg(args_json) }.map_err(|e| (SUGARBUN_ERR_INVALID, e))?)
         };
-        let config = run.config();
-        let out = sugarbun::run_with(std::path::Path::new(path), &g, &run.limits, args, &config)
-            .map_err(|e| (e.exit_code(), e.to_string()))?;
-        unsafe { *json_out = cstring(&out.value_json) };
+        #[cfg(target_os = "android")]
+        let value_json = {
+            let _ = g;
+            sugarbun::embed::run_file(std::path::Path::new(path), args, &run.limits)
+                .map_err(|e| (e.exit_code(), e.to_string()))?
+        };
+        #[cfg(not(target_os = "android"))]
+        let value_json = {
+            let config = run.config();
+            sugarbun::run_with(std::path::Path::new(path), &g, &run.limits, args, &config)
+                .map_err(|e| (e.exit_code(), e.to_string()))?
+                .value_json
+        };
+        unsafe { *json_out = cstring(&value_json) };
         Ok(())
     })
 }
@@ -457,9 +482,14 @@ pub unsafe extern "C" fn sugarbun_engine_free(engine: *mut sugarbun_engine) {
     }
 }
 
-/// Evaluate one expression in a sandboxed worker under the engine's grants
-/// and limits. The value (awaited if it is a promise) comes back as JSON.
-/// Blocks until the worker exits; safe to call from several threads.
+/// Evaluate one expression under the engine's grants and limits. The value
+/// (awaited if it is a promise) comes back as JSON.
+///
+/// On Linux and macOS this runs in a sandboxed worker and blocks until that
+/// worker exits; it is safe to call from several threads. On Android there
+/// is no worker subprocess: the expression runs in this process on the
+/// calling thread. The memory mechanism is the JavaScriptCore heap option,
+/// which jsc-android 2026004.0.1 records and does not enforce.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sugarbun_eval(
     engine: *const sugarbun_engine,
@@ -474,9 +504,17 @@ pub unsafe extern "C" fn sugarbun_eval(
         unsafe { *json_out = ptr::null_mut() };
         let src = unsafe { str_arg(source) }.map_err(|e| (SUGARBUN_ERR_INVALID, e))?;
         let e = unsafe { &*engine };
-        let out = sugarbun::eval(src, &e.grants, &e.run.limits, &e.run.config())
-            .map_err(|err| (err.exit_code(), err.to_string()))?;
-        unsafe { *json_out = cstring(&out.value_json) };
+        #[cfg(target_os = "android")]
+        let value_json = {
+            let _ = &e.grants;
+            sugarbun::embed::eval_expression(src, &e.run.limits)
+                .map_err(|err| (err.exit_code(), err.to_string()))?
+        };
+        #[cfg(not(target_os = "android"))]
+        let value_json = sugarbun::eval(src, &e.grants, &e.run.limits, &e.run.config())
+            .map_err(|err| (err.exit_code(), err.to_string()))?
+            .value_json;
+        unsafe { *json_out = cstring(&value_json) };
         Ok(())
     })
 }
@@ -661,10 +699,12 @@ fn parse_args(args_json: *const c_char) -> Result<serde_json::Value, (i32, Strin
     })
 }
 
-/// Call one export of a toolkit (source or toolkit `.sugar`) in a fresh
-/// sandboxed worker. `args_json` is a JSON object of named arguments, or
-/// NULL. `grants` are the call's only grants. `modules` (may be NULL)
-/// applies when `path` is source.
+/// Call one export of a toolkit (source or toolkit `.sugar`). `args_json`
+/// is a JSON object of named arguments, or NULL. `grants` are the call's
+/// only grants. `modules` (may be NULL) applies when `path` is source.
+///
+/// On Linux and macOS the call runs in a fresh sandboxed worker. On Android
+/// it runs in-process, without the host globals the worker installs.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sugarbun_run_export(
     path: *const c_char,
@@ -687,7 +727,18 @@ pub unsafe extern "C" fn sugarbun_run_export(
         let run = unsafe { limits_from(limits) }?;
         let mods = unsafe { modules_from(modules) }?;
         let args = parse_args(args_json)?;
-        let out = sugarbun::run_export(
+        #[cfg(target_os = "android")]
+        let value_json = sugarbun::embed::call_export(
+            std::path::Path::new(path),
+            export,
+            &args,
+            &g,
+            &run.limits,
+            &mods,
+        )
+        .map_err(|e| (e.exit_code(), e.to_string()))?;
+        #[cfg(not(target_os = "android"))]
+        let value_json = sugarbun::run_export(
             std::path::Path::new(path),
             export,
             &args,
@@ -696,21 +747,43 @@ pub unsafe extern "C" fn sugarbun_run_export(
             &run.config(),
             &mods,
         )
-        .map_err(|e| (e.exit_code(), e.to_string()))?;
-        unsafe { *json_out = cstring(&out.value_json) };
+        .map_err(|e| (e.exit_code(), e.to_string()))?
+        .value_json;
+        unsafe { *json_out = cstring(&value_json) };
         Ok(())
     })
 }
 
-/// How workers' memory is capped on this host: `"cgroup"` (a delegated
-/// cgroup v2 tree, `SUGARBUN_CGROUP`) or `"watchdog"` (no cgroup: the
-/// parent polls the worker's memory and kills it past the cap). Static; do
-/// not free.
+/// How memory is capped on this host: `"cgroup"` (a delegated cgroup v2
+/// tree, `SUGARBUN_CGROUP`), `"watchdog"` (no cgroup: the parent polls the
+/// worker's memory and kills it past the cap), or `"jsc-heap"` (Android:
+/// JavaScriptCore's `gcMaxHeapSize`). Static; do not free.
 #[unsafe(no_mangle)]
 pub extern "C" fn sugarbun_memory_limit() -> *const c_char {
     match sugarbun::supervisor::memory_limit() {
         sugarbun::supervisor::MemoryLimit::Cgroup => c"cgroup".as_ptr(),
         sugarbun::supervisor::MemoryLimit::Watchdog => c"watchdog".as_ptr(),
+        sugarbun::supervisor::MemoryLimit::JscHeap => c"jsc-heap".as_ptr(),
+    }
+}
+
+/// Heap-limit symbols exported by the JavaScriptCore this process loaded.
+///
+/// On Android this is `"none"` when `libjsc.so` does not export
+/// `JSC::Options::gcMaxHeapSize`, `JSC::Options::forceRAMSize`,
+/// `JSC::Options::maxHeapSize`, or `JSC::Options::maxHeapSizeAsRAMSizeMultiple`.
+/// jsc-android 2026004.0.1 exports none of them. The library still sets
+/// `JSC_gcMaxHeapSize`; that build records the value and does not enforce
+/// it. On Linux and macOS the result is `"n/a"`. Static; do not free.
+#[unsafe(no_mangle)]
+pub extern "C" fn sugarbun_jsc_heap_symbols() -> *const c_char {
+    #[cfg(target_os = "android")]
+    {
+        sugarbun::jsc_heap::symbols_c()
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        c"n/a".as_ptr()
     }
 }
 

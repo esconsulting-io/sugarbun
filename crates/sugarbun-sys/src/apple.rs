@@ -47,7 +47,14 @@ pub type JSChar = u16;
 pub const kJSPropertyAttributeNone: JSPropertyAttributes = 0;
 pub const kJSClassAttributeNone: JSClassAttributes = 0;
 pub const kJSTypedArrayTypeUint8Array: JSTypedArrayType = 3;
+/// `kJSTypedArrayTypeNone`. macOS (BigInt64 and BigUint64 arrays sit before
+/// None) is 11. Android `libjsc.so` from jsc-android 2026004.0.1 (WebKitGTK
+/// 2.26) has no BigInt typed arrays, so None is 10. Uint8Array is 3 on both,
+/// and that is the type the engine creates and reads.
+#[cfg(not(target_os = "android"))]
 pub const kJSTypedArrayTypeNone: JSTypedArrayType = 11;
+#[cfg(target_os = "android")]
+pub const kJSTypedArrayTypeNone: JSTypedArrayType = 10;
 
 pub type JSObjectInitializeCallback = Option<unsafe extern "C" fn(JSContextRef, JSObjectRef)>;
 pub type JSObjectFinalizeCallback = Option<unsafe extern "C" fn(JSObjectRef)>;
@@ -84,7 +91,8 @@ pub struct JSClassDefinition {
     pub convertToType: *const c_void,
 }
 
-#[link(name = "JavaScriptCore", kind = "framework")]
+#[cfg_attr(target_os = "macos", link(name = "JavaScriptCore", kind = "framework"))]
+#[cfg_attr(target_os = "android", link(name = "jsc", kind = "dylib"))]
 unsafe extern "C" {
     // Contexts
     pub fn JSGlobalContextCreate(globalObjectClass: JSClassRef) -> JSGlobalContextRef;
@@ -223,4 +231,25 @@ unsafe extern "C" {
         object: JSObjectRef,
         exception: *mut JSValueRef,
     ) -> usize;
+}
+
+/// Android `libjsc` exports the execution-time limit. The heap cap does not
+/// have an exported setter; see `crate::jsc_heap` in the engine crate.
+#[cfg(target_os = "android")]
+pub type JSContextGroupRef = *const c_void;
+
+#[cfg(target_os = "android")]
+pub type JSShouldTerminateCallback =
+    Option<unsafe extern "C" fn(ctx: JSContextRef, context: *mut c_void) -> bool>;
+
+#[cfg(target_os = "android")]
+#[link(name = "jsc", kind = "dylib")]
+unsafe extern "C" {
+    pub fn JSContextGetGroup(ctx: JSContextRef) -> JSContextGroupRef;
+    pub fn JSContextGroupSetExecutionTimeLimit(
+        group: JSContextGroupRef,
+        limit: c_double,
+        callback: JSShouldTerminateCallback,
+        context: *mut c_void,
+    );
 }

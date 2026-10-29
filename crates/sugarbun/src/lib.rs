@@ -6,6 +6,7 @@
 //! * [`check`] runs the install and both Node built-in checks without
 //!   evaluating.
 //! * [`engine`] is the in-process JavaScriptCore API. In-process means trusted.
+//!   On Android the C ABI evaluates here: there is no worker subprocess.
 
 pub mod artifact;
 pub mod engine;
@@ -19,6 +20,10 @@ pub mod worker;
 
 #[cfg(target_os = "linux")]
 pub mod cgroup;
+#[cfg(target_os = "android")]
+pub mod embed;
+#[cfg(target_os = "android")]
+pub mod jsc_heap;
 mod net;
 
 use std::path::Path;
