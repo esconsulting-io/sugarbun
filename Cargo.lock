@@ -3519,6 +3519,11 @@ dependencies = [
  "getrandom 0.3.4",
  "hmac",
  "libc",
+ "oxc_allocator",
+ "oxc_ast",
+ "oxc_ast_visit",
+ "oxc_parser",
+ "oxc_span",
  "p256",
  "rolldown",
  "rolldown_common",
@@ -3557,6 +3562,7 @@ name = "sugarbun-ffi"
 version = "0.0.0"
 dependencies = [
  "cbindgen",
+ "serde_json",
  "sugarbun",
  "tempfile",
 ]

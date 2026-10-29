@@ -1,0 +1,856 @@
+//! Warm workers: one sandboxed worker process kept alive and reused for
+//! one bundle.
+//!
+//! [`WarmWorker::spawn`] starts a worker under the same cgroup leaf (or
+//! rlimits and memory watchdog), process group, empty environment, and
+//! socketpair as a one-shot run. [`WarmWorker::load`] binds it to one
+//! toolkit bundle, by hash; a second load of another hash is refused, by
+//! this side and by the worker. Each [`WarmWorker::call`] runs one export
+//! in a brand-new JavaScriptCore global context with that call's grants and
+//! deadline, so no globals or module state carry over between calls. A
+//! timeout, a crash, an OOM kill, or a broken frame kills the worker
+//! process; the caller spawns a new one. The worker exits as soon as its
+//! channel closes, so dropping a `WarmWorker` (or killing the process that
+//! owns it) ends it.
+//!
+//! Pooling, queueing, and deciding which caller gets which worker are the
+//! embedder's job. One worker runs one call at a time.
+
+use std::io::Read;
+use std::os::fd::AsRawFd;
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use crate::artifact::BundleArtifact;
+use crate::permissions::{GrantOverrides, Grants, Limits};
+use crate::protocol::{
+    self, CallStatus, FrameError, HEADER_BUDGET, Init, Mode, ParentMsg, WorkerMsg,
+};
+use crate::supervisor::{
+    ACTIVE, Channel, DEFAULT_MAX_STDERR, DEFAULT_MAX_STDOUT, FetchServer, HeadTail, MemoryLimit,
+    channel_pair, spawn_error, worker_command,
+};
+use crate::toolkit::{self, ToolPreview};
+use crate::{Error, LimitKind, Result, net};
+
+/// How long `load` waits for the worker to acknowledge a bundle.
+const LOAD_TIMEOUT: Duration = Duration::from_secs(30);
+/// How much of the worker process's own stderr (not the guest's) is kept
+/// for error messages.
+const WORKER_STDERR: usize = 16 * 1024;
+
+#[derive(Debug, Clone)]
+pub struct WorkerOptions {
+    /// Memory and CPU caps for the worker process, and the fetch body cap.
+    /// The wall-clock limit is per call.
+    pub limits: Limits,
+    /// The sugarbun binary to exec as the worker. Defaults to
+    /// `SUGARBUN_CLI`, then the current executable.
+    pub worker_exe: Option<PathBuf>,
+    /// A call whose JSON result is over this many bytes fails (limit).
+    pub max_stdout_bytes: usize,
+    /// At most this much of a call's stderr is kept.
+    pub max_stderr_bytes: usize,
+}
+
+impl Default for WorkerOptions {
+    fn default() -> Self {
+        WorkerOptions {
+            limits: Limits::default(),
+            worker_exe: None,
+            max_stdout_bytes: DEFAULT_MAX_STDOUT,
+            max_stderr_bytes: DEFAULT_MAX_STDERR,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct CallOutput {
+    /// `JSON.stringify` of the return value.
+    pub value_json: String,
+    /// The call's console output, capped like a run's stderr.
+    pub stderr: Vec<u8>,
+    /// From sending the call to its result.
+    pub wall: Duration,
+}
+
+/// A call that produced no result.
+#[derive(Debug)]
+pub struct CallError {
+    pub error: Error,
+    /// The call's console output, when the worker got as far as sending it.
+    pub stderr: Vec<u8>,
+    /// False when the worker was killed (timeout, crash, memory) or is
+    /// otherwise gone; spawn a new one.
+    pub worker_alive: bool,
+}
+
+impl std::fmt::Display for CallError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.error.fmt(f)
+    }
+}
+
+impl std::error::Error for CallError {}
+
+impl From<Error> for CallError {
+    fn from(error: Error) -> Self {
+        CallError {
+            error,
+            stderr: vec![],
+            worker_alive: true,
+        }
+    }
+}
+
+/// What the call loop waits for: frames from the worker, and answers from
+/// the embedder's host-call handler, on one channel so one deadline covers
+/// both.
+enum Event {
+    Frame(WorkerMsg, Vec<u8>),
+    /// The worker sent a frame that is over the cap or malformed.
+    Broken(String),
+    /// The worker's channel reached end of stream.
+    Closed,
+    Host {
+        id: u32,
+        result: std::result::Result<serde_json::Value, String>,
+    },
+}
+
+/// The embedder's side of `sugarbun.hostCall(name, payload)` in the guest.
+///
+/// `call` runs on the thread inside [`WarmWorker::call`] and must not block
+/// for long: answer through `reply`, now or later from any thread. The
+/// call's deadline keeps running while the host works; past it the worker
+/// is killed and a late answer is dropped. A `reply` dropped unsent answers
+/// with an error.
+pub trait HostHandler {
+    fn call(&mut self, name: &str, payload: serde_json::Value, reply: HostReply);
+}
+
+impl<F: FnMut(&str, serde_json::Value, HostReply)> HostHandler for F {
+    fn call(&mut self, name: &str, payload: serde_json::Value, reply: HostReply) {
+        self(name, payload, reply)
+    }
+}
+
+/// The answer to one host call. Send it once.
+pub struct HostReply {
+    id: u32,
+    tx: Option<mpsc::Sender<Event>>,
+}
+
+impl HostReply {
+    /// The value (any JSON) or an error message, which the guest's promise
+    /// rejects with.
+    pub fn send(mut self, result: std::result::Result<serde_json::Value, String>) {
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send(Event::Host {
+                id: self.id,
+                result,
+            });
+        }
+    }
+}
+
+impl Drop for HostReply {
+    fn drop(&mut self) {
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send(Event::Host {
+                id: self.id,
+                result: Err("the host did not answer".into()),
+            });
+        }
+    }
+}
+
+struct Bound {
+    hash: String,
+    tools: Vec<ToolPreview>,
+    /// The grants given at load; a call's overrides apply on top.
+    grants: Grants,
+}
+
+pub struct WarmWorker {
+    pid: libc::pid_t,
+    sock: UnixStream,
+    writer: Arc<Mutex<Channel>>,
+    frames: mpsc::Receiver<Event>,
+    events: mpsc::Sender<Event>,
+    exited: mpsc::Receiver<()>,
+    threads: Vec<thread::JoinHandle<()>>,
+    worker_stderr: Arc<Mutex<HeadTail>>,
+    #[cfg(target_os = "linux")]
+    leaf: Option<crate::cgroup::Leaf>,
+    mem_exceeded: Arc<AtomicBool>,
+    watch_done: Arc<AtomicBool>,
+    memory_limit: MemoryLimit,
+    options: WorkerOptions,
+    bound: Option<Bound>,
+    /// Why the worker is gone, once it is.
+    dead: Option<String>,
+    reaped: bool,
+    next_call: u64,
+}
+
+fn worker_exe(options: &WorkerOptions) -> Result<PathBuf> {
+    if let Some(p) = &options.worker_exe {
+        return Ok(p.clone());
+    }
+    if let Some(p) = std::env::var_os("SUGARBUN_CLI") {
+        return Ok(PathBuf::from(p));
+    }
+    std::env::current_exe()
+        .map_err(|e| Error::Sandbox(format!("locating the sugarbun binary: {e}")))
+}
+
+impl WarmWorker {
+    /// Start a worker process. It holds no bundle until [`load`](Self::load).
+    pub fn spawn(options: WorkerOptions) -> Result<WarmWorker> {
+        let limits = &options.limits;
+        if limits.memory_mb == 0 || limits.cpus == 0 {
+            return Err(Error::Usage("limits must be positive".into()));
+        }
+        if limits.max_body_mb == 0 || limits.max_body_mb > crate::permissions::MAX_BODY_MB_LIMIT {
+            return Err(Error::Usage(format!(
+                "the body cap must be between 1 and {} MiB",
+                crate::permissions::MAX_BODY_MB_LIMIT
+            )));
+        }
+        if options.max_stdout_bytes < 16 || options.max_stderr_bytes < 16 {
+            return Err(Error::Usage(
+                "the stdout and stderr caps must be at least 16 bytes".into(),
+            ));
+        }
+        let exe = worker_exe(&options)?;
+        let (parent_sock, child_sock) = channel_pair()?;
+        let memory_limit = crate::supervisor::memory_limit();
+        #[cfg(target_os = "linux")]
+        let leaf = match memory_limit {
+            MemoryLimit::Cgroup => Some(crate::cgroup::Leaf::create(limits)?),
+            _ => None,
+        };
+        #[cfg(target_os = "linux")]
+        let (procs, leaf_path) = (
+            leaf.as_ref().map(|l| l.procs.clone()),
+            leaf.as_ref().map(|l| l.path().to_path_buf()),
+        );
+
+        // The spawning thread waits for the worker to exit. It must outlive
+        // the worker: PR_SET_PDEATHSIG fires when the forking thread exits.
+        type Spawned = Result<(
+            libc::pid_t,
+            std::process::ChildStdout,
+            std::process::ChildStderr,
+        )>;
+        let (spawned_tx, spawned_rx) = mpsc::channel::<Spawned>();
+        let (exited_tx, exited_rx) = mpsc::channel::<()>();
+        let spawner = thread::Builder::new()
+            .name("sugarbun-warm-wait".into())
+            .spawn(move || {
+                let mut cmd = worker_command(
+                    &exe,
+                    child_sock.as_raw_fd(),
+                    #[cfg(target_os = "linux")]
+                    procs,
+                    None,
+                );
+                let mut child = match cmd.spawn() {
+                    Ok(c) => c,
+                    Err(e) => {
+                        let _ = spawned_tx.send(Err(spawn_error(
+                            e,
+                            #[cfg(target_os = "linux")]
+                            leaf_path.as_deref(),
+                            &exe,
+                        )));
+                        return;
+                    }
+                };
+                drop(child_sock);
+                let pid = child.id() as libc::pid_t;
+                let out = child.stdout.take().expect("stdout is piped");
+                let err = child.stderr.take().expect("stderr is piped");
+                // Reaped with wait4 by the owner, never by `Child`.
+                std::mem::forget(child);
+                ACTIVE.lock().unwrap().push(pid);
+                let _ = spawned_tx.send(Ok((pid, out, err)));
+                loop {
+                    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+                    let r = unsafe {
+                        libc::waitid(
+                            libc::P_PID,
+                            pid as libc::id_t,
+                            &mut info,
+                            libc::WEXITED | libc::WNOWAIT,
+                        )
+                    };
+                    if r == 0
+                        || std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted
+                    {
+                        break;
+                    }
+                }
+                let _ = exited_tx.send(());
+            })
+            .map_err(|e| Error::Sandbox(format!("starting the worker thread: {e}")))?;
+        let (pid, mut stdout, mut stderr) = match spawned_rx.recv() {
+            Ok(Ok(s)) => s,
+            Ok(Err(e)) => {
+                let _ = spawner.join();
+                return Err(e);
+            }
+            Err(_) => {
+                let _ = spawner.join();
+                return Err(Error::Sandbox("the worker thread died".into()));
+            }
+        };
+        let mut threads = vec![spawner];
+
+        // A warm worker writes nothing on stdout; drain it anyway so it can
+        // never block.
+        threads.push(thread::spawn(move || {
+            let _ = std::io::copy(&mut stdout, &mut std::io::sink());
+        }));
+        let worker_stderr = Arc::new(Mutex::new(HeadTail::new(WORKER_STDERR)));
+        let tail = worker_stderr.clone();
+        threads.push(thread::spawn(move || {
+            let mut buf = vec![0u8; 16 * 1024];
+            loop {
+                match stderr.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        tail.lock().unwrap().push(&buf[..n]);
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
+        }));
+
+        let max_body = limits.max_body_bytes();
+        let max_frame = max_body.max(
+            options
+                .max_stdout_bytes
+                .saturating_add(options.max_stderr_bytes)
+                .saturating_add(4096),
+        ) + HEADER_BUDGET;
+        let mut reader = parent_sock
+            .try_clone()
+            .map_err(|e| Error::Sandbox(e.to_string()))?;
+        let (frames_tx, frames_rx) = mpsc::channel::<Event>();
+        let events = frames_tx.clone();
+        threads.push(thread::spawn(move || {
+            loop {
+                match protocol::read_frame::<_, WorkerMsg>(&mut reader, max_frame) {
+                    Ok(Some((msg, body))) => {
+                        if frames_tx.send(Event::Frame(msg, body)).is_err() {
+                            return;
+                        }
+                    }
+                    Ok(None) | Err(FrameError::Io(_)) => {
+                        let _ = frames_tx.send(Event::Closed);
+                        return;
+                    }
+                    Err(e) => {
+                        let _ = frames_tx.send(Event::Broken(e.to_string()));
+                        return;
+                    }
+                }
+            }
+        }));
+
+        let (mem_exceeded, watch_done) = (
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+        );
+        if memory_limit != MemoryLimit::Cgroup {
+            let (exceeded, done) = (mem_exceeded.clone(), watch_done.clone());
+            let cap = limits.memory_mb.saturating_mul(1024 * 1024);
+            threads.push(thread::spawn(move || {
+                crate::supervisor::watch_memory(pid, cap, &exceeded, &done)
+            }));
+        }
+
+        let writer = Arc::new(Mutex::new(Channel(
+            parent_sock
+                .try_clone()
+                .map_err(|e| Error::Sandbox(e.to_string()))?,
+        )));
+        let mut w = WarmWorker {
+            pid,
+            sock: parent_sock,
+            writer,
+            frames: frames_rx,
+            events,
+            exited: exited_rx,
+            threads,
+            worker_stderr,
+            #[cfg(target_os = "linux")]
+            leaf,
+            mem_exceeded,
+            watch_done,
+            memory_limit,
+            options,
+            bound: None,
+            dead: None,
+            reaped: false,
+            next_call: 1,
+        };
+        let init = Init {
+            mode: Mode::Warm,
+            code: String::new(),
+            source_url: String::new(),
+            source_map: None,
+            args: None,
+            export: None,
+            env: vec![],
+            read_prefixes: vec![],
+            max_body,
+        };
+        let sent = protocol::write_frame(&mut *w.writer.lock().unwrap(), &init, &[]);
+        if let Err(e) = sent {
+            let msg = format!("sending the init frame: {e}");
+            w.kill(msg.clone());
+            return Err(Error::Sandbox(msg));
+        }
+        Ok(w)
+    }
+
+    /// The worker's process id (also its process group).
+    pub fn pid(&self) -> u32 {
+        self.pid as u32
+    }
+
+    /// Which memory cap applies to this worker.
+    pub fn memory_limit(&self) -> MemoryLimit {
+        self.memory_limit
+    }
+
+    /// False once the worker has been killed or has died.
+    pub fn alive(&self) -> bool {
+        self.dead.is_none()
+    }
+
+    /// The hash of the bundle this worker is bound to.
+    pub fn bundle_hash(&self) -> Option<&str> {
+        self.bound.as_ref().map(|b| b.hash.as_str())
+    }
+
+    /// The tools of the bound bundle.
+    pub fn tools(&self) -> &[ToolPreview] {
+        self.bound
+            .as_ref()
+            .map(|b| b.tools.as_slice())
+            .unwrap_or(&[])
+    }
+
+    fn gone(&self) -> Option<Error> {
+        self.dead
+            .as_ref()
+            .map(|why| Error::Sandbox(format!("the worker is gone ({why}); spawn a new one")))
+    }
+
+    /// Bind the worker to a toolkit bundle, with the grants every call gets
+    /// unless it overrides them. Nothing in the bundle grants anything.
+    /// Loading the bundle it is already bound to again only replaces the
+    /// grants; any other bundle is refused.
+    pub fn load(&mut self, artifact: &BundleArtifact, grants: &Grants) -> Result<()> {
+        if let Some(e) = self.gone() {
+            return Err(e);
+        }
+        let tools = artifact.tools.clone().ok_or_else(|| {
+            Error::Usage(
+                "the bundle has no toolkit metadata; bundle it with `sugarbun bundle --toolkit`"
+                    .into(),
+            )
+        })?;
+        grants.canonical_read_prefixes()?;
+        net::Client::new(grants).map_err(Error::Usage)?;
+        if let Some(b) = &mut self.bound {
+            if b.hash == artifact.hash {
+                b.grants = grants.clone();
+                return Ok(());
+            }
+            return Err(Error::Usage(format!(
+                "this worker is bound to bundle {}; spawn a new worker for {}",
+                b.hash, artifact.hash
+            )));
+        }
+        crate::prepare::check_script(&artifact.code, artifact.source_map.as_deref(), &mut |_| {})?;
+        let msg = ParentMsg::Load {
+            hash: artifact.hash.clone(),
+            source_url: crate::prepare::BUNDLE_URL.into(),
+            source_map: artifact.source_map.clone(),
+        };
+        let sent = protocol::write_frame(
+            &mut *self.writer.lock().unwrap(),
+            &msg,
+            artifact.code.as_bytes(),
+        );
+        if let Err(e) = sent {
+            let why = format!("sending the bundle failed: {e}");
+            self.kill(why.clone());
+            return Err(Error::Sandbox(why));
+        }
+        let deadline = Instant::now() + LOAD_TIMEOUT;
+        let event = loop {
+            match self
+                .frames
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            {
+                // A late host answer from an earlier call.
+                Ok(Event::Host { .. }) => continue,
+                other => break other,
+            }
+        };
+        match event {
+            Ok(Event::Frame(WorkerMsg::Loaded { hash, error }, _)) if hash == artifact.hash => {
+                if let Some(e) = error {
+                    return Err(Error::Usage(e));
+                }
+                self.bound = Some(Bound {
+                    hash: artifact.hash.clone(),
+                    tools,
+                    grants: grants.clone(),
+                });
+                Ok(())
+            }
+            Ok(Event::Closed) => {
+                let why = self.death_reason("it exited while loading the bundle");
+                self.kill(why);
+                Err(self.gone().unwrap())
+            }
+            Ok(_) => {
+                self.kill("it sent an unexpected frame".into());
+                Err(self.gone().unwrap())
+            }
+            Err(_) => {
+                let why = self.death_reason("it did not acknowledge the bundle");
+                self.kill(why);
+                Err(self.gone().unwrap())
+            }
+        }
+    }
+
+    /// [`crate::load_toolkit`] (with the embedder's virtual `modules` when
+    /// `path` is source) then [`load`](Self::load).
+    pub fn load_path(
+        &mut self,
+        path: &Path,
+        grants: &Grants,
+        modules: &[(String, String)],
+    ) -> Result<BundleArtifact> {
+        let a = crate::load_toolkit(path, modules, &mut |_| {})?;
+        self.load(&a, grants)?;
+        Ok(a)
+    }
+
+    /// Call one export of the bound bundle in a fresh global context.
+    /// `args` is a JSON object of named arguments. The call's grants are the
+    /// load-time grants with `overrides` applied. `host` answers the guest's
+    /// `sugarbun.hostCall`; without one, host calls fail. A call past
+    /// `timeout`, host calls included, kills the worker.
+    pub fn call(
+        &mut self,
+        export: &str,
+        args: &serde_json::Value,
+        overrides: &GrantOverrides,
+        timeout: Duration,
+        mut host: Option<&mut dyn HostHandler>,
+    ) -> std::result::Result<CallOutput, CallError> {
+        if let Some(e) = self.gone() {
+            return Err(CallError {
+                error: e,
+                stderr: vec![],
+                worker_alive: false,
+            });
+        }
+        if timeout.is_zero() {
+            return Err(Error::Usage("the timeout must be positive".into()).into());
+        }
+        let bound = self
+            .bound
+            .as_ref()
+            .ok_or_else(|| Error::Usage("load a bundle before calling it".into()))?;
+        let tool = bound
+            .tools
+            .iter()
+            .find(|t| t.export_name == export)
+            .ok_or_else(|| crate::no_such_tool(export, &bound.tools))?;
+        let call_args = toolkit::map_args(tool, args)?;
+        let grants = overrides.apply(&bound.grants);
+        let prefixes = grants.canonical_read_prefixes()?;
+        let env = grants
+            .env_names
+            .iter()
+            .map(|n| (n.clone(), std::env::var(n).ok()))
+            .collect();
+        let client = net::Client::new(&grants).map_err(Error::Usage)?;
+        let max_body = self.options.limits.max_body_bytes();
+        let call = self.next_call;
+        self.next_call += 1;
+        let msg = ParentMsg::Call {
+            call,
+            export: export.to_string(),
+            args: call_args,
+            env,
+            read_prefixes: prefixes
+                .iter()
+                .map(|p| p.to_string_lossy().into_owned())
+                .collect(),
+            max_body,
+            max_stdout: self.options.max_stdout_bytes,
+            max_stderr: self.options.max_stderr_bytes,
+        };
+
+        let started = Instant::now();
+        let deadline = started + timeout;
+        let sent = protocol::write_frame(&mut *self.writer.lock().unwrap(), &msg, &[]);
+        if let Err(e) = sent {
+            let why = self.death_reason(&format!("sending the call failed: {e}"));
+            return Err(self.fail_dead(why));
+        }
+        let mut server = FetchServer::new(self.writer.clone(), grants, client, deadline, max_body);
+        let mut host_calls: std::collections::HashSet<u32> = std::collections::HashSet::new();
+        let outcome = loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match self.frames.recv_timeout(left) {
+                Ok(Event::Frame(WorkerMsg::HostCall { id, name }, body)) => {
+                    if !host_calls.insert(id) {
+                        break Err("it reused a live host call id".to_string());
+                    }
+                    match (serde_json::from_slice(&body), host.as_deref_mut()) {
+                        (Err(_), _) => {
+                            let _ = self.events.send(Event::Host {
+                                id,
+                                result: Err("the host call payload is not JSON".into()),
+                            });
+                        }
+                        (Ok(_), None) => {
+                            let _ = self.events.send(Event::Host {
+                                id,
+                                result: Err(format!("no host handler for host call {name:?}")),
+                            });
+                        }
+                        (Ok(payload), Some(h)) => h.call(
+                            &name,
+                            payload,
+                            HostReply {
+                                id,
+                                tx: Some(self.events.clone()),
+                            },
+                        ),
+                    }
+                }
+                Ok(Event::Host { id, result }) => {
+                    if !host_calls.remove(&id) {
+                        continue;
+                    }
+                    let (ok, body) = match result {
+                        Ok(v) => {
+                            let text = v.to_string();
+                            if text.len() > max_body {
+                                (
+                                    false,
+                                    format!(
+                                        "the host's answer is {} bytes; the cap is {max_body} (max_body_mb)",
+                                        text.len()
+                                    ),
+                                )
+                            } else {
+                                (true, text)
+                            }
+                        }
+                        Err(m) => (false, m),
+                    };
+                    let _ = protocol::write_frame(
+                        &mut *self.writer.lock().unwrap(),
+                        &ParentMsg::HostResult { id, ok },
+                        body.as_bytes(),
+                    );
+                }
+                Ok(Event::Frame(
+                    WorkerMsg::Fetch {
+                        id,
+                        method,
+                        url,
+                        headers,
+                    },
+                    body,
+                )) => {
+                    if !server.fetch(id, method, url, headers, body) {
+                        break Err("it reused a live fetch id".to_string());
+                    }
+                }
+                Ok(Event::Frame(WorkerMsg::Abort { id }, _)) => server.abort(id),
+                Ok(Event::Frame(
+                    WorkerMsg::Result {
+                        call: c,
+                        status,
+                        value_len,
+                    },
+                    body,
+                )) if c == call && value_len <= body.len() => break Ok((status, value_len, body)),
+                Ok(Event::Frame(..)) => break Err("it sent an unexpected frame".to_string()),
+                Ok(Event::Broken(e)) => break Err(format!("it sent a broken frame: {e}")),
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    server.finish();
+                    self.kill("a call hit its wall-clock limit".into());
+                    return Err(CallError {
+                        error: Error::Limit(LimitKind::Timeout),
+                        stderr: vec![],
+                        worker_alive: false,
+                    });
+                }
+                Ok(Event::Closed) | Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    server.finish();
+                    let why = self.death_reason("it exited during a call");
+                    return Err(self.fail_dead(why));
+                }
+            }
+        };
+        server.finish();
+        let wall = started.elapsed();
+        let (status, value_len, mut body) = match outcome {
+            Ok(r) => r,
+            Err(why) => {
+                self.kill(why.clone());
+                return Err(CallError {
+                    error: Error::Sandbox(format!("the worker was killed: {why}")),
+                    stderr: vec![],
+                    worker_alive: false,
+                });
+            }
+        };
+        let stderr = body.split_off(value_len);
+        let value = body;
+        match status {
+            CallStatus::Ok => {
+                let valid = serde_json::from_slice::<serde::de::IgnoredAny>(&value).is_ok()
+                    && value.len() <= self.options.max_stdout_bytes;
+                match String::from_utf8(value) {
+                    Ok(value_json) if valid => Ok(CallOutput {
+                        value_json,
+                        stderr,
+                        wall,
+                    }),
+                    _ => {
+                        self.kill("it sent a result that is not JSON".into());
+                        Err(CallError {
+                            error: Error::Sandbox(
+                                "the worker sent a result that is not JSON".into(),
+                            ),
+                            stderr,
+                            worker_alive: false,
+                        })
+                    }
+                }
+            }
+            CallStatus::Guest => Err(CallError {
+                error: Error::Guest(String::from_utf8_lossy(&value).trim().to_string()),
+                stderr,
+                worker_alive: true,
+            }),
+            CallStatus::Over => Err(CallError {
+                error: Error::Limit(LimitKind::Output {
+                    limit: self.options.max_stdout_bytes,
+                }),
+                stderr,
+                worker_alive: true,
+            }),
+            CallStatus::Internal => {
+                let why = String::from_utf8_lossy(&value).trim().to_string();
+                self.kill(format!("internal error: {why}"));
+                Err(CallError {
+                    error: Error::Sandbox(why),
+                    stderr,
+                    worker_alive: false,
+                })
+            }
+        }
+    }
+
+    /// Kill and reap the worker after it died or broke during a call, and
+    /// say why as precisely as the platform allows.
+    fn fail_dead(&mut self, why: String) -> CallError {
+        let status = self.kill(why.clone());
+        #[cfg(target_os = "linux")]
+        let oom = self.mem_exceeded.load(Ordering::SeqCst)
+            || self.leaf.as_ref().is_some_and(|l| l.stats().oom_kills > 0);
+        #[cfg(target_os = "macos")]
+        let oom = self.mem_exceeded.load(Ordering::SeqCst);
+        let error = if oom {
+            Error::Limit(LimitKind::Memory)
+        } else if status.is_some_and(|s| libc::WIFSIGNALED(s) && libc::WTERMSIG(s) == libc::SIGXCPU)
+        {
+            Error::Limit(LimitKind::Cpu)
+        } else {
+            Error::Sandbox(why)
+        };
+        CallError {
+            error,
+            stderr: vec![],
+            worker_alive: false,
+        }
+    }
+
+    fn death_reason(&self, what: &str) -> String {
+        let tail = self.worker_stderr.lock().unwrap();
+        let text = String::from_utf8_lossy(&tail.rest()).trim().to_string();
+        if text.is_empty() {
+            what.to_string()
+        } else {
+            format!("{what}: {text}")
+        }
+    }
+
+    /// SIGKILL the worker's process group and reap it. Returns its wait
+    /// status the first time.
+    fn kill(&mut self, why: String) -> Option<libc::c_int> {
+        if self.dead.is_none() {
+            self.dead = Some(why);
+        }
+        if self.reaped {
+            return None;
+        }
+        let _ = self.sock.shutdown(std::net::Shutdown::Both);
+        unsafe { libc::kill(-self.pid, libc::SIGKILL) };
+        let _ = self.exited.recv();
+        let mut status: libc::c_int = 0;
+        loop {
+            let r = unsafe { libc::wait4(self.pid, &mut status, 0, std::ptr::null_mut()) };
+            if r == self.pid
+                || std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted
+            {
+                break;
+            }
+        }
+        self.reaped = true;
+        ACTIVE.lock().unwrap().retain(|p| *p != self.pid);
+        self.watch_done.store(true, Ordering::SeqCst);
+        for t in self.threads.drain(..) {
+            let _ = t.join();
+        }
+        Some(status)
+    }
+
+    /// Close the channel (the worker exits on its own when it sees that),
+    /// kill its process group, and reap it.
+    pub fn close(mut self) {
+        self.kill("closed".into());
+    }
+}
+
+impl Drop for WarmWorker {
+    fn drop(&mut self) {
+        self.kill("closed".into());
+        #[cfg(target_os = "linux")]
+        drop(self.leaf.take());
+    }
+}

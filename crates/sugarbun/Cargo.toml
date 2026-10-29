@@ -38,6 +38,12 @@ swc_ecma_ast = "29"
 swc_ecma_parser = "46"
 swc_ecma_visit = "29"
 swc_ecma_transforms_base = "50"
+# `sugarbun inspect`: the parser rolldown already links, at the same version.
+oxc_allocator = "0.155"
+oxc_ast = "0.155"
+oxc_ast_visit = "0.155"
+oxc_parser = "0.155"
+oxc_span = "0.155"
 
 [dev-dependencies]
 tempfile = "3"

@@ -57,7 +57,6 @@ fn async_rejection_fails() {
 fn non_json_results_fail() {
     let t = Tool::new();
     for (name, body, needle) in [
-        ("u.js", "export default () => undefined", "undefined"),
         ("f.js", "export default () => () => 1", "function"),
         ("b.js", "export default () => 10n", "bigint"),
         ("s.js", "export default () => Symbol('x')", "symbol"),
@@ -82,6 +81,8 @@ fn json_values_of_every_kind() {
     let t = Tool::new();
     for (body, expected) in [
         ("null", "null"),
+        ("undefined", "null"),
+        ("void 0", "null"),
         ("true", "true"),
         ("1.5", "1.5"),
         ("'s\"q'", r#""s\"q""#),
@@ -155,7 +156,7 @@ fn eval_one_off_expression() {
     let r = t.run(&["eval", "console.log('side'); ({ a: 1 })"]);
     assert_eq!(r.ok(), r#"{"a":1}"#);
     assert!(r.stderr.contains("side"));
-    t.run(&["eval", "undefined"]).fails_with(1, "undefined");
+    assert_eq!(t.run(&["eval", "undefined"]).ok(), "null");
     t.run(&["eval", "throw new Error('boom')"])
         .fails_with(1, "Error: boom");
     t.run(&["eval", "let = ;"]).fails_with(1, "SyntaxError");

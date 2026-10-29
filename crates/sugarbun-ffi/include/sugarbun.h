@@ -14,7 +14,7 @@
 /**
  * Bumped on any incompatible change to the structs or functions below.
  */
-#define SUGARBUN_ABI_VERSION 3
+#define SUGARBUN_ABI_VERSION 4
 
 #define SUGARBUN_OK 0
 
@@ -58,6 +58,18 @@
  * runs in a fresh sandboxed worker; nothing is shared between evals.
  */
 typedef struct sugarbun_engine sugarbun_engine;
+
+/**
+ * The answer to one host call. Pass it to `sugarbun_host_reply_send`
+ * exactly once, from any thread, during or after the callback.
+ */
+typedef struct sugarbun_host_reply sugarbun_host_reply;
+
+/**
+ * One warm worker process. Calls on one worker run one at a time; it is
+ * safe to share between threads. Free with `sugarbun_worker_close`.
+ */
+typedef struct sugarbun_worker sugarbun_worker;
 
 /**
  * Grants. Empty lists grant nothing.
@@ -135,7 +147,37 @@ typedef struct {
    */
   uint8_t *bytes;
   size_t bytes_len;
+  /**
+   * A toolkit bundle's tools as a JSON array of tool previews, or NULL.
+   */
+  char *tools_json;
 } sugarbun_artifact;
+
+/**
+ * The embedder's virtual modules: an import of exactly `names[i]` bundles
+ * `sources[i]` (TypeScript or JavaScript). In a toolkit these are the only
+ * bare imports allowed. `sources` may be NULL where only names matter
+ * (`sugarbun_inspect`).
+ */
+typedef struct {
+  uint32_t version;
+  const char *const *names;
+  const char *const *sources;
+  size_t count;
+} sugarbun_modules;
+
+/**
+ * The embedder's side of `sugarbun.hostCall(name, payload)` in the guest.
+ * Called on the thread inside `sugarbun_worker_call` with the call's
+ * `user` pointer; `name` and `payload_json` are valid only during the
+ * callback. It must not block for long: answer with
+ * `sugarbun_host_reply_send`, now or later. The call's timeout keeps
+ * running while the host works.
+ */
+typedef void (*sugarbun_host_fn)(void *user,
+                                 const char *name,
+                                 const char *payload_json,
+                                 sugarbun_host_reply *reply);
 
 #ifdef __cplusplus
 extern "C" {
@@ -197,6 +239,146 @@ int32_t sugarbun_eval(const sugarbun_engine *engine,
                       const char *source,
                       char **json_out,
                       char **error_out);
+
+/**
+ * Bundle a toolkit: inspect the entry (its errors fail the bundle), apply
+ * the toolkit import policy, and record the tools in the artifact.
+ * `modules` may be NULL.
+ */
+int32_t sugarbun_bundle_toolkit(const char *entry_path,
+                                const sugarbun_modules *modules,
+                                sugarbun_artifact **out,
+                                char **error_out);
+
+/**
+ * Bundle one module given as a string, with no `node_modules`. `filename`
+ * (`toolkit.ts`) picks TypeScript or JavaScript. `modules` may be NULL.
+ */
+int32_t sugarbun_bundle_source(const char *source,
+                               const char *filename,
+                               bool toolkit,
+                               const sugarbun_modules *modules,
+                               sugarbun_artifact **out,
+                               char **error_out);
+
+/**
+ * A toolkit's tools and diagnostics as JSON (`{"tools":[...],"diagnostics":[...]}`),
+ * from a source file or a toolkit `.sugar`. Nothing runs. Only the names
+ * in `modules` (may be NULL) are used. When the diagnostics include an
+ * error the result is `SUGARBUN_ERR_PREPARE` and `*json_out` is still set.
+ */
+int32_t sugarbun_inspect(const char *path,
+                         const sugarbun_modules *modules,
+                         char **json_out,
+                         char **error_out);
+
+/**
+ * [`sugarbun_inspect`] on source text. `filename` picks TypeScript or
+ * JavaScript by extension.
+ */
+int32_t sugarbun_inspect_source(const char *source,
+                                const char *filename,
+                                const sugarbun_modules *modules,
+                                char **json_out,
+                                char **error_out);
+
+/**
+ * Call one export of a toolkit (source or toolkit `.sugar`) in a fresh
+ * sandboxed worker. `args_json` is a JSON object of named arguments, or
+ * NULL. `grants` are the call's only grants. `modules` (may be NULL)
+ * applies when `path` is source.
+ */
+int32_t sugarbun_run_export(const char *path,
+                            const char *export_name,
+                            const sugarbun_config *grants,
+                            const sugarbun_limits *limits,
+                            const sugarbun_modules *modules,
+                            const char *args_json,
+                            char **json_out,
+                            char **error_out);
+
+/**
+ * How workers' memory is capped on this host: `"cgroup"` (a delegated
+ * cgroup v2 tree, `SUGARBUN_CGROUP`) or `"watchdog"` (no cgroup: the
+ * parent polls the worker's memory and kills it past the cap). Static; do
+ * not free.
+ */
+const char *sugarbun_memory_limit(void);
+
+/**
+ * Answer a host call and free `reply`. With `ok`, `text` is the result as
+ * JSON (NULL means null); otherwise it is the error message the guest's
+ * promise rejects with. Text that is not JSON answers with an error.
+ */
+void sugarbun_host_reply_send(sugarbun_host_reply *reply, bool ok, const char *text);
+
+/**
+ * Start a warm worker with these limits (`timeout_ms` is ignored; each
+ * call has its own). NULL on failure (see `sugarbun_last_error`).
+ */
+sugarbun_worker *sugarbun_worker_spawn(const sugarbun_limits *limits);
+
+/**
+ * Bind the worker to a toolkit: a source file (bundled as a toolkit with
+ * `modules`, which may be NULL) or a toolkit `.sugar`. `grants` (NULL
+ * grants nothing) are what every call gets unless it passes its own.
+ * Loading the bound bundle again replaces those grants; another bundle is
+ * `SUGARBUN_ERR_USAGE`. `*hash_out` (if not NULL) is the bundle hash.
+ */
+int32_t sugarbun_worker_load(sugarbun_worker *worker,
+                             const char *path,
+                             const sugarbun_config *grants,
+                             const sugarbun_modules *modules,
+                             char **hash_out,
+                             char **error_out);
+
+/**
+ * [`sugarbun_worker_load`] from `.sugar` bytes in memory.
+ */
+int32_t sugarbun_worker_load_sugar(sugarbun_worker *worker,
+                                   const uint8_t *bytes,
+                                   size_t len,
+                                   const sugarbun_config *grants,
+                                   char **hash_out,
+                                   char **error_out);
+
+/**
+ * Call one export of the bound bundle in a fresh global context.
+ * `args_json` is a JSON object of named arguments, or NULL. `grants` NULL
+ * keeps the load-time grants; otherwise they are the call's whole grant
+ * (a config with no hosts means no network). `host` (may be NULL) answers
+ * the guest's `sugarbun.hostCall`, with `host_user` passed through. Past
+ * `timeout_ms` (0 means 30 s) the worker is killed. `*stderr_out` (if not
+ * NULL) receives the call's console output on success and on a guest
+ * error. After a timeout, a crash, or the memory cap,
+ * `sugarbun_worker_alive` is false.
+ */
+int32_t sugarbun_worker_call(sugarbun_worker *worker,
+                             const char *export_name,
+                             const char *args_json,
+                             const sugarbun_config *grants,
+                             uint64_t timeout_ms,
+                             sugarbun_host_fn host,
+                             void *host_user,
+                             char **json_out,
+                             char **stderr_out,
+                             char **error_out);
+
+/**
+ * The worker's process id, or 0 for NULL.
+ */
+uint32_t sugarbun_worker_pid(const sugarbun_worker *worker);
+
+/**
+ * False once the worker was killed or died; spawn a new one then.
+ */
+bool sugarbun_worker_alive(const sugarbun_worker *worker);
+
+/**
+ * Close the channel, kill the worker's process group, reap it, and free
+ * the handle. NULL is ignored.
+ */
+void sugarbun_worker_close(sugarbun_worker *worker);
 
 #ifdef __cplusplus
 }  // extern "C"

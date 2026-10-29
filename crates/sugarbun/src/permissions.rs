@@ -26,6 +26,51 @@ pub struct Grants {
     pub ca_certs: Vec<PathBuf>,
 }
 
+/// One call's changes to the grants a warm worker was loaded with. A field
+/// that is `None` keeps the load-time grant; `Some` replaces it, so
+/// `Some(vec![])` for `net` means no network for this call even when the
+/// load-time grant had hosts. The load-time grant itself starts at nothing.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GrantOverrides {
+    pub net: Option<Vec<NetGrant>>,
+    pub env_names: Option<Vec<String>>,
+    pub read_prefixes: Option<Vec<PathBuf>>,
+    pub allow_private_net: Option<bool>,
+    pub ca_certs: Option<Vec<PathBuf>>,
+}
+
+impl GrantOverrides {
+    /// Replace every field: the call's grants are exactly `g`.
+    pub fn all(g: &Grants) -> Self {
+        GrantOverrides {
+            net: Some(g.net.clone()),
+            env_names: Some(g.env_names.clone()),
+            read_prefixes: Some(g.read_prefixes.clone()),
+            allow_private_net: Some(g.allow_private_net),
+            ca_certs: Some(g.ca_certs.clone()),
+        }
+    }
+
+    pub fn apply(&self, base: &Grants) -> Grants {
+        Grants {
+            net: self.net.clone().unwrap_or_else(|| base.net.clone()),
+            env_names: self
+                .env_names
+                .clone()
+                .unwrap_or_else(|| base.env_names.clone()),
+            read_prefixes: self
+                .read_prefixes
+                .clone()
+                .unwrap_or_else(|| base.read_prefixes.clone()),
+            allow_private_net: self.allow_private_net.unwrap_or(base.allow_private_net),
+            ca_certs: self
+                .ca_certs
+                .clone()
+                .unwrap_or_else(|| base.ca_certs.clone()),
+        }
+    }
+}
+
 /// One `--allow-net` entry: a hostname or an IP literal, and one port.
 /// A bare host means port 443.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -370,6 +415,52 @@ mod tests {
         assert!(g.net_allowed(&url::Host::Ipv6("::1".parse().unwrap()), 8443));
         // An IP grant does not cover a name that resolves to it.
         assert!(!g.net_allowed(&url::Host::Domain("localhost"), 8443));
+    }
+
+    #[test]
+    fn internal_local_digit_and_idn_hosts_are_grantable() {
+        let mut g = Grants::default();
+        for h in [
+            "metadata.google.internal",
+            "printer.local",
+            "svc.cluster.internal:8443",
+            "1password.com",
+            "3m.example",
+            "example.xn--p1ai",
+            "bücher.example",
+            "api.example.com.",
+        ] {
+            g.add_net_host(h).unwrap_or_else(|e| panic!("{h}: {e}"));
+        }
+        let d = |h| url::Host::Domain(h);
+        assert!(g.net_allowed(&d("metadata.google.internal"), 443));
+        assert!(g.net_allowed(&d("printer.local"), 443));
+        assert!(g.net_allowed(&d("svc.cluster.internal"), 8443));
+        assert!(g.net_allowed(&d("1password.com"), 443));
+        assert!(g.net_allowed(&d("example.xn--p1ai"), 443));
+        // A Unicode name is stored as punycode, the form a URL host takes.
+        assert!(g.net_allowed(&d("xn--bcher-kva.example"), 443));
+        assert!(g.net_allowed(&d("api.example.com"), 443));
+    }
+
+    #[test]
+    fn overrides_keep_or_replace_each_field() {
+        let mut base = Grants::default();
+        base.add_net_host("a.example").unwrap();
+        base.add_env_name("TOKEN").unwrap();
+        let keep = GrantOverrides::default().apply(&base);
+        assert_eq!(keep, base);
+        let none = GrantOverrides {
+            net: Some(vec![]),
+            ..Default::default()
+        }
+        .apply(&base);
+        assert!(none.net.is_empty());
+        assert_eq!(none.env_names, ["TOKEN"]);
+        let mut other = Grants::default();
+        other.add_net_host("b.example").unwrap();
+        other.allow_private_net = true;
+        assert_eq!(GrantOverrides::all(&other).apply(&base), other);
     }
 
     #[test]

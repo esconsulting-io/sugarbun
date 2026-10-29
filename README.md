@@ -13,6 +13,7 @@ Oh and did we mention it's a lot safer?
 - Permissions start at deny. You have to opt-in to access anything else like network, environment variables, or files. Everything stays off.
 - Packages are a normal `package.json` and a lockfile, installed by you. SugarBun never runs npm. It bundles from your `node_modules`, reads only inside the tool's project root (the nearest `package.json` directory, never `$HOME` or `/`), and refuses lockfile sources that aren't `https` registry tarballs.
 - The result is JSON on stdout. Logs stay on stderr. One run, one worker, then it exits.
+- Toolkits: a module whose exported functions are tools, in AgentFlow's JSDoc format. `sugarbun inspect` reports their names, schemas, and raw tags without running anything, `sugarbun run --export NAME` calls one, and a warm worker (`sugarbun serve`, Python `Worker`) is bound to one bundle and runs every call in a fresh JavaScript context. Grants come only from the caller; tools can call back to the host with `sugarbun.hostCall`. See [Toolkits](docs/getting-started.md#toolkits).
 - The core is Rust. Python can call it. The license is MIT.
 
 ## Overview
@@ -94,7 +95,7 @@ cargo build --release              # target/release/sugarbun
 scripts/setup-cgroup.sh            # isolated runs need a delegated cgroup v2 (SUGARBUN_CGROUP)
 ```
 
-On Linux a run fails closed unless `SUGARBUN_CGROUP` points at a delegated cgroup v2 directory and the caller runs inside that tree. `scripts/setup-cgroup.sh -- <command>` sets both up. Build and test details are in [CONTRIBUTING.md](CONTRIBUTING.md).
+On Linux the memory and CPU caps are a cgroup when `SUGARBUN_CGROUP` points at a delegated cgroup v2 directory and the caller runs inside that tree; `scripts/setup-cgroup.sh -- <command>` sets both up. Without it (ECS Fargate, say) the supervisor falls back to a memory watchdog; `sugarbun info` says which applies. Build and test details are in [CONTRIBUTING.md](CONTRIBUTING.md).
 
 
 

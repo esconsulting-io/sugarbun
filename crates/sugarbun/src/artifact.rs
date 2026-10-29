@@ -14,6 +14,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::prepare::Diagnostic;
+use crate::toolkit::ToolPreview;
 use crate::{Error, Result};
 
 pub const FORMAT: u32 = 1;
@@ -29,6 +30,10 @@ pub struct BundleArtifact {
     pub code: String,
     /// Source map JSON for `code`, if the bundler produced one.
     pub source_map: Option<String>,
+    /// The tools of a toolkit bundle (`bundle --toolkit`), stored under
+    /// `"toolkit": {"tools": [...]}`. `None` for a default-export tool, whose
+    /// file has no `toolkit` key.
+    pub tools: Option<Vec<ToolPreview>>,
     /// Warnings from the Node built-in checks. Not part of the file.
     pub diagnostics: Vec<Diagnostic>,
 }
@@ -42,8 +47,22 @@ impl BundleArtifact {
             hash: String::new(),
             code,
             source_map,
+            tools: None,
             diagnostics,
         };
+        a.hash = hex(&Sha256::digest(a.to_bytes()));
+        a
+    }
+
+    /// A toolkit artifact: like [`BundleArtifact::new`], with its tools.
+    pub fn toolkit(
+        code: String,
+        source_map: Option<String>,
+        tools: Vec<ToolPreview>,
+        diagnostics: Vec<Diagnostic>,
+    ) -> Self {
+        let mut a = Self::new(code, source_map, diagnostics);
+        a.tools = Some(tools);
         a.hash = hex(&Sha256::digest(a.to_bytes()));
         a
     }
@@ -55,13 +74,16 @@ impl BundleArtifact {
             .as_deref()
             .and_then(|m| serde_json::from_str::<Value>(m).ok())
             .unwrap_or_else(|| Value::Object(Default::default()));
-        let v = serde_json::json!({
+        let mut v = serde_json::json!({
             "format": self.format,
             "sugarbun": self.sugarbun_version,
             "engine_target": self.engine_target,
             "code": self.code,
             "source_map": map,
         });
+        if let Some(tools) = &self.tools {
+            v["toolkit"] = serde_json::json!({ "tools": tools });
+        }
         let mut out = String::new();
         canonical(&v, &mut out);
         out.into_bytes()
@@ -153,7 +175,15 @@ pub fn parse_sugar(bytes: &[u8], name: &str) -> Result<BundleArtifact> {
         }
         _ => None,
     };
+    let tools = match v.get("toolkit") {
+        None => None,
+        Some(t) => Some(
+            serde_json::from_value::<Vec<ToolPreview>>(t.get("tools").cloned().unwrap_or_default())
+                .map_err(|e| bad(format!("\"toolkit\" is not valid: {e}")))?,
+        ),
+    };
     let mut a = BundleArtifact::new(code, source_map, vec![]);
+    a.tools = tools;
     a.sugarbun_version = version;
     a.engine_target = engine;
     a.hash = hex(&Sha256::digest(bytes));
@@ -180,6 +210,24 @@ mod tests {
         let back = parse_sugar(s.as_bytes(), "t.sugar").unwrap();
         assert_eq!(back.code, "x");
         assert_eq!(back.hash, a.hash);
+    }
+
+    #[test]
+    fn toolkit_metadata_round_trips() {
+        let i = crate::toolkit::inspect_source("export function f(a: string) {}", "t.ts");
+        let a = BundleArtifact::toolkit("x".into(), None, i.tools.clone(), vec![]);
+        let bytes = a.to_bytes();
+        assert!(String::from_utf8_lossy(&bytes).contains(r#""toolkit":{"tools":[{"#));
+        let back = parse_sugar(&bytes, "t.sugar").unwrap();
+        assert_eq!(back.tools, Some(i.tools));
+        assert_eq!(back.hash, a.hash);
+        assert!(
+            parse_sugar(
+                br#"{"format":1,"code":"x","toolkit":{"tools":7}}"#,
+                "t.sugar"
+            )
+            .is_err()
+        );
     }
 
     #[test]

@@ -2,7 +2,7 @@
 
 Every example on this page is the contract. They run on Linux from a source build today. macOS passes the test suite in CI only. Where the first version differs, [implementation](implementation.md) says so. On Linux, isolated runs need a delegated cgroup: `scripts/setup-cgroup.sh -- sugarbun run hello.ts`. The short page is the [README](../README.md). Settled calls and the questions still open are in [decisions](decisions.md).
 
-A tool is a module whose default export is a function. sugarbun calls it. `JSON.stringify` of the return value is the only thing that lands on stdout. `console.log` and `console.error` go to stderr, so a log line can't sneak into the result. A throw leaves stdout empty, prints the error on stderr, and exits non-zero. The return value has to be JSON: null, bool, number, string, array, or object. A function, a bigint, or `undefined` fails the run.
+A tool is a module whose default export is a function. sugarbun calls it. `JSON.stringify` of the return value is the only thing that lands on stdout. `console.log` and `console.error` go to stderr, so a log line can't sneak into the result. A throw leaves stdout empty, prints the error on stderr, and exits non-zero. The return value has to be JSON: null, bool, number, string, array, or object. A function or a bigint fails the run; returning nothing (`undefined`) gives `null`.
 
 No allow flags means no network, no environment variables, and no filesystem. You opt in.
 
@@ -235,6 +235,101 @@ The async forms let a caller fan out with asyncio. sugarbun adds no pool or conc
 actx = sugarbun.AsyncContext()
 results = await asyncio.gather(*(actx.eval(f"{i} * 2") for i in range(10)))
 result = await sugarbun.run_async("lookup.ts", allow_net=["api.example.com"])
+```
+
+## Toolkits
+
+A toolkit is a module whose exported functions are tools, written the way AgentFlow writes them: a JSDoc block above each one, TypeScript types for the arguments. Exported function declarations are tools, and so are exported `const` arrow functions and function expressions (`export const name = (...) => ...`).
+
+```ts
+/**
+ * Daily high and low for a location.
+ * @param latitude Latitude in degrees
+ * @param days How many days
+ * @allowNet api.open-meteo.com
+ */
+export async function get_forecast(latitude: number, longitude: number, days?: integer) { ... }
+```
+
+`inspect` reads the tools without running anything. It reports code facts: the name, the description, the parameter names, an input schema built from the types (or from literal defaults), and every JSDoc tag raw. It does not interpret tags such as `@allowNet`; that is the embedder's job. Problems come back as structured diagnostics, and the exit code is 3 when one is an error:
+
+```bash
+sugarbun inspect examples/toolkits/weather/weather.ts
+```
+
+```json
+{"tools":[{"export_name":"get_forecast","name":"get_forecast","description":"Daily high and low for a location.","args_schema":{"type":"object","properties":{"latitude":{"type":"number","description":"Latitude in degrees"},"longitude":{"type":"number"},"days":{"type":"integer","description":"How many days"}},"required":["latitude","longitude"]},"param_names":["latitude","longitude","days"],"jsdoc_tags":[{"name":"param","text":"latitude Latitude in degrees"},{"name":"param","text":"days How many days"},{"name":"allowNet","text":"api.open-meteo.com"}],"line":8}],"diagnostics":[]}
+```
+
+Call one tool with named arguments. The grants are yours alone: nothing in the toolkit grants anything, so pass the host that `@allowNet` names yourself:
+
+```bash
+sugarbun run examples/toolkits/weather/weather.ts --export get_forecast --allow-net=api.open-meteo.com \
+  --args '{"latitude": 59.91, "longitude": 10.75}'
+```
+
+Bundle a toolkit once with `--toolkit` (the tools go into the `.sugar` file), from a path or from source on stdin with no `node_modules`:
+
+```bash
+sugarbun bundle examples/toolkits/weather/weather.ts --toolkit -o weather.sugar
+sugarbun bundle - --toolkit --name=weather.ts -o weather.sugar < weather.ts
+```
+
+A toolkit may import relative paths (`./`, `../`) and the modules you supply. Supply one with `--module=NAME=FILE`: an import of exactly `NAME` bundles `FILE`. That is how a host such as AgentFlow injects its SDK:
+
+```bash
+sugarbun bundle tools.ts --toolkit --module=@agentflow/sandbox=agentflow-sdk.ts -o tools.sugar
+sugarbun inspect tools.ts --module=@agentflow/sandbox
+```
+
+`export default`, overloaded exports, `export declare function`, and destructured or rest parameters are errors in a toolkit. A tool that returns nothing returns `null`.
+
+### Warm workers
+
+For many calls of one toolkit, keep a worker warm. The worker process stays alive and is bound to one bundle; every call runs in a brand-new JavaScript context with that call's grants and timeout, so nothing carries over. A timeout or a crash kills the worker, and you start another. The grants you give at `load` apply to every call; a call can replace any of them (`allow_net=[]` means no network for that call), and one you leave out keeps the load-time grant. From Python:
+
+```python
+import sugarbun
+
+kit = sugarbun.bundle("examples/toolkits/weather/weather.ts", toolkit=True)
+with sugarbun.Worker.spawn(memory_mb=128) as w:
+    w.load(kit, allow_net=["api.open-meteo.com"])
+    r = w.call("get_forecast", {"latitude": 59.91, "longitude": 10.75}, timeout_s=10)
+    print(r.value, r.stderr, r.wall_ms)
+```
+
+`AsyncWorker` is the same with `await`. Underneath, both drive `sugarbun serve`, which speaks one JSON line per request on stdin and stdout. The C ABI has `sugarbun_worker_spawn`, `sugarbun_worker_load`, `sugarbun_worker_call`, and `sugarbun_worker_close`. SugarBun does no pooling: which worker serves which caller is yours to decide.
+
+### Host calls
+
+A tool can ask the host for something it should not hold itself, such as a credential. In the guest, `sugarbun.hostCall(name, payload)` returns a promise; on the host, a handler on the call answers it. The names and payloads mean whatever the host says they mean:
+
+```ts
+export async function whoami() {
+  const token = await sugarbun.hostCall("credential", { id: "github" });
+  const res = await fetch("https://api.github.com/user", { headers: { authorization: `Bearer ${token}` } });
+  return (await res.json()).login;
+}
+```
+
+```python
+def host(name, payload):
+    if name == "credential":
+        return vault.lookup(payload["id"])  # returned JSON resolves the promise
+    raise LookupError(name)                 # an exception rejects it
+
+w.call("whoami", host_call=host, allow_net=["api.github.com"], timeout_s=10)
+```
+
+The call's timeout keeps running while the host works. One-shot runs (`run`, `eval`) and calls without a handler reject every host call.
+
+### Without a cgroup
+
+On Linux, workers are capped by a delegated cgroup when `SUGARBUN_CGROUP` is set. Where there is none (ECS Fargate, say), SugarBun falls back to a watchdog: the supervisor polls the worker's memory and kills it past `--memory-mb`, and one-shot runs get a CPU-time rlimit. `sugarbun info` (Python `sugarbun.info()`, `Worker.memory_limit`) says which applies:
+
+```bash
+sugarbun info
+{"sugarbun":"0.0.0","memory_limit":"watchdog","cgroup":null}
 ```
 
 ## Coming from Deno

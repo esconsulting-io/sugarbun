@@ -26,3 +26,14 @@ This run includes Luke's answers: the worker's channel-reader thread, timers on 
 - **fetch.** Within 4% of Deno (84.0 ms vs 80.9 ms). The time is dominated by the TLS handshake with the local Python server. Each request now gets a fresh agent, which costs about as much as the noise between runs here.
 
 These are one VM's numbers (4 vCPU KVM guest). They are not a budget.
+
+## Warm workers
+
+`bench/warm_latency.py` compares a cold `sugarbun run --export` per call with warm calls on one `sugarbun serve` worker, on the example weather toolkit's pure tool:
+
+```bash
+cargo build --release -p sugarbun-cli
+scripts/setup-cgroup.sh -- python3 bench/warm_latency.py -n 100
+```
+
+Run of 2026-10-27 on the same 4 vCPU VM: cold 17.4 ms median per call (p90 32.9 ms), warm 4.3 ms median round trip (p90 4.7 ms; 4.1 ms inside the supervisor), and 9.9 ms once to spawn `serve` and load the bundle. A warm call still builds a fresh JavaScriptCore context and evaluates the prelude and the bundle in it; that is most of the 4 ms. Run of 2026-10-28, after host calls and per-call grant overrides: cold 15.4 ms median (p90 26.7 ms), warm 4.0 ms median round trip (p90 4.2 ms; 3.8 ms inside the supervisor).

@@ -47,7 +47,7 @@ uv run codemode-agent --demo-denied     # a fetch to example.com, refused
 {
   "ok": false,
   "error": "GuestError",
-  "message": "error: TypeError: fetch failed: https://example.com/ denied: example.com:443 is not in --allow-net"
+  "message": "error: TypeError: fetch failed: https://example.com/ denied: example.com:443 is not a granted host"
 }
 ```
 

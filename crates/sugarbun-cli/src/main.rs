@@ -11,13 +11,21 @@ use std::time::Duration;
 
 use sugarbun::{Error, Grants, Limits, RunConfig};
 
+mod serve;
+
 const USAGE: &str = "\
 sugarbun runs one sandboxed TypeScript or JavaScript tool and prints its JSON result.
 
 Usage:
   sugarbun run <file> [flags]        .ts .js .mjs .cjs (bundled on the fly) or .sugar
+  sugarbun run <toolkit> --export NAME --args '{\"param\": ...}'
+                                     call one tool of a toolkit, named arguments
   sugarbun eval <expression> [flags] one-off expression, same sandbox
-  sugarbun bundle <entry> -o <out.sugar>
+  sugarbun bundle <entry|-> -o <out.sugar> [--toolkit] [--name=FILE] [--module=NAME=FILE...]
+  sugarbun inspect <file|-> [--name=FILE] [--module=NAME...]
+                                     a toolkit's tools and diagnostics as JSON, without running it
+  sugarbun serve [limits]            one warm worker, JSON lines on stdin and stdout
+  sugarbun info                      this host's memory cap (cgroup or fallback) as JSON
   sugarbun check <file>
 
 Grants (default deny; values are exact; flags may go before or after the file):
@@ -36,12 +44,23 @@ Limits:
   --max-body-mb=N        cap on each fetch request and response body, 1 to 1024; default 1
 
 Other:
-  --args=JSON     the single argument passed to the default export
+  --args=JSON     the single argument passed to the default export (with --export:
+                  a JSON object of named arguments)
+  --export=NAME   call this tool export of a toolkit instead of the default export;
+                  the --allow-* flags are its only grants
+  --toolkit       bundle as a toolkit: inspect, toolkit import policy, tools in the .sugar
+  --name=FILE     the file name for source read from stdin (-); default toolkit.ts
+  --module=NAME=FILE
+                  an embedder-supplied module: an import of NAME bundles FILE
+                  (repeatable; in a toolkit these are the only bare imports allowed;
+                  inspect takes --module=NAME alone)
   -o, --output    bundle output path (- for stdout)
   -h, --help      -V, --version
 ";
 
 static CANCELLED: AtomicI32 = AtomicI32::new(0);
+/// `sugarbun serve` exits on a signal even when no call is running.
+static SERVING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// SIGTERM, SIGINT, and SIGHUP are handled on a thread of their own: the
 /// worker's process group gets SIGKILL, and the supervisor then reaps it
@@ -60,7 +79,7 @@ fn handle_signals() {
                 return;
             }
             CANCELLED.store(sig, Ordering::SeqCst);
-            if sugarbun::supervisor::kill_active_workers() == 0 {
+            if sugarbun::supervisor::kill_active_workers() == 0 || SERVING.load(Ordering::SeqCst) {
                 eprintln!("error: cancelled");
                 std::process::exit(128 + sig);
             }
@@ -104,6 +123,34 @@ struct Parsed {
     max_stdout: Option<usize>,
     max_stderr: Option<usize>,
     output: Option<String>,
+    export: Option<String>,
+    toolkit: bool,
+    name: Option<String>,
+    /// (name, file) from `--module`; the file is empty for a bare name.
+    modules: Vec<(String, String)>,
+}
+
+impl Parsed {
+    /// The `--module` sources, read from their files.
+    fn module_sources(&self) -> Result<Vec<(String, String)>, Error> {
+        self.modules
+            .iter()
+            .map(|(name, file)| {
+                if file.is_empty() {
+                    return Err(Error::Usage(format!(
+                        "--module={name} needs a file: --module={name}=FILE"
+                    )));
+                }
+                std::fs::read_to_string(file)
+                    .map(|src| (name.clone(), src))
+                    .map_err(|e| Error::Usage(format!("--module={name}={file}: {e}")))
+            })
+            .collect()
+    }
+
+    fn module_names(&self) -> Vec<String> {
+        self.modules.iter().map(|(n, _)| n.clone()).collect()
+    }
 }
 
 fn split_flag(arg: &str) -> (&str, Option<&str>) {
@@ -225,6 +272,17 @@ fn parse(argv: &[String], allow_grants: bool) -> Result<Parsed, Error> {
                 p.limits.timeout = Duration::from_secs_f64(s);
             }
             "-o" | "--output" if !allow_grants => p.output = Some(value("--output")?),
+            "--toolkit" if !allow_grants && inline.is_none() => p.toolkit = true,
+            "--name" if !allow_grants => p.name = Some(value("--name")?),
+            "--export" if allow_grants => p.export = Some(value("--export")?),
+            "--module" => {
+                let v = value("--module")?;
+                let (name, file) = v.split_once('=').unwrap_or((&v, ""));
+                if name.is_empty() {
+                    return Err(usage("--module needs NAME=FILE".into()));
+                }
+                p.modules.push((name.to_string(), file.to_string()));
+            }
             other => return Err(usage(format!("unknown flag {other}"))),
         }
     }
@@ -258,6 +316,13 @@ fn print_result(json: &str) -> Result<ExitCode, Error> {
     Ok(ExitCode::SUCCESS)
 }
 
+fn read_stdin() -> Result<String, Error> {
+    let mut s = String::new();
+    std::io::Read::read_to_string(&mut std::io::stdin(), &mut s)
+        .map_err(|e| Error::Usage(format!("reading the source from stdin: {e}")))?;
+    Ok(s)
+}
+
 fn real_main(argv: Vec<String>) -> Result<ExitCode, Error> {
     let Some(cmd) = argv.first() else {
         eprint!("{USAGE}");
@@ -276,14 +341,74 @@ fn real_main(argv: Vec<String>) -> Result<ExitCode, Error> {
         "run" => {
             let p = parse(rest, true)?;
             let file = PathBuf::from(one_positional(&p, "file")?);
-            let out = sugarbun::run_with(
-                &file,
-                &p.grants,
-                &p.limits,
-                p.args.as_deref(),
-                &run_config(&p),
-            )?;
+            let out = match &p.export {
+                Some(export) => {
+                    let args = match &p.args {
+                        Some(a) => serde_json::from_str(a)
+                            .map_err(|e| Error::Usage(format!("--args is not valid JSON: {e}")))?,
+                        None => serde_json::Value::Null,
+                    };
+                    sugarbun::run_export(
+                        &file,
+                        export,
+                        &args,
+                        &p.grants,
+                        &p.limits,
+                        &run_config(&p),
+                        &p.module_sources()?,
+                    )?
+                }
+                None if !p.modules.is_empty() => {
+                    return Err(Error::Usage(
+                        "--module applies to bundle, inspect, and run --export".into(),
+                    ));
+                }
+                None => sugarbun::run_with(
+                    &file,
+                    &p.grants,
+                    &p.limits,
+                    p.args.as_deref(),
+                    &run_config(&p),
+                )?,
+            };
             print_result(&out.value_json)
+        }
+        "inspect" => {
+            let p = parse(rest, false)?;
+            if p.toolkit || p.output.is_some() {
+                return Err(Error::Usage("inspect takes a file and --name only".into()));
+            }
+            let file = one_positional(&p, "file")?;
+            let names = p.module_names();
+            let inspection = if file == "-" {
+                let name = p.name.as_deref().unwrap_or("toolkit.ts");
+                sugarbun::toolkit::inspect_source_with(&read_stdin()?, name, &names)
+            } else {
+                sugarbun::toolkit::inspect_path(&PathBuf::from(&file), &names)?
+            };
+            let mut out = serde_json::to_string(&inspection).expect("inspection serializes");
+            out.push('\n');
+            print_result(&out)?;
+            Ok(if inspection.has_errors() {
+                ExitCode::from(3)
+            } else {
+                ExitCode::SUCCESS
+            })
+        }
+        "serve" => {
+            let p = parse(rest, true)?;
+            if !p.positional.is_empty()
+                || p.grants != Grants::default()
+                || p.args.is_some()
+                || p.export.is_some()
+                || !p.modules.is_empty()
+            {
+                return Err(Error::Usage(
+                    "serve takes limits only; grants and arguments come with each call".into(),
+                ));
+            }
+            SERVING.store(true, Ordering::SeqCst);
+            serve::serve(&p.limits, &run_config(&p))
         }
         "eval" => {
             let p = parse(rest, true)?;
@@ -296,11 +421,21 @@ fn real_main(argv: Vec<String>) -> Result<ExitCode, Error> {
         }
         "bundle" => {
             let p = parse(rest, false)?;
-            let entry = PathBuf::from(one_positional(&p, "entry")?);
-            let output = p.output.ok_or_else(|| {
+            let entry = one_positional(&p, "entry")?;
+            let output = p.output.clone().ok_or_else(|| {
                 Error::Usage("bundle needs -o <out.sugar> (or -o - for stdout)".into())
             })?;
-            let artifact = sugarbun::bundle_with(&entry, &mut |d| eprintln!("{d}"))?;
+            let report = &mut |d: &sugarbun::Diagnostic| eprintln!("{d}");
+            let opts = sugarbun::BundleOptions {
+                toolkit: p.toolkit,
+                modules: p.module_sources()?,
+            };
+            let artifact = if entry == "-" {
+                let name = p.name.as_deref().unwrap_or("toolkit.ts");
+                sugarbun::bundle_source(&read_stdin()?, name, &opts, report)?
+            } else {
+                sugarbun::bundle_as(&PathBuf::from(entry), &opts, report)?
+            };
             let bytes = artifact.to_bytes();
             if output == "-" {
                 std::io::stdout().write_all(&bytes)?;
@@ -311,6 +446,15 @@ fn real_main(argv: Vec<String>) -> Result<ExitCode, Error> {
                 println!("{}  {output}", artifact.hash);
             }
             Ok(ExitCode::SUCCESS)
+        }
+        "info" => {
+            let mode = sugarbun::supervisor::memory_limit();
+            let info = serde_json::json!({
+                "sugarbun": sugarbun::VERSION,
+                "memory_limit": mode.as_str(),
+                "cgroup": std::env::var(sugarbun::supervisor::CGROUP_ENV).ok(),
+            });
+            print_result(&format!("{info}\n"))
         }
         "check" => {
             let p = parse(rest, false)?;

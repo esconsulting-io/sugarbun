@@ -101,12 +101,17 @@ def test_missing_cli(tool, monkeypatch):
         sugarbun.run(p)
 
 
-def test_no_cgroup_fails_closed(tool, monkeypatch):
+def test_no_cgroup_falls_back_to_the_watchdog(tool, monkeypatch):
     p = tool("t.js", "export default () => 1")
+    hog = tool("hog.js", "export default () => { const k = []; for (;;) k.push(new Array(1 << 16).fill(7)); }")
+    assert sugarbun.info()["memory_limit"] == "cgroup"
     monkeypatch.delenv("SUGARBUN_CGROUP")
-    with pytest.raises(sugarbun.SandboxError) as e:
-        sugarbun.run(p)
-    assert "SUGARBUN_CGROUP" in str(e.value)
+    assert sugarbun.info() == {"sugarbun": sugarbun.__version__, "memory_limit": "watchdog", "cgroup": None}
+    assert sugarbun.run(p).value == 1
+    with pytest.raises(sugarbun.LimitError):
+        sugarbun.run(hog, memory_mb=64, timeout_s=20)
+    with sugarbun.Worker.spawn() as w:
+        assert w.memory_limit == "watchdog"
 
 
 def test_gil_is_released_during_run(tool):
@@ -191,7 +196,7 @@ def test_context_fetch_goes_through_the_parent(https_server):
     ctx = sugarbun.Context(allow_net=[f"localhost:{port}"], allow_private_net=True, ca_certs=[ca])
     code = f"fetch('https://localhost:{port}/json').then(r => r.json())"
     assert ctx.eval(code) == {"items": [1, 2, 3], "ok": True}
-    with pytest.raises(sugarbun.GuestError, match="not in --allow-net"):
+    with pytest.raises(sugarbun.GuestError, match="is not a granted host"):
         sugarbun.Context(ca_certs=[ca]).eval(code)
 
 
@@ -329,7 +334,7 @@ def test_bundle_never_runs_npm(tool, tmp_path):
 def test_max_body_mb_is_passed_and_checked():
     big = "fetch('https://example.com/', { method: 'POST', body: new Uint8Array(1536 * 1024) }).catch(e => e.message)"
     assert "the cap is 1048576" in sugarbun.Context().eval(big)
-    assert "not in --allow-net" in sugarbun.Context(max_body_mb=2).eval(big)
+    assert "is not a granted host" in sugarbun.Context(max_body_mb=2).eval(big)
     with pytest.raises(sugarbun.UsageError) as e:
         sugarbun.Context(max_body_mb=0).eval("1")
     assert "--max-body-mb" in e.value.stderr

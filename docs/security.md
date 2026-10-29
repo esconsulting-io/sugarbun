@@ -96,7 +96,7 @@ The JavaScriptCore watchdog timer is private SPI. The plan does not call it. Tim
 - `cpu.max` is the CPU cap.
 - The parent's timer sends `SIGKILL` to the worker's process group.
 
-`SUGARBUN_CGROUP` has to be a directory the supervisor is allowed to create children in (a delegated cgroup). Isolated runs fail if it is missing or not writable. They do not fall back to an unlimited process. A Python service that wants real caps sets this up once for the workers, and does not put its own pid in that leaf.
+`SUGARBUN_CGROUP` has to be a directory the supervisor is allowed to create children in (a delegated cgroup). When it is set but missing or not writable, runs fail. **Since 2026-10-28 (Luke):** when it is not set at all (ECS Fargate has no cgroup delegation), runs do not fail; the memory cap is the parent's watchdog, which polls the worker's anonymous resident memory every 5 ms and kills its process group past the cap, and one-shot runs get `RLIMIT_CPU`. That cap is coarser than a cgroup (an allocation burst can overshoot between polls) and there is no CPU share limit. JavaScriptCore offers no heap cap, and `RLIMIT_AS` cannot stand in for one because the engine reserves tens of GiB of address space up front. `sugarbun info` reports `cgroup` or `watchdog`. A Python service that wants real caps sets this up once for the workers, and does not put its own pid in that leaf.
 
 ### macOS worker
 
@@ -126,6 +126,8 @@ There is no in-process path. Every call that evaluates guest code runs it in a w
 | `sugarbun.Context.eval(...)` / `AsyncContext.eval(...)` | Worker process | cgroup or rlimit on the worker | Process-group kill | No |
 | C ABI `sugarbun_run` | Worker process | cgroup or rlimit on the worker | Process-group kill | No |
 | C ABI `sugarbun_eval` | Worker process | cgroup or rlimit on the worker | Process-group kill | No |
+| `sugarbun.run(path, export=...)` / C `sugarbun_run_export` | Worker process | cgroup or rlimit on the worker | Process-group kill | No |
+| `sugarbun.Worker.call` / `AsyncWorker.call` / C `sugarbun_worker_call` / `sugarbun serve` | A warm worker process, a fresh global context per call | cgroup on the worker for its whole life (macOS: memory watchdog, no `RLIMIT_CPU`) | Process-group kill of the worker, per call | No |
 
 Preparing a source file (the lockfile check, the confined bundle, both checks) happens in the parent before the fork and is not the guest. `bundle` is not in this table: it does not evaluate the guest. Python calls spawn the CLI shipped in the wheel; the C ABI forks the CLI binary as the worker.
 
@@ -134,6 +136,17 @@ Practical consequences for a Python or C caller:
 - Do not put the caller's pid in a worker cgroup leaf. Run it in a sibling inside the delegated tree (`scripts/setup-cgroup.sh` makes `<root>/host` for that).
 - The GIL is released while a worker runs. sugarbun adds no pool, queue, or concurrency cap. The embedder (AgentFlow) owns concurrency policy, and each concurrent call is one more worker under its own caps.
 - Cancelling an asyncio task, or Ctrl-C on a blocking call, sends SIGTERM to the CLI, which kills the worker's process group and cleans up. `fetch` works in `Context.eval` the same way as in `run`: through the parent, under the same allowlist.
+
+## Warm workers
+
+A warm worker (`sugarbun serve`, `Worker`, `sugarbun_worker_*`) is the same worker process with the same cgroup leaf or rlimits, process group, empty environment, and socketpair, kept for many calls of one bundle. What changes, and what holds:
+
+- **Isolation between calls is a fresh global context, not a fresh process.** Each call creates a new JavaScriptCore context (on Linux, `jsc_context_new` also makes a new virtual machine), installs the host functions and the prelude, evaluates the bundle, and calls one export. Globals, module state, timers, and pending microtasks are gone when the call returns. The test suite checks that. What a fresh context does not undo is a guest that escapes JavaScriptCore into the worker process: that guest can affect the later calls of the same worker. That is why a worker is bound to one bundle by hash once it has loaded one, and why which caller shares a worker is the host's decision. Callers such as AgentFlow can keep one worker per tenant and toolkit.
+- **Grants come only from the caller.** A bundle, its toolkit metadata included, grants nothing; a crafted `.sugar` that lists hosts in its metadata gets none of them. The worker gets grants at load, and each call may replace any of them (a missing override keeps the load-time grant; `allow_net: []` means none); environment values are read when the call starts. Every fetch thread of a call is stopped and joined before the call returns, and request ids keep increasing across calls, so a late answer to an earlier call's request can never settle a request of a later one.
+- **Failures kill the process.** A call past its deadline, an OOM kill, a crash, a frame over the cap or malformed, a reused fetch id, or an internal error kills the worker's process group and reaps it; the next call fails with "the worker is gone". A guest exception, a non-JSON result, or a result over the stdout cap fails only that call.
+- **Host calls.** `sugarbun.hostCall(name, payload)` is a frame to the parent, answered only by the embedder's handler for that call. SugarBun gives the names no meaning and holds no credentials. Payloads and answers are JSON, capped at the body cap; at most 8 wait at once; the call's deadline covers them, and an answer after it is dropped.
+- **Output.** The guest's console output is captured inside the worker per call (head and tail, capped by `max_stderr_bytes`) and returned with the result frame. Neither it nor the result goes to the worker's stdout, and `sugarbun serve` writes only protocol lines on its stdout.
+- **Lifetime.** The worker exits as soon as its channel closes, and on Linux `PR_SET_PDEATHSIG` is armed from a thread that lives as long as the worker, so the worker dies with the process that owns it even when the thread that called `spawn` has exited.
 
 ## Residual risk, stated plainly
 

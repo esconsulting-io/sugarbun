@@ -1366,10 +1366,43 @@
 
   // ---------------------------------------------------------------- sugarbun
 
+  // Host calls: a named request with a JSON payload, answered by the
+  // embedder's callback. What the names mean is the embedder's business.
+  const hostPending = new Map();
+  function hostCall(name, payload = null) {
+    const json = JSON.stringify(payload === undefined ? null : payload);
+    if (json === undefined) return Promise.reject(new TypeError("the host call payload has no JSON form"));
+    let id;
+    try {
+      id = H.hostSend(String(name), json);
+    } catch (e) {
+      return Promise.reject(e);
+    }
+    return new Promise((resolve, reject) => hostPending.set(id, { resolve, reject }));
+  }
+  function settleHost(id, ok, text) {
+    const p = hostPending.get(id);
+    if (!p) return;
+    hostPending.delete(id);
+    if (!ok) {
+      p.reject(new Error(text));
+      return;
+    }
+    let value;
+    try {
+      value = JSON.parse(text);
+    } catch (e) {
+      p.reject(new TypeError("the host answered with invalid JSON"));
+      return;
+    }
+    p.resolve(value);
+  }
+
   const sugarbun = Object.freeze({
     env: Object.freeze({ get: (name) => H.envGet(String(name)) }),
     readText: (path) => H.readText(String(path)),
     readBytes: (path) => H.readBytes(String(path)),
+    hostCall,
   });
   define(G, "sugarbun", sugarbun);
 
@@ -1377,7 +1410,7 @@
 
   function encodeResult(v) {
     const t = typeof v;
-    if (v === undefined) throw new TypeError("the tool returned undefined, which is not JSON");
+    if (v === undefined) return "null";
     if (t === "function" || t === "bigint" || t === "symbol") {
       throw new TypeError(`the tool returned a ${t}, which is not JSON`);
     }
@@ -1400,14 +1433,28 @@
   }
 
   return {
-    start(argsJson) {
+    // Without `exportName`, call the default export with the one --args
+    // value. With it, `argsJson` is {"names": [...], "args": {...}}: named
+    // arguments go to positional parameters by name, and an omitted one is
+    // undefined so its default applies.
+    start(argsJson, exportName) {
       const entry = G.__sugarbun_entry;
       delete G.__sugarbun_entry;
       report((async () => {
         const mod = await entry;
-        const fn = mod && mod.default;
-        if (typeof fn !== "function") throw new TypeError("the module's default export is not a function");
-        return argsJson === undefined ? await fn() : await fn(JSON.parse(argsJson));
+        if (exportName === undefined) {
+          const fn = mod && mod.default;
+          if (typeof fn !== "function") throw new TypeError("the module's default export is not a function");
+          return argsJson === undefined ? await fn() : await fn(JSON.parse(argsJson));
+        }
+        const has = (o, k) => o !== null && typeof o === "object" && Object.prototype.hasOwnProperty.call(o, k);
+        const fn = has(mod, exportName) ? mod[exportName] : undefined;
+        if (typeof fn !== "function") {
+          throw new TypeError(`the module has no exported function ${JSON.stringify(exportName)}`);
+        }
+        const call = JSON.parse(argsJson);
+        const named = call.args || {};
+        return await fn(...call.names.map((n) => (has(named, n) ? named[n] : undefined)));
       })());
     },
     finishEval(value) {
@@ -1417,6 +1464,7 @@
       H.fail(...errorParts(e));
     },
     settleFetch,
+    settleHost,
     fireTimer,
   };
 })
