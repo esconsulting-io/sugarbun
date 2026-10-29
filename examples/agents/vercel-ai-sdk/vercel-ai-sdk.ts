@@ -1,9 +1,10 @@
 // A sugarbun tool that drives the Vercel AI SDK (`ai` v6) against OpenRouter.
-// sugarbun does not install packages: run `npm ci` in examples/agents first.
+// sugarbun does not install packages: run `npm ci` in this directory first, or
+// use run.sh, which does it and runs the tool.
 //
-//   (cd examples/agents && npm ci --ignore-scripts)
+//   (cd examples/agents/vercel-ai-sdk && npm ci --ignore-scripts)
 //   sugarbun run --allow-net=openrouter.ai --allow-env=OPENROUTER_API_TOKEN \
-//     examples/agents/vercel-ai-sdk.ts --args='{"mode":"text"}'
+//     examples/agents/vercel-ai-sdk/vercel-ai-sdk.ts --args='{"mode":"text"}'
 //
 // Modes: "text" (generateText with a tool call, the default), "object"
 // (generateObject with a zod schema), and "stream" (streamText).

@@ -1,5 +1,5 @@
 {
-  "name": "sugarbun-example-agents",
+  "name": "sugarbun-example-vercel-ai-sdk",
   "private": true,
   "type": "module",
   "dependencies": {
