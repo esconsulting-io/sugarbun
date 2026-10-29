@@ -26,7 +26,7 @@ use std::time::Duration;
 use sugarbun::{Error, Grants, Limits, RunConfig, StderrMode};
 
 /// Bumped on any incompatible change to the structs or functions below.
-pub const SUGARBUN_ABI_VERSION: u32 = 4;
+pub const SUGARBUN_ABI_VERSION: u32 = 5;
 
 pub const SUGARBUN_OK: i32 = 0;
 /// The guest threw, returned a non-JSON value, or never settled.
@@ -59,6 +59,12 @@ pub struct sugarbun_config {
     /// PEM files of extra CA certificates for fetch, added to the Mozilla roots.
     pub ca_cert_paths: *const *const c_char,
     pub ca_cert_count: usize,
+    /// Granted host names that may resolve to loopback, private, and
+    /// metadata addresses while `allow_private_net` is false; every other
+    /// granted host stays public-only. Each name also needs a `net_hosts`
+    /// entry. IP literals are refused.
+    pub private_hosts: *const *const c_char,
+    pub private_host_count: usize,
 }
 
 /// Caps for `sugarbun_run` and `sugarbun_eval`. Zero means the default
@@ -195,6 +201,9 @@ unsafe fn grants_from(config: *const sugarbun_config) -> Result<Grants, (i32, St
     }
     for p in unsafe { list(c.ca_cert_paths, c.ca_cert_count) }.map_err(inv)? {
         g.add_ca_cert(p).map_err(usage)?;
+    }
+    for h in unsafe { list(c.private_hosts, c.private_host_count) }.map_err(inv)? {
+        g.add_private_host(h).map_err(usage)?;
     }
     g.allow_private_net = c.allow_private_net;
     Ok(g)

@@ -81,6 +81,8 @@ fn no_fetch_thread_outlives_the_run() {
         allow_private_net: true,
         ca_cert_paths: ptr::null(),
         ca_cert_count: 0,
+        private_hosts: ptr::null(),
+        private_host_count: 0,
     };
     let worker = CString::new(cli.to_str().unwrap()).unwrap();
     let limits = sugarbun_limits {
