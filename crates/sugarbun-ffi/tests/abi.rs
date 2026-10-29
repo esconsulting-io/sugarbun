@@ -78,6 +78,8 @@ fn empty_config() -> sugarbun_config {
         allow_private_net: false,
         ca_cert_paths: ptr::null(),
         ca_cert_count: 0,
+        private_hosts: ptr::null(),
+        private_host_count: 0,
     }
 }
 
@@ -255,6 +257,27 @@ fn bad_arguments_are_errors_not_crashes() {
         SUGARBUN_ERR_USAGE
     );
     take(err);
+    let literal = CString::new("10.0.0.1").unwrap();
+    let private = [literal.as_ptr()];
+    let cfg = sugarbun_config {
+        private_hosts: private.as_ptr(),
+        private_host_count: 1,
+        ..empty_config()
+    };
+    assert_eq!(
+        unsafe {
+            sugarbun_run(
+                p.as_ptr(),
+                &cfg,
+                ptr::null(),
+                ptr::null(),
+                &mut json,
+                &mut err,
+            )
+        },
+        SUGARBUN_ERR_USAGE
+    );
+    assert!(take(err).contains("IP literals"));
 }
 
 #[test]
@@ -425,7 +448,7 @@ fn c_program_links_against_the_header() {
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
-    assert_eq!(String::from_utf8_lossy(&out.stdout), "abi 4\n42\nerr 1\n");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "abi 5\n42\nerr 1\n");
 }
 
 #[test]

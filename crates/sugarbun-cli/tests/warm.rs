@@ -487,6 +487,37 @@ fn private_hosts_are_reachable_only_when_the_caller_allows_them() {
 }
 
 #[test]
+fn private_access_is_granted_per_host_not_per_call() {
+    let srv = tls_server();
+    let t = kit();
+    let mut s = Serve::start(&t.path(), &[]);
+    let host = format!("localhost:{}", srv.port);
+    let ca = srv.ca_file.to_str().unwrap();
+    let r =
+        s.send(json!({"op": "load", "path": "kit.sugar", "allow_net": [host], "ca_certs": [ca]}));
+    assert_eq!(r["ok"], true, "{r}");
+    // Another listed name does not open this one.
+    let r = s.send(
+        json!({"op": "call", "export": "probe", "args": {"host": host},
+        "allow_private_hosts": ["printer.local"]}),
+    );
+    assert!(r["value"].as_str().unwrap().contains("loopback"), "{r}");
+    // The listed name, and only it, may resolve to a private address.
+    let r = s.send(
+        json!({"op": "call", "export": "probe", "args": {"host": host},
+        "allow_private_hosts": ["LOCALHOST."]}),
+    );
+    assert_eq!(r["value"], "fetched", "{r}");
+    // An IP literal is not a name.
+    let r = s.send(
+        json!({"op": "call", "export": "probe", "args": {"host": host},
+        "allow_private_hosts": ["127.0.0.1"]}),
+    );
+    assert_eq!(r["ok"], false, "{r}");
+    assert!(r["error"].as_str().unwrap().contains("IP literals"), "{r}");
+}
+
+#[test]
 fn grants_are_per_call() {
     let t = kit();
     let mut s = loaded(&t, &[]);

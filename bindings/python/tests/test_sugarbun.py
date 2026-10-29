@@ -207,6 +207,20 @@ def test_run_with_ca_certs(tool, https_server):
     assert r.value == 200
 
 
+def test_private_access_is_per_host_on_run_and_context(tool, https_server):
+    port, ca = https_server
+    host = f"localhost:{port}"
+    code = f"fetch('https://{host}/json').then(r => r.status)"
+    assert sugarbun.Context(allow_net=[host], allow_private_hosts=["localhost"], ca_certs=[ca]).eval(code) == 200
+    with pytest.raises(sugarbun.GuestError, match="loopback"):
+        sugarbun.Context(allow_net=[host], allow_private_hosts=["printer.local"], ca_certs=[ca]).eval(code)
+    p = tool("t.ts", "export default async (a: { u: string }) => (await fetch(a.u)).status;")
+    r = sugarbun.run(p, args={"u": f"https://{host}/json"}, allow_net=[host], allow_private_hosts=["LOCALHOST."], ca_certs=[ca])
+    assert r.value == 200
+    with pytest.raises(sugarbun.UsageError, match="IP literals"):
+        sugarbun.run(p, allow_net=[host], allow_private_hosts=["127.0.0.1"])
+
+
 def test_async_run_and_eval(tool):
     p = tool("t.ts", "export default async (a: { n: number }) => a.n + 1;")
 

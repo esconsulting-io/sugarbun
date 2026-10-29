@@ -253,3 +253,14 @@ def test_cancelling_an_async_call_kills_the_worker(kit):
     w = asyncio.run(main())
     assert not w.alive
     assert gone_within(w.pid, 3)
+
+
+def test_private_hosts_are_a_per_host_grant_on_load_and_call(kit):
+    assert sugarbun._grants(None, None, None, None, None, ["printer.local"]) == {
+        "allow_private_hosts": ["printer.local"]
+    }
+    assert sugarbun._grants(None, None, None, None, None) == {}
+    with sugarbun.Worker.spawn() as w:
+        w.load(kit, allow_private_hosts=["printer.local"])
+        with pytest.raises(sugarbun.UsageError, match="IP literals"):
+            w.call("count", {}, allow_private_hosts=["10.0.0.1"])

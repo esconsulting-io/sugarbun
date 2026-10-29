@@ -14,7 +14,7 @@
 /**
  * Bumped on any incompatible change to the structs or functions below.
  */
-#define SUGARBUN_ABI_VERSION 4
+#define SUGARBUN_ABI_VERSION 5
 
 #define SUGARBUN_OK 0
 
@@ -91,6 +91,14 @@ typedef struct {
    */
   const char *const *ca_cert_paths;
   size_t ca_cert_count;
+  /**
+   * Granted host names that may resolve to loopback, private, and
+   * metadata addresses while `allow_private_net` is false; every other
+   * granted host stays public-only. Each name also needs a `net_hosts`
+   * entry. IP literals are refused.
+   */
+  const char *const *private_hosts;
+  size_t private_host_count;
 } sugarbun_config;
 
 /**

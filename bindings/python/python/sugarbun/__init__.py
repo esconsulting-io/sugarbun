@@ -255,10 +255,12 @@ class _Options:
     max_stdout_bytes: int = DEFAULT_MAX_STDOUT
     max_stderr_bytes: int = DEFAULT_MAX_STDERR
     max_body_mb: int = 1
+    allow_private_hosts: list = field(default_factory=list)
 
     @staticmethod
     def make(allow_net, allow_env, allow_read, allow_private_net, ca_certs, timeout_s, memory_mb, cpu, cli,
-             max_stdout_bytes=DEFAULT_MAX_STDOUT, max_stderr_bytes=DEFAULT_MAX_STDERR, max_body_mb=1):
+             max_stdout_bytes=DEFAULT_MAX_STDOUT, max_stderr_bytes=DEFAULT_MAX_STDERR, max_body_mb=1,
+             allow_private_hosts=None):
         for name, v in (("max_stdout_bytes", max_stdout_bytes), ("max_stderr_bytes", max_stderr_bytes)):
             if int(v) < 16:
                 raise ValueError(f"{name} must be at least 16")
@@ -275,6 +277,7 @@ class _Options:
             int(max_stdout_bytes),
             int(max_stderr_bytes),
             int(max_body_mb),
+            _list("allow_private_hosts", allow_private_hosts),
         )
 
     def argv(self, command: str, target: str, args: Any = None, export: Optional[str] = None) -> tuple[str, list[str]]:
@@ -282,7 +285,7 @@ class _Options:
         argv = _sugarbun.argv(
             command, target, self.allow_net, self.allow_env, self.allow_read, self.allow_private_net,
             self.ca_certs, args_json, self.timeout_s, self.memory_mb, self.cpu,
-            self.max_stdout_bytes, self.max_stderr_bytes, self.max_body_mb, export,
+            self.max_stdout_bytes, self.max_stderr_bytes, self.max_body_mb, export, self.allow_private_hosts,
         )
         return _cli(self.cli), argv
 
@@ -354,9 +357,9 @@ async def _spawn_async(cli: str, argv: list[str], max_stdout: int = DEFAULT_MAX_
 
 def _options(allow_net=None, allow_env=None, allow_read=None, allow_private_net=False, ca_certs=None,
              timeout_s=30, memory_mb=128, cpu=1, cli=None, max_stdout_bytes=DEFAULT_MAX_STDOUT,
-             max_stderr_bytes=DEFAULT_MAX_STDERR, max_body_mb=1) -> _Options:
+             max_stderr_bytes=DEFAULT_MAX_STDERR, max_body_mb=1, allow_private_hosts=None) -> _Options:
     return _Options.make(allow_net, allow_env, allow_read, allow_private_net, ca_certs, timeout_s, memory_mb, cpu, cli,
-                         max_stdout_bytes, max_stderr_bytes, max_body_mb)
+                         max_stdout_bytes, max_stderr_bytes, max_body_mb, allow_private_hosts)
 
 
 def run(
@@ -377,6 +380,7 @@ def run(
     max_body_mb: int = 1,
     export: Optional[str] = None,
     modules: Optional[dict] = None,
+    allow_private_hosts: Optional[Iterable[str]] = None,
 ) -> RunResult:
     """Run a source file or a ``.sugar`` file in the sandbox and return its JSON result.
 
@@ -388,11 +392,13 @@ def run(
     nothing in the toolkit adds to them. ``modules`` maps virtual module
     names to source for a source toolkit. ``ca_certs`` are PEM
     files added to the built-in Mozilla roots for ``fetch``. ``max_body_mb``
-    caps each ``fetch`` request and response body (1 to 1024 MiB). Raises a
+    caps each ``fetch`` request and response body (1 to 1024 MiB).
+    ``allow_private_hosts`` names the granted hosts that may resolve to
+    private addresses; every other granted host stays public-only. Raises a
     :class:`SugarbunError` subclass on failure. Ctrl-C kills the run.
     """
     o = _options(allow_net, allow_env, allow_read, allow_private_net, ca_certs, timeout_s, memory_mb, cpu, cli,
-                 max_stdout_bytes, max_stderr_bytes, max_body_mb)
+                 max_stdout_bytes, max_stderr_bytes, max_body_mb, allow_private_hosts)
     cli_path, argv = o.argv("run", os.fspath(path), args, export)
     with _module_flags(modules) as flags:
         return o.spawn(cli_path, argv + flags)
@@ -416,10 +422,11 @@ async def run_async(
     max_body_mb: int = 1,
     export: Optional[str] = None,
     modules: Optional[dict] = None,
+    allow_private_hosts: Optional[Iterable[str]] = None,
 ) -> RunResult:
     """Async :func:`run`. Cancelling the task kills the worker's process group."""
     o = _options(allow_net, allow_env, allow_read, allow_private_net, ca_certs, timeout_s, memory_mb, cpu, cli,
-                 max_stdout_bytes, max_stderr_bytes, max_body_mb)
+                 max_stdout_bytes, max_stderr_bytes, max_body_mb, allow_private_hosts)
     cli_path, argv = o.argv("run", os.fspath(path), args, export)
     with _module_flags(modules) as flags:
         return await o.spawn_async(cli_path, argv + flags)
@@ -563,9 +570,10 @@ class Context:
         max_stdout_bytes: int = DEFAULT_MAX_STDOUT,
         max_stderr_bytes: int = DEFAULT_MAX_STDERR,
         max_body_mb: int = 1,
+        allow_private_hosts: Optional[Iterable[str]] = None,
     ):
         self._o = _options(allow_net, allow_env, allow_read, allow_private_net, ca_certs, timeout_s, memory_mb, cpu, cli,
-                           max_stdout_bytes, max_stderr_bytes, max_body_mb)
+                           max_stdout_bytes, max_stderr_bytes, max_body_mb, allow_private_hosts)
 
     def eval(self, code: str) -> Any:
         """The JSON value of one expression (awaited if it is a promise)."""
@@ -609,13 +617,14 @@ def _serve_argv(memory_mb, cpu, max_stdout_bytes, max_stderr_bytes, max_body_mb)
             f"--max-body-mb={int(max_body_mb)}"]
 
 
-def _grants(allow_net, allow_env, allow_read, allow_private_net, ca_certs) -> dict:
+def _grants(allow_net, allow_env, allow_read, allow_private_net, ca_certs, allow_private_hosts=None) -> dict:
     """Grant keys for a serve request. ``None`` leaves a key out: at load
     that grants nothing, on a call it keeps the load-time grant. ``[]``
-    grants nothing explicitly."""
+    grants nothing explicitly. ``allow_private_hosts`` names the granted
+    hosts that may resolve to private addresses; the others stay public-only."""
     g = {}
     for key, v in (("allow_net", allow_net), ("allow_env", allow_env), ("allow_read", allow_read),
-                   ("ca_certs", ca_certs)):
+                   ("allow_private_hosts", allow_private_hosts), ("ca_certs", ca_certs)):
         if v is not None:
             g[key] = _list(key, v)
     if allow_private_net is not None:
@@ -766,34 +775,37 @@ class Worker(_Answers):
     def load(self, bundle: Union[PathLike, Artifact, bytes], *, allow_net: Optional[Iterable[str]] = None,
              allow_env: Optional[Iterable[str]] = None, allow_read: Optional[Iterable[PathLike]] = None,
              allow_private_net: Optional[bool] = None, ca_certs: Optional[Iterable[PathLike]] = None,
+             allow_private_hosts: Optional[Iterable[str]] = None,
              modules: Optional[dict] = None) -> str:
         """Bind to a toolkit: a path (source or toolkit ``.sugar``), an
         :class:`Artifact`, or ``.sugar`` bytes, with the grants every call
         gets. ``modules`` maps virtual module names to source when bundling a
         source path. Returns the bundle hash. Loading the bound bundle again
         replaces the grants."""
-        g = _grants(allow_net, allow_env, allow_read, allow_private_net, ca_certs)
+        g = _grants(allow_net, allow_env, allow_read, allow_private_net, ca_certs, allow_private_hosts)
         return self._loaded(self._ask(_load_request(bundle, g, modules)))
 
     def load_source(self, source: str, *, name: str = "toolkit.ts", allow_net: Optional[Iterable[str]] = None,
                     allow_env: Optional[Iterable[str]] = None, allow_read: Optional[Iterable[PathLike]] = None,
                     allow_private_net: Optional[bool] = None, ca_certs: Optional[Iterable[PathLike]] = None,
+                    allow_private_hosts: Optional[Iterable[str]] = None,
                     modules: Optional[dict] = None) -> str:
         """Bundle source text as a toolkit (no ``node_modules``) and bind to it."""
         req = {"op": "load", "source": source, "name": name}
         if modules:
             req["modules"] = dict(modules)
-        req.update(_grants(allow_net, allow_env, allow_read, allow_private_net, ca_certs))
+        req.update(_grants(allow_net, allow_env, allow_read, allow_private_net, ca_certs, allow_private_hosts))
         return self._loaded(self._ask(req))
 
     def call(self, export: str, args: Optional[dict] = None, *, allow_net: Optional[Iterable[str]] = None,
              allow_env: Optional[Iterable[str]] = None, allow_read: Optional[Iterable[PathLike]] = None,
              allow_private_net: Optional[bool] = None, ca_certs: Optional[Iterable[PathLike]] = None,
+             allow_private_hosts: Optional[Iterable[str]] = None,
              timeout_s: float = 30, host_call: Optional[Callable[[str, Any], Any]] = None) -> CallResult:
         """Call one export with named ``args``. ``host_call(name, payload)``
         answers the guest's host calls; it runs while the call's timeout
         keeps counting."""
-        g = _grants(allow_net, allow_env, allow_read, allow_private_net, ca_certs)
+        g = _grants(allow_net, allow_env, allow_read, allow_private_net, ca_certs, allow_private_hosts)
         return self._called(self._ask(_call_request(export, args, g, timeout_s), host_call))
 
     def _kill(self) -> None:
@@ -898,25 +910,28 @@ class AsyncWorker(_Answers):
     async def load(self, bundle: Union[PathLike, Artifact, bytes], *, allow_net: Optional[Iterable[str]] = None,
                    allow_env: Optional[Iterable[str]] = None, allow_read: Optional[Iterable[PathLike]] = None,
                    allow_private_net: Optional[bool] = None, ca_certs: Optional[Iterable[PathLike]] = None,
+                   allow_private_hosts: Optional[Iterable[str]] = None,
                    modules: Optional[dict] = None) -> str:
-        g = _grants(allow_net, allow_env, allow_read, allow_private_net, ca_certs)
+        g = _grants(allow_net, allow_env, allow_read, allow_private_net, ca_certs, allow_private_hosts)
         return self._loaded(await self._ask(_load_request(bundle, g, modules)))
 
     async def load_source(self, source: str, *, name: str = "toolkit.ts", allow_net: Optional[Iterable[str]] = None,
                           allow_env: Optional[Iterable[str]] = None, allow_read: Optional[Iterable[PathLike]] = None,
                           allow_private_net: Optional[bool] = None, ca_certs: Optional[Iterable[PathLike]] = None,
+                          allow_private_hosts: Optional[Iterable[str]] = None,
                           modules: Optional[dict] = None) -> str:
         req = {"op": "load", "source": source, "name": name}
         if modules:
             req["modules"] = dict(modules)
-        req.update(_grants(allow_net, allow_env, allow_read, allow_private_net, ca_certs))
+        req.update(_grants(allow_net, allow_env, allow_read, allow_private_net, ca_certs, allow_private_hosts))
         return self._loaded(await self._ask(req))
 
     async def call(self, export: str, args: Optional[dict] = None, *, allow_net: Optional[Iterable[str]] = None,
                    allow_env: Optional[Iterable[str]] = None, allow_read: Optional[Iterable[PathLike]] = None,
                    allow_private_net: Optional[bool] = None, ca_certs: Optional[Iterable[PathLike]] = None,
+                   allow_private_hosts: Optional[Iterable[str]] = None,
                    timeout_s: float = 30, host_call=None) -> CallResult:
-        g = _grants(allow_net, allow_env, allow_read, allow_private_net, ca_certs)
+        g = _grants(allow_net, allow_env, allow_read, allow_private_net, ca_certs, allow_private_hosts)
         return self._called(await self._ask(_call_request(export, args, g, timeout_s), host_call))
 
     async def _kill(self) -> None:

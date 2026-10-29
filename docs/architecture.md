@@ -220,7 +220,7 @@ One worker, one script. Parallel tools are parallel processes.
 
 ### `sugarbun-ffi`
 
-A C header for `bundle`, `run`, and `eval`. The real header is `crates/sugarbun-ffi/include/sugarbun.h` (ABI version 3). Original sketch:
+A C header for `bundle`, `run`, and `eval`. The real header is `crates/sugarbun-ffi/include/sugarbun.h` (ABI version 5). Original sketch:
 
 ```c
 typedef struct sugarbun_engine sugarbun_engine;
