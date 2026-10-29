@@ -448,7 +448,7 @@ fn c_program_links_against_the_header() {
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
-    assert_eq!(String::from_utf8_lossy(&out.stdout), "abi 4\n42\nerr 1\n");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "abi 5\n42\nerr 1\n");
 }
 
 #[test]
