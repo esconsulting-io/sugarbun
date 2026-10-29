@@ -1,0 +1,463 @@
+name: release
+
+# Builds the Linux wheels, the sdist, and the Linux CLI tarballs, smoke-tests
+# them, and on a version tag publishes them to a GitHub Release (and to PyPI
+# once vars.PYPI_PUBLISH is 'true'). docs/releasing.md is the runbook.
+#
+#   push of a v* tag                   -> build, test, GitHub Release, PyPI if enabled
+#   workflow_dispatch, dry_run = true  -> build and test, artifacts only
+#   workflow_dispatch on a tag ref,
+#     dry_run = false                  -> same as a tag push
+#   pull_request touching the pipeline -> dry run
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Dry run: build and upload workflow artifacts only (no GitHub Release, no PyPI)'
+        type: boolean
+        default: true
+  pull_request:
+    paths:
+      - .github/workflows/release.yml
+      - scripts/build-wheel.sh
+      - scripts/package-cli.sh
+      - scripts/macos-entitlements.plist
+      - bindings/python/pyproject.toml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  # The CLI links the distro libjavascriptcoregtk-6.0 and is built on Ubuntu
+  # 24.04 (glibc 2.39), so that is the honest manylinux floor. The build fails
+  # if either the CLI or the extension needs a newer glibc symbol.
+  MANYLINUX: manylinux_2_39
+  GLIBC_CEILING: '2.39'
+  MATURIN_VERSION: '1.15.0'
+
+jobs:
+  plan:
+    name: Plan (version, mode, optional jobs)
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.plan.outputs.version }}
+      tag: ${{ steps.plan.outputs.tag }}
+      dry_run: ${{ steps.plan.outputs.dry_run }}
+      prerelease: ${{ steps.plan.outputs.prerelease }}
+      macos_signing: ${{ steps.plan.outputs.macos_signing }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: plan
+        name: Decide what this run does
+        env:
+          EVENT: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+          APPLE_CERTIFICATE_P12: ${{ secrets.APPLE_CERTIFICATE_P12 }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+        run: |
+          cargo_version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')
+          py_version=$(python3 -c 'import tomllib; print(tomllib.load(open("bindings/python/pyproject.toml", "rb"))["project"]["version"])')
+          if [[ "$cargo_version" != "$py_version" ]]; then
+            echo "::error::Cargo.toml workspace version $cargo_version != bindings/python/pyproject.toml version $py_version"
+            exit 1
+          fi
+          version="$cargo_version"
+
+          case "$EVENT" in
+            push) dry_run=false ;;
+            workflow_dispatch) dry_run="$INPUT_DRY_RUN" ;;
+            *) dry_run=true ;;
+          esac
+
+          tag=""
+          if [[ "$dry_run" == "false" ]]; then
+            if [[ "$REF_TYPE" != "tag" ]]; then
+              echo "::error::a real release must run on a tag ref (got $REF_TYPE $REF_NAME); pick the tag in 'Use workflow from', or set dry_run"
+              exit 1
+            fi
+            tag="$REF_NAME"
+            if [[ "$tag" != "v$version" ]]; then
+              echo "::error::tag $tag does not match the version in Cargo.toml and pyproject.toml (v$version); bump both, commit, then tag"
+              exit 1
+            fi
+          fi
+
+          prerelease=false
+          [[ "$version" == *-* ]] && prerelease=true
+
+          macos_signing=false
+          if [[ -n "$APPLE_CERTIFICATE_P12" && -n "$APPLE_CERTIFICATE_PASSWORD" && -n "$APPLE_TEAM_ID" \
+                && -n "$APPLE_ID" && -n "$APPLE_APP_SPECIFIC_PASSWORD" ]]; then
+            macos_signing=true
+          fi
+
+          {
+            echo "version=$version"
+            echo "tag=$tag"
+            echo "dry_run=$dry_run"
+            echo "prerelease=$prerelease"
+            echo "macos_signing=$macos_signing"
+          } >> "$GITHUB_OUTPUT"
+          {
+            echo "### Release plan"
+            echo "| | |"
+            echo "|---|---|"
+            echo "| version | \`$version\` |"
+            echo "| tag | \`${tag:-none}\` |"
+            echo "| dry run | $dry_run |"
+            echo "| macOS signed CLI | $macos_signing (needs all five APPLE_* secrets) |"
+            echo "| PyPI | ${{ vars.PYPI_PUBLISH == 'true' && 'enabled (vars.PYPI_PUBLISH)' || 'disabled (vars.PYPI_PUBLISH is not true)' }} |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  linux:
+    name: Linux ${{ matrix.arch }} (wheel + CLI)
+    needs: plan
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    env:
+      VERSION: ${{ needs.plan.outputs.version }}
+      TARGET: ${{ matrix.arch }}-unknown-linux-gnu
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install libjavascriptcoregtk-6.0
+        run: sudo apt-get update && sudo apt-get install -y libjavascriptcoregtk-6.0-dev python3-venv
+      - name: Toolchain
+        run: rustup show
+      - name: Install maturin
+        run: |
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install -q "maturin==$MATURIN_VERSION"
+          echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
+      - name: Build the wheel with the CLI inside (scripts/build-wheel.sh)
+        run: scripts/build-wheel.sh --compatibility "$MANYLINUX" --out "$GITHUB_WORKSPACE/dist"
+      - name: Check the glibc ceiling and the JavaScriptCore link
+        run: |
+          cli=target/release/sugarbun
+          ext=target/release/lib_sugarbun.so
+          ldd "$cli" | grep -q 'libjavascriptcoregtk-6.0.so.1' || { echo "::error::$cli does not link libjavascriptcoregtk-6.0.so.1"; exit 1; }
+          for f in "$cli" "$ext"; do
+            max=$(objdump -T "$f" | grep -o 'GLIBC_[0-9][0-9.]*' | sed 's/GLIBC_//' | sort -uV | tail -1)
+            echo "$f needs glibc $max"
+            if [[ "$(printf '%s\n%s\n' "$max" "$GLIBC_CEILING" | sort -V | tail -1)" != "$GLIBC_CEILING" ]]; then
+              echo "::error::$f needs glibc $max, above the $MANYLINUX tag"
+              exit 1
+            fi
+          done
+          wheel=$(ls dist/*.whl)
+          [[ "$wheel" == *"-cp39-abi3-${MANYLINUX}_${{ matrix.arch }}.whl" ]] || { echo "::error::unexpected wheel name $wheel"; exit 1; }
+          unzip -l "$wheel" | grep -q 'sugarbun/_bin/sugarbun$' || { echo "::error::$wheel does not carry the CLI"; exit 1; }
+      - name: Package the CLI tarball
+        run: |
+          scripts/package-cli.sh target/release/sugarbun "$VERSION" "$TARGET" dist
+          (cd dist && for w in *.whl; do sha256sum "$w" > "$w.sha256"; done)
+          ls -l dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-${{ matrix.arch }}
+          path: dist/*
+          if-no-files-found: error
+
+  sdist:
+    name: sdist
+    needs: plan
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain
+        run: rustup show
+      - name: Build the sdist
+        run: |
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install -q "maturin==$MATURIN_VERSION"
+          (cd bindings/python && "$RUNNER_TEMP/venv/bin/maturin" sdist --out "$GITHUB_WORKSPACE/dist")
+      - name: Build a wheel from the sdist (outside the repo, pinned toolchain)
+        run: |
+          toolchain=$(python3 -c 'import tomllib; print(tomllib.load(open("rust-toolchain.toml","rb"))["toolchain"]["channel"])')
+          cd "$RUNNER_TEMP"
+          RUSTUP_TOOLCHAIN="$toolchain" "$RUNNER_TEMP/venv/bin/pip" wheel -q --no-deps -w from-sdist "$GITHUB_WORKSPACE"/dist/*.tar.gz
+          ls -l from-sdist
+          (cd "$GITHUB_WORKSPACE/dist" && for s in *.tar.gz; do sha256sum "$s" > "$s.sha256"; done)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sdist
+          path: dist/*
+          if-no-files-found: error
+
+  smoke:
+    name: Smoke ${{ matrix.arch }} on ${{ matrix.os }}
+    needs: [plan, linux]
+    runs-on: ${{ matrix.runner }}
+    container: ${{ matrix.container }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: x86_64, runner: ubuntu-24.04, os: Ubuntu 24.04, container: '' }
+          - { arch: aarch64, runner: ubuntu-24.04-arm, os: Ubuntu 24.04, container: '' }
+          - { arch: x86_64, runner: ubuntu-24.04, os: Debian 13, container: 'debian:trixie' }
+          - { arch: aarch64, runner: ubuntu-24.04-arm, os: Debian 13, container: 'debian:trixie' }
+    env:
+      VERSION: ${{ needs.plan.outputs.version }}
+      TARGET: ${{ matrix.arch }}-unknown-linux-gnu
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: scripts
+      - name: Install the runtime library only (no -dev package, no Rust)
+        run: |
+          sudo=""; [[ "$(id -u)" == 0 ]] || sudo=sudo
+          $sudo apt-get update
+          $sudo apt-get install -y --no-install-recommends libjavascriptcoregtk-6.0-1 python3 python3-venv
+        shell: bash
+      - uses: actions/download-artifact@v4
+        with:
+          name: linux-${{ matrix.arch }}
+          path: dist
+      - name: Verify checksums
+        working-directory: dist
+        shell: bash
+        run: sha256sum -c ./*.sha256
+      - name: CLI from the tarball
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/cli" "$RUNNER_TEMP/tool"
+          tar -C "$RUNNER_TEMP/cli" -xzf "dist/sugarbun-$VERSION-$TARGET.tar.gz"
+          cli="$RUNNER_TEMP/cli/sugarbun-$VERSION-$TARGET/sugarbun"
+          printf 'export default function () {\n  return "hello from sugarbun";\n}\n' > "$RUNNER_TEMP/tool/hello.ts"
+          "$cli" --version
+          "$cli" info
+          out=$("$cli" run "$RUNNER_TEMP/tool/hello.ts")
+          echo "run (no cgroup): $out"
+          [[ "$out" == '"hello from sugarbun"' ]]
+          echo "CLI=$cli" >> "$GITHUB_ENV"
+      - name: CLI in a delegated cgroup
+        if: matrix.container == ''
+        run: |
+          scripts/setup-cgroup.sh -- "$CLI" info | tee "$RUNNER_TEMP/info.json"
+          grep -q '"memory_limit":"cgroup"' "$RUNNER_TEMP/info.json"
+          out=$(scripts/setup-cgroup.sh -- "$CLI" run "$RUNNER_TEMP/tool/hello.ts")
+          echo "run (cgroup): $out"
+          [[ "$out" == '"hello from sugarbun"' ]]
+      - name: Wheel installs and runs hello world
+        shell: bash
+        run: |
+          python3 -m venv "$RUNNER_TEMP/wheel-venv"
+          "$RUNNER_TEMP/wheel-venv/bin/pip" install dist/*.whl
+          cd "$RUNNER_TEMP/tool"
+          "$RUNNER_TEMP/wheel-venv/bin/python" - <<'EOF'
+          import pathlib, sugarbun
+          bundled = pathlib.Path(sugarbun.__file__).with_name("_bin") / "sugarbun"
+          assert bundled.is_file(), bundled
+          print("info:", sugarbun.info())
+          result = sugarbun.run("hello.ts")
+          print("run:", result.value)
+          assert result.value == "hello from sugarbun", result
+          EOF
+
+  macos:
+    name: macOS CLI (signed + notarized)
+    needs: plan
+    if: needs.plan.outputs.macos_signing == 'true'
+    runs-on: macos-14
+    env:
+      VERSION: ${{ needs.plan.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain
+        run: rustup show && rustup target add aarch64-apple-darwin x86_64-apple-darwin
+      - name: Build
+        run: |
+          cargo build --release -p sugarbun-cli --target aarch64-apple-darwin
+          cargo build --release -p sugarbun-cli --target x86_64-apple-darwin
+      - name: Import the Developer ID certificate into a temporary keychain
+        env:
+          APPLE_CERTIFICATE_P12: ${{ secrets.APPLE_CERTIFICATE_P12 }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          keychain="$RUNNER_TEMP/signing.keychain-db"
+          kc_pass="$(openssl rand -hex 24)"
+          echo "$APPLE_CERTIFICATE_P12" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          security create-keychain -p "$kc_pass" "$keychain"
+          security set-keychain-settings -lut 3600 "$keychain"
+          security unlock-keychain -p "$kc_pass" "$keychain"
+          security import "$RUNNER_TEMP/cert.p12" -k "$keychain" -P "$APPLE_CERTIFICATE_PASSWORD" -f pkcs12 -A -t cert \
+            -T /usr/bin/codesign
+          rm -f "$RUNNER_TEMP/cert.p12"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$kc_pass" "$keychain" >/dev/null
+          read -r -a existing <<< "$(security list-keychains -d user | tr -d '"' | xargs)"
+          security list-keychains -d user -s "$keychain" "${existing[@]}"
+          identity=$(security find-identity -v -p codesigning "$keychain" \
+            | grep "Developer ID Application:.*($APPLE_TEAM_ID)" | head -1 | awk '{print $2}')
+          if [[ -z "$identity" ]]; then
+            echo "::error::no 'Developer ID Application: ... ($APPLE_TEAM_ID)' identity in APPLE_CERTIFICATE_P12"
+            security find-identity -v -p codesigning "$keychain"
+            exit 1
+          fi
+          echo "KEYCHAIN=$keychain" >> "$GITHUB_ENV"
+          echo "SIGNING_IDENTITY=$identity" >> "$GITHUB_ENV"
+      - name: Sign (hardened runtime, secure timestamp)
+        run: |
+          for t in aarch64-apple-darwin x86_64-apple-darwin; do
+            bin="target/$t/release/sugarbun"
+            codesign --force --timestamp --options runtime \
+              --entitlements scripts/macos-entitlements.plist \
+              --identifier io.esconsulting.sugarbun \
+              --keychain "$KEYCHAIN" --sign "$SIGNING_IDENTITY" "$bin"
+            codesign --verify --strict --verbose=2 "$bin"
+            codesign --display --verbose=2 "$bin"
+          done
+      - name: Notarize
+        env:
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+        run: |
+          # A bare Mach-O cannot be stapled; Gatekeeper looks the ticket up online.
+          for t in aarch64-apple-darwin x86_64-apple-darwin; do
+            zip="$RUNNER_TEMP/sugarbun-$t.zip"
+            ditto -c -k --keepParent "target/$t/release/sugarbun" "$zip"
+            xcrun notarytool submit "$zip" --apple-id "$APPLE_ID" --password "$APPLE_APP_SPECIFIC_PASSWORD" \
+              --team-id "$APPLE_TEAM_ID" --wait --timeout 30m --output-format json | tee "$RUNNER_TEMP/notary-$t.json"
+            status=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["status"])' "$RUNNER_TEMP/notary-$t.json")
+            if [[ "$status" != "Accepted" ]]; then
+              id=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["id"])' "$RUNNER_TEMP/notary-$t.json")
+              xcrun notarytool log "$id" --apple-id "$APPLE_ID" --password "$APPLE_APP_SPECIFIC_PASSWORD" --team-id "$APPLE_TEAM_ID"
+              echo "::error::notarization of $t returned $status"
+              exit 1
+            fi
+          done
+      - name: Smoke test the signed arm64 CLI
+        run: |
+          bin=target/aarch64-apple-darwin/release/sugarbun
+          mkdir -p "$RUNNER_TEMP/tool"
+          printf 'export default function () {\n  return "hello from sugarbun";\n}\n' > "$RUNNER_TEMP/tool/hello.ts"
+          "$bin" --version
+          "$bin" info
+          out=$("$bin" run "$RUNNER_TEMP/tool/hello.ts")
+          echo "run: $out"
+          [[ "$out" == '"hello from sugarbun"' ]]
+      - name: Package
+        run: |
+          for t in aarch64-apple-darwin x86_64-apple-darwin; do
+            scripts/package-cli.sh "target/$t/release/sugarbun" "$VERSION" "$t" dist
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos
+          path: dist/*
+          if-no-files-found: error
+      - name: Remove the temporary keychain
+        if: always()
+        run: '[[ -z "${KEYCHAIN:-}" ]] || security delete-keychain "$KEYCHAIN"'
+
+  assemble:
+    name: Assemble release assets
+    needs: [plan, linux, sdist, smoke, macos]
+    if: >-
+      !cancelled() &&
+      needs.linux.result == 'success' && needs.sdist.result == 'success' && needs.smoke.result == 'success' &&
+      (needs.macos.result == 'success' || needs.macos.result == 'skipped')
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: parts
+      - name: Collect and write SHA256SUMS
+        run: |
+          mkdir dist
+          for d in parts/linux-* parts/sdist parts/macos; do
+            if [[ -d "$d" ]]; then cp "$d"/* dist/; fi
+          done
+          rm -f dist/*.sha256
+          cd dist
+          sha256sum -- * > SHA256SUMS
+          while read -r sum file; do
+            echo "$sum  $file" > "$file.sha256"
+          done < SHA256SUMS
+          cd ..
+          ls -l dist
+          {
+            echo "### Release assets"
+            echo '```'
+            cat dist/SHA256SUMS
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-assets
+          path: dist/*
+          if-no-files-found: error
+
+  github-release:
+    name: GitHub Release
+    needs: [plan, assemble]
+    if: needs.plan.outputs.dry_run == 'false' && needs.assemble.result == 'success'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-assets
+          path: dist
+      - name: Create the release, or add assets to an existing one
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.plan.outputs.tag }}
+          PRERELEASE: ${{ needs.plan.outputs.prerelease }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+          else
+            flags=(--verify-tag --title "sugarbun $TAG" --generate-notes)
+            [[ "$PRERELEASE" == "true" ]] && flags+=(--prerelease)
+            gh release create "$TAG" "${flags[@]}" dist/*
+          fi
+
+  pypi:
+    name: PyPI (Trusted Publishing)
+    needs: [plan, github-release]
+    if: needs.plan.outputs.dry_run == 'false' && vars.PYPI_PUBLISH == 'true'
+    runs-on: ubuntu-24.04
+    environment:
+      name: pypi
+      url: https://pypi.org/project/sugarbun/${{ needs.plan.outputs.version }}/
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-assets
+          path: assets
+      - name: Select the Python distributions
+        env:
+          INCLUDE_SDIST: ${{ vars.PYPI_INCLUDE_SDIST }}
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: |
+          mkdir dist
+          cp assets/*.whl dist/
+          if [[ "$INCLUDE_SDIST" == "true" ]]; then
+            cp "assets/sugarbun-$VERSION.tar.gz" dist/
+          fi
+          ls -l dist
+      - uses: pypa/gh-action-pypi-publish@release/v1

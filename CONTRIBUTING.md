@@ -31,3 +31,5 @@ macOS cannot be run from the Linux VM. The `macos` CI job builds and runs the Ru
 The C header `crates/sugarbun-ffi/include/sugarbun.h` is generated. After changing the ABI, run `UPDATE_HEADER=1 cargo test -p sugarbun-ffi header`.
 
 Benchmarks: `bench/run.sh`, see [bench/README.md](bench/README.md).
+
+Releases: [docs/releasing.md](docs/releasing.md).
