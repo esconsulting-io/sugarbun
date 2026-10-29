@@ -1,5 +1,5 @@
 //! The Vercel AI SDK (`ai` v6 from npm) through sugarbun: the example in
-//! `examples/agents` bundles, the SDK runs against a local mock of the
+//! `examples/agents/vercel-ai-sdk` bundles, the SDK runs against a local mock of the
 //! OpenAI chat completions API, and (only with a key) against OpenRouter.
 //!
 //! These install real packages from the npm registry with `npm ci`, the way
@@ -22,7 +22,7 @@ fn repo() -> PathBuf {
 }
 
 fn example_dir() -> PathBuf {
-    repo().join("examples/agents")
+    repo().join("examples/agents/vercel-ai-sdk")
 }
 
 fn npm_ci(dir: &Path) {
