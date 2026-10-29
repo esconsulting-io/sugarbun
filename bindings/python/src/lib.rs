@@ -127,7 +127,7 @@ fn spawn(
 
 /// The CLI argv for `run` (target is a path) or `eval` (target is code).
 #[pyfunction]
-#[pyo3(signature = (command, target, allow_net, allow_env, allow_read, allow_private_net, ca_certs, args_json, timeout_s, memory_mb, cpu, max_stdout_bytes, max_stderr_bytes, max_body_mb=1, export=None))]
+#[pyo3(signature = (command, target, allow_net, allow_env, allow_read, allow_private_net, ca_certs, args_json, timeout_s, memory_mb, cpu, max_stdout_bytes, max_stderr_bytes, max_body_mb=1, export=None, allow_private_hosts=Vec::new()))]
 #[allow(clippy::too_many_arguments)]
 fn argv(
     command: &str,
@@ -145,6 +145,7 @@ fn argv(
     max_stderr_bytes: usize,
     max_body_mb: u64,
     export: Option<String>,
+    allow_private_hosts: Vec<String>,
 ) -> PyResult<Vec<String>> {
     if command != "run" && command != "eval" {
         return Err(pyo3::exceptions::PyValueError::new_err(
@@ -156,6 +157,7 @@ fn argv(
         ("--allow-net", &allow_net),
         ("--allow-env", &allow_env),
         ("--allow-read", &allow_read),
+        ("--allow-private-host", &allow_private_hosts),
     ] {
         if !items.is_empty() {
             argv.push(format!("{flag}={}", items.join(",")));
