@@ -25,6 +25,15 @@ else
   echo "skipping the pydantic-ai example tests (uv not installed)"
 fi
 
+# The swapi toolkit and its graph agent, against a local recorded API.
+if command -v uv >/dev/null; then
+  (cd examples/agents/swapi-graph-agent && uv sync --locked -q &&
+    SKIP_NETWORK_TESTS=1 SUGARBUN_CLI="$PWD/../../../target/debug/sugarbun" \
+      ../../../scripts/setup-cgroup.sh -- uv run --locked pytest -q)
+else
+  echo "skipping the swapi graph agent tests (uv not installed)"
+fi
+
 if "$VENV/bin/pip" install -q ziglang 2>/dev/null; then
   PYTHON="$VENV/bin/python" scripts/check-macos.sh
 else
