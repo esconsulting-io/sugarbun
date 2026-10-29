@@ -44,6 +44,23 @@ jobs:
           cargo test -p sugarbun --lib
           ldd target/debug/sugarbun | grep javascriptcoregtk-6.0
 
+  android:
+    name: Android (libsugarbun.so, aarch64 + x86_64)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain
+        run: rustup show && rustup target add aarch64-linux-android x86_64-linux-android
+      - name: Cross-compile and package
+        run: scripts/build-android.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android-libsugarbun
+          path: |
+            dist/sugarbun-*-linux-android.tar.gz
+            dist/sugarbun-*-linux-android.tar.gz.sha256
+          if-no-files-found: error
+
   macos:
     name: macOS (Apple Silicon, no cgroup)
     runs-on: macos-14

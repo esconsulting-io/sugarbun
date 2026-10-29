@@ -623,6 +623,8 @@ fn toolkits_and_warm_workers_through_the_abi() {
         mode,
         if cfg!(target_os = "linux") {
             "cgroup"
+        } else if cfg!(target_os = "android") {
+            "jsc-heap"
         } else {
             "watchdog"
         }

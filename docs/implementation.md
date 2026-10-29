@@ -12,10 +12,11 @@ Luke answered every call this page used to list as open (2026-10-26). Those answ
 | Debian 13 (the pin) | A CI job builds the CLI and runs the engine unit tests in a `debian:trixie` container. Not run by hand. |
 | `aarch64-apple-darwin` | The Rust test suite passes on GitHub's `macos-14` Apple Silicon runner. Nobody has run it by hand. There are no macOS benchmarks, and the Python tests have not run there. `scripts/check-macos.sh` type-checks it from Linux. |
 | `x86_64-apple-darwin`, `aarch64-unknown-linux-gnu` | Not attempted. |
+| `aarch64-linux-android`, `x86_64-linux-android` | `libsugarbun.so` cross-compiles against jsc-android 2026004.0.1. No CLI. In-process C ABI. See [android](android.md). |
 
 ## What works
 
-- `sugarbun-sys`: hand-trimmed, checked-in bindings. GLib `jsc/jsc.h` on Linux, linked dynamically through `pkg-config javascriptcoregtk-6.0`. The JavaScriptCore C API on macOS. No bindgen at build time, no libclang. See `crates/sugarbun-sys/BINDINGS.md`.
+- `sugarbun-sys`: hand-trimmed, checked-in bindings. GLib `jsc/jsc.h` on Linux, linked dynamically through `pkg-config javascriptcoregtk-6.0`. The JavaScriptCore C API on macOS and on Android (`libjsc.so`). No bindgen at build time, no libclang. See `crates/sugarbun-sys/BINDINGS.md`.
 - `sugarbun::engine`: one safe API over both backends (context, eval, values, JSON, `Uint8Array`, host functions, exceptions). Not `Send`. Only the worker uses it to run guest code.
 - `sugarbun run` on `.ts`, `.js`, `.mjs`, `.cjs`, and `.sugar`; `sugarbun bundle`; `sugarbun check`; `sugarbun eval`.
 - The stdout/stderr contract: stdout is exactly `JSON.stringify` of the return value, with no trailing newline. `console.*` goes to stderr. A throw, a non-JSON value, or a promise that never settles means empty stdout and a non-zero exit. Guest stacks are mapped back to the original files through the source map.

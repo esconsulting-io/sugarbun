@@ -1,8 +1,10 @@
 name: release
 
-# Builds the Linux wheels, the sdist, and the Linux CLI tarballs, smoke-tests
-# them, and on a version tag publishes them to a GitHub Release (and to PyPI
-# once vars.PYPI_PUBLISH is 'true'). docs/releasing.md is the runbook.
+# Builds the Linux wheels, the sdist, the Linux CLI tarballs, and the Android
+# libsugarbun.so tarballs, smoke-tests the Linux artifacts, and on a version
+# tag publishes them to a GitHub Release (and to PyPI once vars.PYPI_PUBLISH
+# is 'true'). docs/releasing.md is the runbook. Android is cross-compiled;
+# the device check is docs/android.md, not this workflow.
 #
 #   push of a v* tag                   -> build, test, GitHub Release, PyPI if enabled
 #   workflow_dispatch, dry_run = true  -> build and test, artifacts only
@@ -24,6 +26,9 @@ on:
       - scripts/build-wheel.sh
       - scripts/package-cli.sh
       - scripts/macos-entitlements.plist
+      - scripts/build-android.sh
+      - scripts/package-android.sh
+      - scripts/android-NOTICE
       - bindings/python/pyproject.toml
 
 permissions:
@@ -369,12 +374,31 @@ jobs:
         if: always()
         run: '[[ -z "${KEYCHAIN:-}" ]] || security delete-keychain "$KEYCHAIN"'
 
+  android:
+    name: Android libsugarbun.so (aarch64 + x86_64)
+    needs: plan
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain
+        run: rustup show && rustup target add aarch64-linux-android x86_64-linux-android
+      - name: Cross-compile and package
+        run: scripts/build-android.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android
+          path: |
+            dist/sugarbun-*-linux-android.tar.gz
+            dist/sugarbun-*-linux-android.tar.gz.sha256
+          if-no-files-found: error
+
   assemble:
     name: Assemble release assets
-    needs: [plan, linux, sdist, smoke, macos]
+    needs: [plan, linux, sdist, smoke, macos, android]
     if: >-
       !cancelled() &&
       needs.linux.result == 'success' && needs.sdist.result == 'success' && needs.smoke.result == 'success' &&
+      needs.android.result == 'success' &&
       (needs.macos.result == 'success' || needs.macos.result == 'skipped')
     runs-on: ubuntu-24.04
     steps:
@@ -384,7 +408,7 @@ jobs:
       - name: Collect and write SHA256SUMS
         run: |
           mkdir dist
-          for d in parts/linux-* parts/sdist parts/macos; do
+          for d in parts/linux-* parts/sdist parts/macos parts/android; do
             if [[ -d "$d" ]]; then cp "$d"/* dist/; fi
           done
           rm -f dist/*.sha256

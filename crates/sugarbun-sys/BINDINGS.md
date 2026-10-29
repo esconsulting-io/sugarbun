@@ -8,6 +8,7 @@ bindgen and does not need libclang. The linker still needs the shared library
 | --- | --- | --- | --- |
 | `src/glib.rs` | Linux, GLib API | `jsc/jsc.h` from `libjavascriptcoregtk-6.0-dev` | `pkg-config javascriptcoregtk-6.0` (`libjavascriptcoregtk-6.0.so.1`, `libgobject-2.0`, `libglib-2.0`) |
 | `src/apple.rs` | macOS, C API | `JavaScriptCore/JavaScript.h` from the macOS SDK | `-framework JavaScriptCore` |
+| `src/apple.rs` | Android, C API | the same declarations, checked against jsc-android 2026004.0.1 headers (`kJSTypedArrayTypeNone` is 10 there) | `libjsc.so` via `SUGARBUN_JSC_LIB_DIR` |
 
 The Linux backend never declares `JSEvaluateScript` or any other legacy C API
 symbol. The macOS backend never links GLib.

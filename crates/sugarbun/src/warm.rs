@@ -16,7 +16,13 @@
 //! Pooling, queueing, and deciding which caller gets which worker are the
 //! embedder's job. One worker runs one call at a time.
 
+// `spawn` on Android does not start a process. The rest of this file is the
+// Linux and macOS worker, still type-checked here, and uncalled on Android.
+#![cfg_attr(target_os = "android", allow(dead_code))]
+
+#[cfg(not(target_os = "android"))]
 use std::io::Read;
+#[cfg(not(target_os = "android"))]
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -27,13 +33,14 @@ use std::time::{Duration, Instant};
 
 use crate::artifact::BundleArtifact;
 use crate::permissions::{GrantOverrides, Grants, Limits};
-use crate::protocol::{
-    self, CallStatus, FrameError, HEADER_BUDGET, Init, Mode, ParentMsg, WorkerMsg,
-};
+use crate::protocol::{self, CallStatus, ParentMsg, WorkerMsg};
+#[cfg(not(target_os = "android"))]
+use crate::protocol::{FrameError, HEADER_BUDGET, Init, Mode};
 use crate::supervisor::{
     ACTIVE, Channel, DEFAULT_MAX_STDERR, DEFAULT_MAX_STDOUT, FetchServer, HeadTail, MemoryLimit,
-    channel_pair, spawn_error, worker_command,
 };
+#[cfg(not(target_os = "android"))]
+use crate::supervisor::{channel_pair, spawn_error, worker_command};
 use crate::toolkit::{self, ToolPreview};
 use crate::{Error, LimitKind, Result, net};
 
@@ -211,6 +218,19 @@ fn worker_exe(options: &WorkerOptions) -> Result<PathBuf> {
 
 impl WarmWorker {
     /// Start a worker process. It holds no bundle until [`load`](Self::load).
+    /// Android has no worker subprocess; this returns [`Error::Sandbox`].
+    #[cfg(target_os = "android")]
+    pub fn spawn(options: WorkerOptions) -> Result<WarmWorker> {
+        let _ = options;
+        Err(Error::Sandbox(
+            "warm workers are a subprocess, and the Android build does not include one; \
+call sugarbun_eval or sugarbun_run_export, which run in-process"
+                .into(),
+        ))
+    }
+
+    /// Start a worker process. It holds no bundle until [`load`](Self::load).
+    #[cfg(not(target_os = "android"))]
     pub fn spawn(options: WorkerOptions) -> Result<WarmWorker> {
         let limits = &options.limits;
         if limits.memory_mb == 0 || limits.cpus == 0 {
@@ -785,6 +805,9 @@ impl WarmWorker {
             || self.leaf.as_ref().is_some_and(|l| l.stats().oom_kills > 0);
         #[cfg(target_os = "macos")]
         let oom = self.mem_exceeded.load(Ordering::SeqCst);
+        // Android has no worker process, so this path is not a cgroup OOM.
+        #[cfg(target_os = "android")]
+        let oom = false;
         let error = if oom {
             Error::Limit(LimitKind::Memory)
         } else if status.is_some_and(|s| libc::WIFSIGNALED(s) && libc::WTERMSIG(s) == libc::SIGXCPU)

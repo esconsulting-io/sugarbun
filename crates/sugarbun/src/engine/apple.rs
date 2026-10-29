@@ -1,6 +1,7 @@
-//! macOS backend over the system framework's C API.
+//! C-API backend: the macOS system framework, and Android `libjsc.so`.
 //!
-//! Tested in CI on GitHub's `macos-14` runner only.
+//! The macOS build is tested in CI on GitHub's `macos-14` runner. The
+//! Android build links jsc-android; see `docs/android.md`.
 
 use std::ffi::c_void;
 use std::mem::ManuallyDrop;
@@ -19,6 +20,8 @@ pub struct RawContext {
 
 impl RawContext {
     pub fn new() -> Result<Self, String> {
+        #[cfg(target_os = "android")]
+        crate::jsc_heap::install_default();
         let ctx = unsafe { sys::JSGlobalContextCreate(ptr::null_mut()) };
         if ctx.is_null() {
             return Err("JSGlobalContextCreate returned NULL".into());
@@ -32,6 +35,23 @@ impl Drop for RawContext {
         if self.owned {
             unsafe { sys::JSGlobalContextRelease(self.ctx) }
         }
+    }
+}
+
+#[cfg(target_os = "android")]
+pub fn set_execution_time_limit(ctx: &RawContext, seconds: f64) {
+    if !(seconds.is_finite() && seconds > 0.0) {
+        return;
+    }
+    unsafe extern "C" fn stop(_ctx: sys::JSContextRef, _data: *mut c_void) -> bool {
+        true
+    }
+    unsafe {
+        let group = sys::JSContextGetGroup(ctx.ctx);
+        if group.is_null() {
+            return;
+        }
+        sys::JSContextGroupSetExecutionTimeLimit(group, seconds, Some(stop), ptr::null_mut());
     }
 }
 

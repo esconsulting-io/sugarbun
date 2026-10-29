@@ -13,6 +13,10 @@
 //!
 //! A partial stdout from a killed or failed worker is never a result.
 
+// The subprocess helpers stay in this file so the Linux path is the same
+// source. On Android `execute` is a stub, so those helpers are uncalled.
+#![cfg_attr(target_os = "android", allow(dead_code))]
+
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
@@ -21,7 +25,9 @@ use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+#[cfg(not(target_os = "android"))]
+use std::sync::mpsc;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -31,7 +37,9 @@ use crate::protocol::{
     self, FrameError, Init, MAX_FETCHES_PER_RUN, MAX_IN_FLIGHT, Mode, ParentMsg, WORKER_FD,
     WorkerMsg,
 };
-use crate::{Error, LimitKind, Result, net, worker};
+use crate::{Error, Result, net};
+#[cfg(not(target_os = "android"))]
+use crate::{LimitKind, worker};
 
 /// Process groups of the workers this process is supervising right now.
 pub(crate) static ACTIVE: Mutex<Vec<libc::pid_t>> = Mutex::new(Vec::new());
@@ -138,6 +146,12 @@ pub enum MemoryLimit {
     /// work as one: the engine reserves tens of GiB of address space up
     /// front and allocates typed arrays inside that reservation.
     Watchdog,
+    /// Android. There is no cgroup v2 to delegate, and a parent-side
+    /// watchdog would kill the embedding process. The cap is JavaScriptCore's
+    /// `gcMaxHeapSize`, applied through the `JSC_gcMaxHeapSize` environment
+    /// variable before the first context. Android `libjsc.so` does not export
+    /// the C++ option symbols; `sugarbun_jsc_heap_symbols` reports that.
+    JscHeap,
 }
 
 impl MemoryLimit {
@@ -145,6 +159,7 @@ impl MemoryLimit {
         match self {
             MemoryLimit::Cgroup => "cgroup",
             MemoryLimit::Watchdog => "watchdog",
+            MemoryLimit::JscHeap => "jsc-heap",
         }
     }
 }
@@ -164,7 +179,11 @@ pub fn memory_limit() -> MemoryLimit {
             MemoryLimit::Watchdog
         }
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "android")]
+    {
+        MemoryLimit::JscHeap
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
     {
         MemoryLimit::Watchdog
     }
@@ -347,6 +366,23 @@ pub(crate) fn spawn_error(
     Error::Sandbox(format!("starting the worker ({}): {e}", exe.display()))
 }
 
+#[cfg(target_os = "android")]
+pub fn execute(
+    script: Script,
+    grants: &Grants,
+    limits: &Limits,
+    args_json: Option<&str>,
+    config: &RunConfig,
+) -> Result<RunOutput> {
+    let _ = (script, grants, limits, args_json, config);
+    Err(Error::Sandbox(
+        "Android has no worker subprocess; sugarbun_eval and sugarbun_run_export run in-process \
+(see docs/android.md)"
+            .into(),
+    ))
+}
+
+#[cfg(not(target_os = "android"))]
 pub fn execute(
     script: Script,
     grants: &Grants,
@@ -724,6 +760,14 @@ fn resident_bytes(pid: libc::pid_t) -> Option<u64> {
 /// Resident memory that is not file-backed (resident minus shared pages in
 /// `statm`): the JavaScriptCore and ICU libraries the worker maps count
 /// once in a cgroup, and not at all here.
+/// Android does not poll a worker. The memory cap is the JavaScriptCore
+/// heap limit, applied in-process. This stub exists so the watchdog
+/// function still type-checks if a caller reaches it.
+#[cfg(target_os = "android")]
+fn resident_bytes(_pid: libc::pid_t) -> Option<u64> {
+    None
+}
+
 #[cfg(target_os = "linux")]
 fn resident_bytes(pid: libc::pid_t) -> Option<u64> {
     let statm = std::fs::read_to_string(format!("/proc/{pid}/statm")).ok()?;

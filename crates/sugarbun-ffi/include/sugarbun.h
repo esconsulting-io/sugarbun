@@ -208,10 +208,12 @@ const char *sugarbun_version(void);
 const char *sugarbun_last_error(void);
 
 /**
- * Run a source file or a `.sugar` file in a sandboxed worker.
+ * Run a source file or a `.sugar` file.
  *
- * On success `*json_out` is the JSON return value. On failure `*error_out`
- * (if not NULL) describes it, including the guest's stderr.
+ * On Linux and macOS this is a sandboxed worker. On Android it runs
+ * in-process, and grants are not enforced. On success `*json_out` is the
+ * JSON return value. On failure `*error_out` (if not NULL) describes it,
+ * including the guest's stderr on Linux and macOS.
  */
 int32_t sugarbun_run(const char *path,
                      const sugarbun_config *grants,
@@ -239,9 +241,14 @@ sugarbun_engine *sugarbun_engine_new(const sugarbun_config *config, const sugarb
 void sugarbun_engine_free(sugarbun_engine *engine);
 
 /**
- * Evaluate one expression in a sandboxed worker under the engine's grants
- * and limits. The value (awaited if it is a promise) comes back as JSON.
- * Blocks until the worker exits; safe to call from several threads.
+ * Evaluate one expression under the engine's grants and limits. The value
+ * (awaited if it is a promise) comes back as JSON.
+ *
+ * On Linux and macOS this runs in a sandboxed worker and blocks until that
+ * worker exits; it is safe to call from several threads. On Android there
+ * is no worker subprocess: the expression runs in this process on the
+ * calling thread. The memory mechanism is the JavaScriptCore heap option,
+ * which jsc-android 2026004.0.1 records and does not enforce.
  */
 int32_t sugarbun_eval(const sugarbun_engine *engine,
                       const char *source,
@@ -291,10 +298,12 @@ int32_t sugarbun_inspect_source(const char *source,
                                 char **error_out);
 
 /**
- * Call one export of a toolkit (source or toolkit `.sugar`) in a fresh
- * sandboxed worker. `args_json` is a JSON object of named arguments, or
- * NULL. `grants` are the call's only grants. `modules` (may be NULL)
- * applies when `path` is source.
+ * Call one export of a toolkit (source or toolkit `.sugar`). `args_json`
+ * is a JSON object of named arguments, or NULL. `grants` are the call's
+ * only grants. `modules` (may be NULL) applies when `path` is source.
+ *
+ * On Linux and macOS the call runs in a fresh sandboxed worker. On Android
+ * it runs in-process, without the host globals the worker installs.
  */
 int32_t sugarbun_run_export(const char *path,
                             const char *export_name,
@@ -306,12 +315,24 @@ int32_t sugarbun_run_export(const char *path,
                             char **error_out);
 
 /**
- * How workers' memory is capped on this host: `"cgroup"` (a delegated
- * cgroup v2 tree, `SUGARBUN_CGROUP`) or `"watchdog"` (no cgroup: the
- * parent polls the worker's memory and kills it past the cap). Static; do
- * not free.
+ * How memory is capped on this host: `"cgroup"` (a delegated cgroup v2
+ * tree, `SUGARBUN_CGROUP`), `"watchdog"` (no cgroup: the parent polls the
+ * worker's memory and kills it past the cap), or `"jsc-heap"` (Android:
+ * JavaScriptCore's `gcMaxHeapSize`). Static; do not free.
  */
 const char *sugarbun_memory_limit(void);
+
+/**
+ * Heap-limit symbols exported by the JavaScriptCore this process loaded.
+ *
+ * On Android this is `"none"` when `libjsc.so` does not export
+ * `JSC::Options::gcMaxHeapSize`, `JSC::Options::forceRAMSize`,
+ * `JSC::Options::maxHeapSize`, or `JSC::Options::maxHeapSizeAsRAMSizeMultiple`.
+ * jsc-android 2026004.0.1 exports none of them; the cap is the
+ * `JSC_gcMaxHeapSize` environment variable that build reads. On Linux and
+ * macOS the result is `"n/a"`. Static; do not free.
+ */
+const char *sugarbun_jsc_heap_symbols(void);
 
 /**
  * Answer a host call and free `reply`. With `ok`, `text` is the result as
