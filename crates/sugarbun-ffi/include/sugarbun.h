@@ -328,9 +328,9 @@ const char *sugarbun_memory_limit(void);
  * On Android this is `"none"` when `libjsc.so` does not export
  * `JSC::Options::gcMaxHeapSize`, `JSC::Options::forceRAMSize`,
  * `JSC::Options::maxHeapSize`, or `JSC::Options::maxHeapSizeAsRAMSizeMultiple`.
- * jsc-android 2026004.0.1 exports none of them; the cap is the
- * `JSC_gcMaxHeapSize` environment variable that build reads. On Linux and
- * macOS the result is `"n/a"`. Static; do not free.
+ * jsc-android 2026004.0.1 exports none of them. The library still sets
+ * `JSC_gcMaxHeapSize`; that build records the value and does not enforce
+ * it. On Linux and macOS the result is `"n/a"`. Static; do not free.
  */
 const char *sugarbun_jsc_heap_symbols(void);
 
