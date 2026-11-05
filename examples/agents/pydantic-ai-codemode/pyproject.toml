@@ -2,7 +2,7 @@
 name = "pydantic-ai-codemode"
 version = "0.1.0"
 description = "A pydantic-ai agent in code mode: the model writes one JavaScript tool, sugarbun runs it in a sandbox"
-license = { text = "MIT" }
+license = { text = "AGPL-3.0-only" }
 requires-python = ">=3.11"
 dependencies = [
     "pydantic-ai-slim[openai]==2.61.0",

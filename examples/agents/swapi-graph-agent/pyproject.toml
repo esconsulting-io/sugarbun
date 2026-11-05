@@ -2,7 +2,7 @@
 name = "swapi-graph-agent"
 version = "0.1.0"
 description = "A pydantic-ai agent over a Star Wars API toolkit: one bundle, one warm sugarbun worker, graphs saved as JSON, PNG, and HTML"
-license = { text = "MIT" }
+license = { text = "AGPL-3.0-only" }
 requires-python = ">=3.11"
 dependencies = [
     "pydantic-ai-slim[openai]==2.61.0",

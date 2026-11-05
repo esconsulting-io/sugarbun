@@ -14,7 +14,7 @@ Oh and did we mention it's a lot safer?
 - Packages are a normal `package.json` and a lockfile, installed by you. SugarBun never runs npm. It bundles from your `node_modules`, reads only inside the tool's project root (the nearest `package.json` directory, never `$HOME` or `/`), and refuses lockfile sources that aren't `https` registry tarballs.
 - The result is JSON on stdout. Logs stay on stderr. One run, one worker, then it exits.
 - Toolkits: a module whose exported functions are tools, in AgentFlow's JSDoc format. `sugarbun inspect` reports their names, schemas, and raw tags without running anything, `sugarbun run --export NAME` calls one, and a warm worker (`sugarbun serve`, Python `Worker`) is bound to one bundle and runs every call in a fresh JavaScript context. Grants come only from the caller; tools can call back to the host with `sugarbun.hostCall`. See [Toolkits](docs/getting-started.md#toolkits).
-- The core is Rust. Python can call it. The license is MIT.
+- The core is Rust. Python can call it. The license is AGPL-3.0.
 
 ## Overview
 
@@ -101,7 +101,7 @@ On Linux the memory and CPU caps are a cgroup when `SUGARBUN_CGROUP` points at a
 
 ### Who made this
 
-Sugarbun is a project of [esconsulting-io](https://github.com/esconsulting-io). Copyright 2026. The license on this repository is [MIT](LICENSE).
+Sugarbun is a project of [esconsulting-io](https://github.com/esconsulting-io). Copyright 2026. The license on this repository is the [GNU Affero General Public License v3.0](LICENSE).
 
 On Linux the binary links `libjavascriptcoregtk` and GLib as shared libraries. Those stay under their own LGPL and BSD terms. We don't vendor them, and we don't statically link them. The details are in [docs/decisions.md](docs/decisions.md).
 

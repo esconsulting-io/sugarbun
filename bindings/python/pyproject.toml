@@ -6,10 +6,10 @@ build-backend = "maturin"
 name = "sugarbun"
 version = "0.0.0"
 description = "Run one sandboxed TypeScript or JavaScript tool and get JSON back"
-license = { text = "MIT" }
+license = { text = "AGPL-3.0-only" }
 requires-python = ">=3.9"
 classifiers = [
-    "License :: OSI Approved :: MIT License",
+    "License :: OSI Approved :: GNU Affero General Public License v3",
     "Operating System :: MacOS",
     "Operating System :: POSIX :: Linux",
 ]
