@@ -30,7 +30,7 @@ use std::time::{Duration, Instant};
 use base64::Engine as _;
 
 use crate::engine::{Context, HostResult, Throw, Value};
-use crate::permissions::{ReadDenied, check_read};
+use crate::permissions::{ReadDenied, WriteTarget, check_read, check_write, check_write_entry};
 use crate::protocol::{
     self, CallStatus, Init, MAX_IN_FLIGHT, Mode, ParentMsg, WORKER_FD, WorkerMsg,
 };
@@ -93,6 +93,7 @@ struct State {
     outcome: Option<Outcome>,
     env: HashMap<String, Option<String>>,
     read_prefixes: Vec<PathBuf>,
+    write_prefixes: Vec<PathBuf>,
     max_body: usize,
     /// Warm calls keep their console output here (capped) instead of
     /// writing it to the process's stderr.
@@ -110,6 +111,7 @@ struct Job<'a> {
     export: Option<&'a str>,
     env: &'a [(String, Option<String>)],
     read_prefixes: &'a [String],
+    write_prefixes: &'a [String],
     max_body: usize,
     capture: Option<usize>,
 }
@@ -149,6 +151,7 @@ fn worker(mut chan: UnixStream) -> Result<i32, String> {
         export: init.export.as_deref(),
         env: &init.env,
         read_prefixes: &init.read_prefixes,
+        write_prefixes: &init.write_prefixes,
         max_body: init.max_body,
         capture: None,
     };
@@ -198,6 +201,7 @@ fn evaluate(
         outcome: None,
         env: job.env.iter().cloned().collect(),
         read_prefixes: job.read_prefixes.iter().map(PathBuf::from).collect(),
+        write_prefixes: job.write_prefixes.iter().map(PathBuf::from).collect(),
         max_body: job.max_body,
         capture: job.capture.map(|cap| HeadTail::new(cap.max(2))),
         host_calls: HashSet::new(),
@@ -298,6 +302,7 @@ fn warm(mut chan: UnixStream, rx: &Inbox, ids: &Rc<Cell<u32>>) -> Result<i32, St
                 args,
                 env,
                 read_prefixes,
+                write_prefixes,
                 max_body,
                 max_stdout,
                 max_stderr,
@@ -317,6 +322,7 @@ fn warm(mut chan: UnixStream, rx: &Inbox, ids: &Rc<Cell<u32>>) -> Result<i32, St
                             export: Some(&export),
                             env: &env,
                             read_prefixes: &read_prefixes,
+                            write_prefixes: &write_prefixes,
                             max_body,
                             capture: Some(max_stderr),
                         };
@@ -629,6 +635,230 @@ fn bytes_out<'c>(ctx: &'c Context, b: &[u8]) -> HostResult<'c> {
     ctx.bytes(b).map_err(|e| Throw::error(e.to_string()))
 }
 
+fn read_denied(d: ReadDenied) -> Throw {
+    match d {
+        ReadDenied::Denied(p) => Throw::named(
+            "PermissionDenied",
+            format!("read access to {p:?} denied; grant a prefix with --allow-read"),
+        ),
+        ReadDenied::NotFound(p) => Throw::named("NotFound", format!("no such file: {p:?}")),
+    }
+}
+
+fn write_denied(d: ReadDenied) -> Throw {
+    match d {
+        ReadDenied::Denied(p) => Throw::named(
+            "PermissionDenied",
+            format!("write access to {p:?} denied; grant a prefix with --allow-write"),
+        ),
+        ReadDenied::NotFound(p) => Throw::named("NotFound", format!("invalid path: {p:?}")),
+    }
+}
+
+/// An I/O error as a Deno-style named error.
+fn io_throw(path: &str, e: std::io::Error) -> Throw {
+    use std::io::ErrorKind as K;
+    let name = match e.kind() {
+        K::NotFound => "NotFound",
+        K::PermissionDenied => "PermissionDenied",
+        K::AlreadyExists => "AlreadyExists",
+        K::IsADirectory => "IsADirectory",
+        K::NotADirectory => "NotADirectory",
+        K::DirectoryNotEmpty => "DirectoryNotEmpty",
+        K::InvalidInput | K::InvalidFilename => "InvalidData",
+        _ => match e.raw_os_error() {
+            Some(libc::ELOOP) => "PermissionDenied",
+            _ => "Error",
+        },
+    };
+    Throw::named(name, format!("{path:?}: {e}"))
+}
+
+fn time_ms(t: std::io::Result<std::time::SystemTime>) -> serde_json::Value {
+    t.ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| serde_json::json!(d.as_millis() as f64))
+        .unwrap_or(serde_json::Value::Null)
+}
+
+/// The filesystem host functions. Reads, listings, and `stat` need
+/// `--allow-read`; creating, writing, and removing need `--allow-write`.
+/// Every call is synchronous here; the prelude wraps them in promises.
+fn install_fs(ctx: &Context, host: &Value<'_>, state: &Rc<RefCell<State>>) {
+    let st = state.clone();
+    let readable = Rc::new(move |path: &str| -> Result<PathBuf, Throw> {
+        let prefixes = st.borrow().read_prefixes.clone();
+        check_read(path, &prefixes).map_err(read_denied)
+    });
+    let st = state.clone();
+    let writable = Rc::new(
+        move |path: &str, entry: bool| -> Result<WriteTarget, Throw> {
+            let prefixes = st.borrow().write_prefixes.clone();
+            if entry {
+                check_write_entry(path, &prefixes)
+            } else {
+                check_write(path, &prefixes)
+            }
+            .map_err(write_denied)
+        },
+    );
+
+    let ok = readable.clone();
+    let read = Rc::new(move |args: &[Value<'_>]| -> Result<Vec<u8>, Throw> {
+        let path = str_arg(args, 0, "path")?;
+        let canon = ok(&path)?;
+        let mut f = std::fs::File::open(&canon)
+            .map_err(|e| Throw::named("NotFound", format!("{path:?}: {e}")))?;
+        if f.metadata().map(|m| m.is_dir()).unwrap_or(false) {
+            return Err(Throw::type_error(format!("{path:?} is a directory")));
+        }
+        let mut buf = Vec::new();
+        f.read_to_end(&mut buf)
+            .map_err(|e| Throw::error(format!("{path:?}: {e}")))?;
+        Ok(buf)
+    });
+    let r = read.clone();
+    ctx.set_function(host, "readText", move |ctx, args| {
+        let bytes = r(args)?;
+        let s = String::from_utf8(bytes)
+            .map_err(|_| Throw::type_error("file is not valid UTF-8; use readFile"))?;
+        Ok(ctx.string(&s))
+    });
+    let r = read.clone();
+    ctx.set_function(host, "readBytes", move |ctx, args| {
+        bytes_out(ctx, &r(args)?)
+    });
+
+    // [{name, isFile, isDirectory, isSymlink}] as JSON, sorted by name.
+    // Symlinks are reported, not followed: reading through one still has
+    // to pass the read check on its target.
+    let ok = readable.clone();
+    ctx.set_function(host, "readDir", move |ctx, args| {
+        let path = str_arg(args, 0, "path")?;
+        let canon = ok(&path)?;
+        let mut out = Vec::new();
+        for entry in std::fs::read_dir(&canon).map_err(|e| io_throw(&path, e))? {
+            let entry = entry.map_err(|e| io_throw(&path, e))?;
+            let ft = entry.file_type().map_err(|e| io_throw(&path, e))?;
+            out.push(serde_json::json!({
+                "name": entry.file_name().to_string_lossy(),
+                "isFile": ft.is_file(),
+                "isDirectory": ft.is_dir(),
+                "isSymlink": ft.is_symlink(),
+            }));
+        }
+        out.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
+        Ok(ctx.string(&serde_json::Value::Array(out).to_string()))
+    });
+
+    // stat follows symlinks, and the target must be readable.
+    let ok = readable.clone();
+    ctx.set_function(host, "stat", move |ctx, args| {
+        let path = str_arg(args, 0, "path")?;
+        let canon = ok(&path)?;
+        let m = std::fs::metadata(&canon).map_err(|e| io_throw(&path, e))?;
+        let v = serde_json::json!({
+            "isFile": m.is_file(),
+            "isDirectory": m.is_dir(),
+            "isSymlink": false,
+            "size": m.len() as f64,
+            "mtime": time_ms(m.modified()),
+            "atime": time_ms(m.accessed()),
+            "birthtime": time_ms(m.created()),
+        });
+        Ok(ctx.string(&v.to_string()))
+    });
+
+    // writeBytes(path, data, append, create, createNew)
+    let ok = writable.clone();
+    ctx.set_function(host, "writeBytes", move |ctx, args| {
+        use std::os::unix::fs::OpenOptionsExt;
+        let path = str_arg(args, 0, "path")?;
+        let data = bytes_arg(args, 1, "data")?;
+        let flag = |i| arg(args, i).map(|v| v.to_bool());
+        let append = flag(2).unwrap_or(false);
+        let create = flag(3).unwrap_or(true);
+        let create_new = flag(4).unwrap_or(false);
+        let t = ok(&path, false)?;
+        if t.missing > 1 || (t.missing == 1 && !create && !create_new) {
+            return Err(Throw::named(
+                "NotFound",
+                format!("{path:?}: no such file or directory"),
+            ));
+        }
+        let mut o = std::fs::OpenOptions::new();
+        o.write(true)
+            .append(append)
+            .truncate(!append)
+            .create(create)
+            .create_new(create_new)
+            // `t.path` is already resolved; a symlink swapped in since is refused.
+            .custom_flags(libc::O_NOFOLLOW)
+            .mode(0o666);
+        let mut f = o.open(&t.path).map_err(|e| io_throw(&path, e))?;
+        f.write_all(&data).map_err(|e| io_throw(&path, e))?;
+        Ok(ctx.undefined())
+    });
+
+    // mkdir(path, recursive)
+    let ok = writable.clone();
+    ctx.set_function(host, "mkdir", move |ctx, args| {
+        let path = str_arg(args, 0, "path")?;
+        let recursive = arg(args, 1).map(|v| v.to_bool()).unwrap_or(false);
+        let t = ok(&path, false)?;
+        match t.missing {
+            0 if recursive && t.path.is_dir() => {}
+            0 => {
+                return Err(Throw::named(
+                    "AlreadyExists",
+                    format!("{path:?}: file exists"),
+                ));
+            }
+            1 => std::fs::create_dir(&t.path).map_err(|e| io_throw(&path, e))?,
+            _ if recursive => std::fs::create_dir_all(&t.path).map_err(|e| io_throw(&path, e))?,
+            _ => {
+                return Err(Throw::named(
+                    "NotFound",
+                    format!("{path:?}: no such file or directory; pass {{ recursive: true }}"),
+                ));
+            }
+        }
+        Ok(ctx.undefined())
+    });
+
+    // remove(path, recursive). A symlink is removed, not its target. A
+    // granted directory itself cannot be removed.
+    let ok = writable.clone();
+    ctx.set_function(host, "remove", move |ctx, args| {
+        let path = str_arg(args, 0, "path")?;
+        let recursive = arg(args, 1).map(|v| v.to_bool()).unwrap_or(false);
+        let t = ok(&path, true)?;
+        if t.missing > 0 {
+            return Err(Throw::named(
+                "NotFound",
+                format!("{path:?}: no such file or directory"),
+            ));
+        }
+        if t.is_prefix {
+            return Err(Throw::named(
+                "PermissionDenied",
+                format!("{path:?} is a granted --allow-write directory and cannot be removed"),
+            ));
+        }
+        let m = std::fs::symlink_metadata(&t.path).map_err(|e| io_throw(&path, e))?;
+        let r = if !m.is_dir() {
+            std::fs::remove_file(&t.path)
+        } else if recursive {
+            // Does not follow symlinks inside the tree.
+            std::fs::remove_dir_all(&t.path)
+        } else {
+            std::fs::remove_dir(&t.path)
+        };
+        r.map_err(|e| io_throw(&path, e))?;
+        Ok(ctx.undefined())
+    });
+}
+
 fn install_host(ctx: &Context, host: &Value<'_>, state: &Rc<RefCell<State>>) {
     let st = state.clone();
     ctx.set_function(host, "stderr", move |ctx, args| {
@@ -655,39 +885,7 @@ fn install_host(ctx: &Context, host: &Value<'_>, state: &Rc<RefCell<State>>) {
         })
     });
 
-    let st = state.clone();
-    let read = move |args: &[Value<'_>]| -> Result<Vec<u8>, Throw> {
-        let path = str_arg(args, 0, "path")?;
-        let prefixes = st.borrow().read_prefixes.clone();
-        let canon = check_read(&path, &prefixes).map_err(|d| match d {
-            ReadDenied::Denied(p) => Throw::named(
-                "PermissionDenied",
-                format!("read access to {p:?} denied; grant a prefix with --allow-read"),
-            ),
-            ReadDenied::NotFound(p) => Throw::named("NotFound", format!("no such file: {p:?}")),
-        })?;
-        let mut f = std::fs::File::open(&canon)
-            .map_err(|e| Throw::named("NotFound", format!("{path:?}: {e}")))?;
-        if f.metadata().map(|m| m.is_dir()).unwrap_or(false) {
-            return Err(Throw::type_error(format!("{path:?} is a directory")));
-        }
-        let mut buf = Vec::new();
-        f.read_to_end(&mut buf)
-            .map_err(|e| Throw::error(format!("{path:?}: {e}")))?;
-        Ok(buf)
-    };
-    let read = Rc::new(read);
-    let r = read.clone();
-    ctx.set_function(host, "readText", move |ctx, args| {
-        let bytes = r(args)?;
-        let s = String::from_utf8(bytes)
-            .map_err(|_| Throw::type_error("file is not valid UTF-8; use readBytes"))?;
-        Ok(ctx.string(&s))
-    });
-    let r = read.clone();
-    ctx.set_function(host, "readBytes", move |ctx, args| {
-        bytes_out(ctx, &r(args)?)
-    });
+    install_fs(ctx, host, state);
 
     ctx.set_function(host, "randomBytes", |ctx, args| {
         let n = arg(args, 0).map(|v| v.to_number()).unwrap_or(-1.0);

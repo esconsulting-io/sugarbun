@@ -12,7 +12,7 @@ What the sandbox is for:
 
 - The guest does not open network connections. `fetch` is a message to the parent, and the parent connects only to a host and port the host listed. The worker itself has no HTTP client.
 - The guest does not read environment variables except names the host listed.
-- The guest does not read files except under prefixes the host listed, and does not write files. That includes bundling: the bundler reads only source files under the tool's project root.
+- The guest does not read or list files except under prefixes the host listed with `--allow-read`, and does not create, write, or remove files except under directories listed with `--allow-write`. That includes bundling: the bundler reads only source files under the tool's project root.
 - The guest cannot exhaust the host through output or fetch: its stdout and stderr are capped, and the parent's fetch threads are bounded.
 - A guest that loops, allocates, or hangs dies inside a memory cap, a CPU cap, and a wall-clock cap, and the host survives.
 
@@ -29,8 +29,8 @@ What the sandbox is not for:
 | --- | --- | --- | --- |
 | Network | Denied | `--allow-net=<host>` | `fetch` |
 | Environment | Denied | `--allow-env=<NAME>` | `sugarbun.env.get` |
-| File read | Denied | `--allow-read=<prefix>` | `sugarbun.readText`, `sugarbun.readBytes` |
-| File write | Denied | No flag in the first cut | No function |
+| File read | Denied | `--allow-read=<prefix>` | `sugarbun.readTextFile`, `readFile`, `readDir`, `walk`, `stat` (and `readText`, `readBytes`) |
+| File write | Denied | `--allow-write=<dir>` | `sugarbun.writeTextFile`, `writeFile`, `mkdir`, `remove` |
 | Memory | Capped | `--memory-mb` | Enforced outside JS |
 | CPU | Capped | `--cpu` | Enforced outside JS |
 | Wall clock | Capped | `--timeout-s` | Enforced outside JS |
@@ -77,7 +77,9 @@ The same holds for `eval`, Python's `Context`, and C `sugarbun_eval`: they run i
 
 ## Proposal: files
 
-`sugarbun.readText` and `sugarbun.readBytes` canonicalize the path and require the result to sit under a granted prefix. A symlink that hops out of the prefix fails. `..` fails the same way, because canonicalization happens first.
+The read calls (`readTextFile`, `readFile`, `readDir`, `walk`, `stat`, and the first-cut `readText` and `readBytes`) canonicalize the path and require the result to sit under a granted prefix. A symlink that hops out of the prefix fails. `..` fails the same way, because canonicalization happens first. Listings report a symlink's name and never follow it; reading through it is checked against its target.
+
+The write calls (`writeTextFile`, `writeFile`, `mkdir`, `remove`) check against `--allow-write` directories, which must exist when the run starts. The target may not exist yet, so the check folds `..` lexically, resolves the deepest existing component through every symlink, appends the missing components, and requires the result under a granted directory. The host then operates on that resolved path, never on the guest's string, and opens files with `O_NOFOLLOW`, so a symlink swapped in after the check is refused rather than followed. A dangling symlink is refused. `remove` acts on a symlink itself, not its target, and the link must sit in a granted directory. A granted directory itself cannot be removed. A write grant does not grant reading. There is no disk quota: a write grant can fill the filesystem it points at until the run's deadline. The checks are path checks in the worker, as for reads; a kernel policy (Landlock) is still the follow-up below.
 
 There is no write, delete, or directory listing function in the first cut.
 
@@ -155,7 +157,7 @@ A warm worker (`sugarbun serve`, `Worker`, `sugarbun_worker_*`) is the same work
 ## Residual risk, stated plainly
 
 - A bug in the parent's `fetch` checks is a connection the host did not grant. The channel from the worker is untrusted input. The OS sandbox follow-up (seccomp, an empty network namespace, Landlock, `sandbox-exec`) is how we shrink what a worker bug can still do. None of those are decided. A bug in the path canonicalizer is a breakout, up to the worker's OS rights.
-- The worker may still read files that the OS user can read if there is a bug in our code, because the first cut does not add a kernel file policy.
+- The worker may still read or write files that the OS user can reach if there is a bug in our path checks, because there is no kernel file policy yet.
 - On Linux the worker loads the distro `libjavascriptcoregtk`. A bug there is a base-image bump. On macOS the worker uses the system framework, and the OS update is the bump.
 - The parent treats stdout as the JSON return value. `console.log` is on stderr and is not parsed as the result. A killed child may leave a partial write. The parent treats a partial or missing JSON value as a failure.
 - Denial of service against the parent (a huge `--args` value or a huge `.sugar` file) is a host-side limit. Cap the argument and the artifact. The worker is the same either way.

@@ -46,6 +46,9 @@ export const env = function (name: string) {
   return sugarbun.env.get(name);
 };
 
+export async function save(path: string, text: string) {
+  try { await sugarbun.writeTextFile(path, text); return "saved"; } catch (e) { return e.name; }
+}
 export function big(n: number) {
   return "x".repeat(n);
 }
@@ -525,6 +528,38 @@ fn grants_are_per_call() {
     assert_eq!(with["value"], "tok", "{with}");
     let without = s.call("env", json!({"name": "SUGARBUN_TEST_TOKEN"}));
     assert_eq!(without["value"], Value::Null, "{without}");
+}
+
+#[test]
+fn write_grants_load_time_and_per_call() {
+    let t = kit();
+    std::fs::create_dir(t.path().join("out")).unwrap();
+    std::fs::create_dir(t.path().join("other")).unwrap();
+    let mut s = Serve::start_with(&t.path(), &[], false);
+    let r = s.send(json!({"op": "load", "path": "kit.sugar", "allow_write": ["out"]}));
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(
+        s.value("save", json!({"path": "out/a.txt", "text": "a"})),
+        "saved"
+    );
+    assert_eq!(
+        s.value("save", json!({"path": "other/b.txt", "text": "b"})),
+        "PermissionDenied"
+    );
+    // A call's grant replaces the load-time grant for that call only.
+    let r = s.send(json!({"op": "call", "export": "save", "args": {"path": "other/b.txt", "text": "b"}, "allow_write": ["other"]}));
+    assert_eq!(r["value"], "saved", "{r}");
+    let r = s.send(json!({"op": "call", "export": "save", "args": {"path": "out/c.txt", "text": "c"}, "allow_write": []}));
+    assert_eq!(r["value"], "PermissionDenied", "{r}");
+    assert_eq!(
+        std::fs::read_to_string(t.path().join("out/a.txt")).unwrap(),
+        "a"
+    );
+    assert_eq!(
+        std::fs::read_to_string(t.path().join("other/b.txt")).unwrap(),
+        "b"
+    );
+    assert!(!t.path().join("out/c.txt").exists());
 }
 
 #[test]

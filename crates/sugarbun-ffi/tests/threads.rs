@@ -83,6 +83,8 @@ fn no_fetch_thread_outlives_the_run() {
         ca_cert_count: 0,
         private_hosts: ptr::null(),
         private_host_count: 0,
+        write_prefixes: ptr::null(),
+        write_prefix_count: 0,
     };
     let worker = CString::new(cli.to_str().unwrap()).unwrap();
     let limits = sugarbun_limits {

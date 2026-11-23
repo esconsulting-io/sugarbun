@@ -16,8 +16,13 @@ pub struct Grants {
     pub net: Vec<NetGrant>,
     /// Exact environment variable names for `sugarbun.env.get`.
     pub env_names: Vec<String>,
-    /// Path prefixes for `sugarbun.readText` / `sugarbun.readBytes`.
+    /// Path prefixes the guest may read and list, recursively
+    /// (`sugarbun.readTextFile`, `readFile`, `readDir`, `stat`, ...).
     pub read_prefixes: Vec<PathBuf>,
+    /// Path prefixes the guest may create, write, and remove under,
+    /// recursively (`sugarbun.writeTextFile`, `writeFile`, `mkdir`,
+    /// `remove`). Separate from reading, as in Deno.
+    pub write_prefixes: Vec<PathBuf>,
     /// Lab opt-in: let the parent connect to loopback, private, link-local,
     /// and metadata addresses. Off by default.
     pub allow_private_net: bool,
@@ -41,6 +46,7 @@ pub struct GrantOverrides {
     pub net: Option<Vec<NetGrant>>,
     pub env_names: Option<Vec<String>>,
     pub read_prefixes: Option<Vec<PathBuf>>,
+    pub write_prefixes: Option<Vec<PathBuf>>,
     pub allow_private_net: Option<bool>,
     pub private_hosts: Option<Vec<String>>,
     pub ca_certs: Option<Vec<PathBuf>>,
@@ -53,6 +59,7 @@ impl GrantOverrides {
             net: Some(g.net.clone()),
             env_names: Some(g.env_names.clone()),
             read_prefixes: Some(g.read_prefixes.clone()),
+            write_prefixes: Some(g.write_prefixes.clone()),
             allow_private_net: Some(g.allow_private_net),
             private_hosts: Some(g.private_hosts.clone()),
             ca_certs: Some(g.ca_certs.clone()),
@@ -70,6 +77,10 @@ impl GrantOverrides {
                 .read_prefixes
                 .clone()
                 .unwrap_or_else(|| base.read_prefixes.clone()),
+            write_prefixes: self
+                .write_prefixes
+                .clone()
+                .unwrap_or_else(|| base.write_prefixes.clone()),
             allow_private_net: self.allow_private_net.unwrap_or(base.allow_private_net),
             private_hosts: self
                 .private_hosts
@@ -188,6 +199,14 @@ impl Grants {
         Ok(())
     }
 
+    pub fn add_write_prefix(&mut self, raw: &str) -> Result<(), Error> {
+        if raw.trim().is_empty() {
+            return Err(Error::Usage("--allow-write needs a path".into()));
+        }
+        self.write_prefixes.push(PathBuf::from(raw));
+        Ok(())
+    }
+
     /// Exact match on the host (case-insensitive for names) and the port.
     pub fn net_allowed(&self, host: &url::Host<&str>, port: u16) -> bool {
         self.net.iter().any(|g| {
@@ -210,6 +229,21 @@ impl Grants {
             .map(|p| {
                 std::fs::canonicalize(p)
                     .map_err(|e| Error::Usage(format!("--allow-read={}: {e}", p.display())))
+            })
+            .collect()
+    }
+
+    /// Canonical absolute write prefixes. Each must exist and be a directory.
+    pub fn canonical_write_prefixes(&self) -> Result<Vec<PathBuf>, Error> {
+        self.write_prefixes
+            .iter()
+            .map(|p| {
+                let bad = |e: String| Error::Usage(format!("--allow-write={}: {e}", p.display()));
+                let c = std::fs::canonicalize(p).map_err(|e| bad(e.to_string()))?;
+                if !c.is_dir() {
+                    return Err(bad("not a directory".into()));
+                }
+                Ok(c)
             })
             .collect()
     }
@@ -306,6 +340,83 @@ fn absolute_lexical(p: &Path) -> PathBuf {
         }
     }
     out
+}
+
+/// Where a write to `path` lands, once checked against `prefixes`.
+#[derive(Debug, PartialEq, Eq)]
+pub struct WriteTarget {
+    /// The path to operate on. Every existing component is resolved
+    /// through its symlinks; the components that do not exist yet follow.
+    pub path: PathBuf,
+    /// How many trailing components of `path` do not exist yet. 0 means
+    /// the target exists, 1 means its parent directory exists.
+    pub missing: usize,
+    /// The target is one of the granted prefixes itself.
+    pub is_prefix: bool,
+}
+
+/// Resolve a path the guest wants to create, write, or remove, and require
+/// it to sit under one of `prefixes` (canonical, existing directories).
+///
+/// `..` and `.` are folded lexically first. Then the deepest component that
+/// exists is resolved through every symlink (so a symlink inside the grant
+/// that points outside it is refused, and so is a dangling one), and the
+/// missing components are appended. The caller must operate on
+/// [`WriteTarget::path`], never on the raw string, so what was checked is
+/// what is touched.
+pub fn check_write(path: &str, prefixes: &[PathBuf]) -> Result<WriteTarget, ReadDenied> {
+    resolve_write(path, prefixes, true)
+}
+
+/// [`check_write`] for an operation on the directory entry itself
+/// (`remove`): when the last component is a symlink, the link is the
+/// target, not what it points to. The link's directory must be granted.
+pub fn check_write_entry(path: &str, prefixes: &[PathBuf]) -> Result<WriteTarget, ReadDenied> {
+    resolve_write(path, prefixes, false)
+}
+
+fn resolve_write(
+    path: &str,
+    prefixes: &[PathBuf],
+    follow_last: bool,
+) -> Result<WriteTarget, ReadDenied> {
+    if path.is_empty() || path.contains('\0') {
+        return Err(ReadDenied::NotFound(path.to_string()));
+    }
+    if prefixes.is_empty() {
+        return Err(ReadDenied::Denied(path.to_string()));
+    }
+    let lexical = absolute_lexical(Path::new(path));
+    let denied = || ReadDenied::Denied(path.to_string());
+    let mut existing = lexical.clone();
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    let mut link = false;
+    if !follow_last && std::fs::symlink_metadata(&lexical).is_ok_and(|m| m.file_type().is_symlink())
+    {
+        tail.push(existing.file_name().ok_or_else(denied)?.to_owned());
+        existing.pop();
+        link = true;
+    }
+    while std::fs::symlink_metadata(&existing).is_err() {
+        let name = existing.file_name().ok_or_else(denied)?.to_owned();
+        tail.push(name);
+        if !existing.pop() {
+            return Err(denied());
+        }
+    }
+    // A dangling symlink fails here: refuse rather than write through it.
+    let mut resolved = std::fs::canonicalize(&existing).map_err(|_| denied())?;
+    for name in tail.iter().rev() {
+        resolved.push(name);
+    }
+    if !prefixes.iter().any(|p| resolved.starts_with(p)) {
+        return Err(denied());
+    }
+    Ok(WriteTarget {
+        is_prefix: prefixes.iter().any(|p| &resolved == p),
+        path: resolved,
+        missing: tail.len() - usize::from(link),
+    })
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -602,6 +713,61 @@ mod tests {
         std::fs::write(root.join("notes2/x"), "x").unwrap();
         assert!(matches!(
             check_read(root.join("notes2/x").to_str().unwrap(), &prefixes),
+            Err(ReadDenied::Denied(_))
+        ));
+    }
+
+    #[test]
+    fn write_checks_resolve_existing_parts_and_refuse_escapes() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let out = root.join("out");
+        std::fs::create_dir_all(out.join("sub")).unwrap();
+        std::fs::write(root.join("secret.txt"), "s").unwrap();
+        std::os::unix::fs::symlink(root.join("secret.txt"), out.join("link.txt")).unwrap();
+        std::os::unix::fs::symlink(&root, out.join("up")).unwrap();
+        std::os::unix::fs::symlink(root.join("gone"), out.join("dangling")).unwrap();
+        let prefixes = vec![out.clone()];
+        let s = |p: PathBuf| p.to_str().unwrap().to_string();
+
+        let t = check_write(&s(out.join("new.txt")), &prefixes).unwrap();
+        assert_eq!(t.path, out.join("new.txt"));
+        assert_eq!(t.missing, 1);
+        assert!(!t.is_prefix);
+        let t = check_write(&s(out.join("a/b/c.txt")), &prefixes).unwrap();
+        assert_eq!((t.path, t.missing), (out.join("a/b/c.txt"), 3));
+        let t = check_write(&s(out.join("sub")), &prefixes).unwrap();
+        assert_eq!(t.missing, 0);
+        assert!(check_write(&s(out.clone()), &prefixes).unwrap().is_prefix);
+        // `..` that stays inside is fine; one that leaves is not.
+        let t = check_write(&format!("{}/sub/../x", out.display()), &prefixes).unwrap();
+        assert_eq!(t.path, out.join("x"));
+        for bad in [
+            format!("{}/../secret.txt", out.display()),
+            format!("{}/../elsewhere/new.txt", out.display()),
+            s(out.join("link.txt")),
+            s(out.join("up/secret.txt")),
+            s(out.join("up/new.txt")),
+            s(out.join("dangling")),
+            s(root.join("out2/x")),
+            "/etc/passwd".into(),
+        ] {
+            assert!(
+                matches!(check_write(&bad, &prefixes), Err(ReadDenied::Denied(_))),
+                "{bad} should be denied"
+            );
+        }
+        // The entry form names the link itself, in a granted directory.
+        let t = check_write_entry(&s(out.join("link.txt")), &prefixes).unwrap();
+        assert_eq!((t.path, t.missing), (out.join("link.txt"), 0));
+        let t = check_write_entry(&s(out.join("dangling")), &prefixes).unwrap();
+        assert_eq!(t.path, out.join("dangling"));
+        assert!(matches!(
+            check_write_entry(&s(out.join("up/secret.txt")), &prefixes),
+            Err(ReadDenied::Denied(_))
+        ));
+        assert!(matches!(
+            check_write(&s(out.join("x")), &[]),
             Err(ReadDenied::Denied(_))
         ));
     }

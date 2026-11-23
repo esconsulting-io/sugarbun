@@ -14,7 +14,7 @@
 /**
  * Bumped on any incompatible change to the structs or functions below.
  */
-#define SUGARBUN_ABI_VERSION 5
+#define SUGARBUN_ABI_VERSION 6
 
 #define SUGARBUN_OK 0
 
@@ -99,6 +99,12 @@ typedef struct {
    */
   const char *const *private_hosts;
   size_t private_host_count;
+  /**
+   * Directory prefixes the guest may create, write, and remove under,
+   * recursively. Each must exist. Does not grant reading.
+   */
+  const char *const *write_prefixes;
+  size_t write_prefix_count;
 } sugarbun_config;
 
 /**

@@ -47,6 +47,33 @@ def test_grants_are_passed(tool, tmp_path, monkeypatch):
     assert r.value == ["tok", None, "hi"]
 
 
+def test_read_and_write_directory_grants(tool, tmp_path):
+    (tmp_path / "data" / "sub").mkdir(parents=True)
+    (tmp_path / "data" / "a.txt").write_text("alpha")
+    (tmp_path / "data" / "sub" / "b.txt").write_text("bravo")
+    (tmp_path / "out").mkdir()
+    data, out = tmp_path / "data", tmp_path / "out"
+    p = tool("copy.ts", """
+        export default async function (a: { src: string, dst: string }) {
+          const copied = [];
+          for await (const e of sugarbun.walk(a.src, { includeDirs: false })) {
+            const rel = e.path.slice(a.src.length);
+            await sugarbun.mkdir(a.dst + rel.slice(0, rel.lastIndexOf("/")), { recursive: true });
+            await sugarbun.writeTextFile(a.dst + rel, (await sugarbun.readTextFile(e.path)).toUpperCase());
+            copied.push(rel);
+          }
+          return copied;
+        }
+    """)
+    args = {"src": str(data), "dst": str(out)}
+    r = sugarbun.run(p, args=args, allow_read=[data], allow_write=[out])
+    assert r.value == ["/a.txt", "/sub/b.txt"]
+    assert (out / "sub" / "b.txt").read_text() == "BRAVO"
+    with pytest.raises(sugarbun.GuestError) as e:
+        sugarbun.run(p, args=args, allow_read=[data])
+    assert "PermissionDenied" in e.value.stderr
+
+
 def test_guest_error(tool):
     p = tool("t.js", "export default () => { throw new TypeError('nope'); }")
     with pytest.raises(sugarbun.GuestError) as e:

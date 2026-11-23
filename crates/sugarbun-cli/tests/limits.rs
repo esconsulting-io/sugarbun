@@ -216,6 +216,7 @@ fn worker_exits_when_its_parent_channel_closes() {
         export: None,
         env: vec![],
         read_prefixes: vec![],
+        write_prefixes: vec![],
         max_body: sugarbun::protocol::MAX_BODY,
     };
     parent

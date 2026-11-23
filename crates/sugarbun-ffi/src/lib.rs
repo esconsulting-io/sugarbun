@@ -27,7 +27,7 @@ use std::time::Duration;
 use sugarbun::{Error, Grants, Limits, RunConfig, StderrMode};
 
 /// Bumped on any incompatible change to the structs or functions below.
-pub const SUGARBUN_ABI_VERSION: u32 = 5;
+pub const SUGARBUN_ABI_VERSION: u32 = 6;
 
 pub const SUGARBUN_OK: i32 = 0;
 /// The guest threw, returned a non-JSON value, or never settled.
@@ -66,6 +66,10 @@ pub struct sugarbun_config {
     /// entry. IP literals are refused.
     pub private_hosts: *const *const c_char,
     pub private_host_count: usize,
+    /// Directory prefixes the guest may create, write, and remove under,
+    /// recursively. Each must exist. Does not grant reading.
+    pub write_prefixes: *const *const c_char,
+    pub write_prefix_count: usize,
 }
 
 /// Caps for `sugarbun_run` and `sugarbun_eval`. Zero means the default
@@ -204,6 +208,9 @@ unsafe fn grants_from(config: *const sugarbun_config) -> Result<Grants, (i32, St
     }
     for p in unsafe { list(c.read_prefixes, c.read_prefix_count) }.map_err(inv)? {
         g.add_read_prefix(p).map_err(usage)?;
+    }
+    for p in unsafe { list(c.write_prefixes, c.write_prefix_count) }.map_err(inv)? {
+        g.add_write_prefix(p).map_err(usage)?;
     }
     for p in unsafe { list(c.ca_cert_paths, c.ca_cert_count) }.map_err(inv)? {
         g.add_ca_cert(p).map_err(usage)?;

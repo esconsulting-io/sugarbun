@@ -1398,10 +1398,137 @@
     p.resolve(value);
   }
 
+  // ---------------------------------------------------------------- files
+  //
+  // Deno-shaped file APIs on `sugarbun` (there is no `Deno` object). The
+  // host calls are synchronous; the async forms run them and settle a
+  // promise, so a failure is a rejection, never a synchronous throw.
+  // `--allow-read` covers reads, listings, and stat; `--allow-write`
+  // covers writes, mkdir, and remove. Both take directory prefixes and
+  // reach every file below them.
+
+  function toBytes(data, what) {
+    if (data instanceof Uint8Array) return data;
+    if (data instanceof ArrayBuffer) return new Uint8Array(data);
+    if (ArrayBuffer.isView(data)) return new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+    throw new TypeError(`${what} must be a Uint8Array, an ArrayBuffer, or an ArrayBufferView`);
+  }
+  const opt = (o, k, d) => (o != null && o[k] !== undefined ? Boolean(o[k]) : d);
+  const date = (ms) => (ms === null ? null : new Date(ms));
+
+  function readTextFileSync(path) {
+    return H.readText(String(path));
+  }
+  function readFileSync(path) {
+    return H.readBytes(String(path));
+  }
+  function readDirSync(path) {
+    return JSON.parse(H.readDir(String(path)));
+  }
+  function statSync(path) {
+    const s = JSON.parse(H.stat(String(path)));
+    s.mtime = date(s.mtime);
+    s.atime = date(s.atime);
+    s.birthtime = date(s.birthtime);
+    return s;
+  }
+  function writeFileSync(path, data, options) {
+    H.writeBytes(
+      String(path),
+      toBytes(data, "data"),
+      opt(options, "append", false),
+      opt(options, "create", true),
+      opt(options, "createNew", false),
+    );
+  }
+  function writeTextFileSync(path, text, options) {
+    writeFileSync(path, H.utf8Encode(String(text)), options);
+  }
+  function mkdirSync(path, options) {
+    H.mkdir(String(path), opt(options, "recursive", false));
+  }
+  function removeSync(path, options) {
+    H.remove(String(path), opt(options, "recursive", false));
+  }
+
+  const joinPath = (dir, name) => (dir.endsWith("/") ? dir + name : `${dir}/${name}`);
+  // Depth-first, sorted by name, symlinks reported but never followed.
+  // Like Deno's std `walk`: the root itself comes first when it is included.
+  function* walkSync(root, options = {}) {
+    root = String(root);
+    const maxDepth = options.maxDepth === undefined ? Infinity : Number(options.maxDepth);
+    const includeFiles = opt(options, "includeFiles", true);
+    const includeDirs = opt(options, "includeDirs", true);
+    const includeSymlinks = opt(options, "includeSymlinks", true);
+    const exts = options.exts ? Array.from(options.exts, (e) => (String(e).startsWith(".") ? String(e) : `.${e}`)) : null;
+    const wanted = (e) => {
+      if (e.isDirectory) return includeDirs;
+      if (e.isSymlink && !includeSymlinks) return false;
+      if (!e.isDirectory && !e.isSymlink && !includeFiles) return false;
+      return !exts || exts.some((x) => e.name.endsWith(x));
+    };
+    const top = statSync(root);
+    if (!top.isDirectory) throw new TypeError(`${JSON.stringify(root)} is not a directory`);
+    if (includeDirs) {
+      const name = root.replace(/\/+$/, "").split("/").pop() || root;
+      yield { path: root, name, isFile: false, isDirectory: true, isSymlink: false };
+    }
+    function* visit(dir, depth) {
+      if (depth > maxDepth) return;
+      for (const e of readDirSync(dir)) {
+        const entry = { path: joinPath(dir, e.name), ...e };
+        if (wanted(entry)) yield entry;
+        if (e.isDirectory) yield* visit(entry.path, depth + 1);
+      }
+    }
+    yield* visit(root, 1);
+  }
+
+  const promised = (f) => (...a) => new Promise((resolve) => resolve(f(...a)));
+  const asyncIterable = (makeIterator) => ({
+    [Symbol.asyncIterator]() {
+      let it;
+      return {
+        next() {
+          return new Promise((resolve) => {
+            if (!it) it = makeIterator();
+            resolve(it.next());
+          });
+        },
+        return(value) {
+          if (it && it.return) it.return(value);
+          return Promise.resolve({ value, done: true });
+        },
+        [Symbol.asyncIterator]() {
+          return this;
+        },
+      };
+    },
+  });
+
   const sugarbun = Object.freeze({
     env: Object.freeze({ get: (name) => H.envGet(String(name)) }),
-    readText: (path) => H.readText(String(path)),
-    readBytes: (path) => H.readBytes(String(path)),
+    // The first-cut names, kept.
+    readText: readTextFileSync,
+    readBytes: readFileSync,
+    readTextFile: promised(readTextFileSync),
+    readTextFileSync,
+    readFile: promised(readFileSync),
+    readFileSync,
+    readDir: (path) => asyncIterable(() => readDirSync(path)[Symbol.iterator]()),
+    readDirSync,
+    walk: (root, options) => asyncIterable(() => walkSync(root, options)),
+    walkSync,
+    stat: promised(statSync),
+    statSync,
+    writeTextFile: promised(writeTextFileSync),
+    writeTextFileSync,
+    writeFile: promised(writeFileSync),
+    writeFileSync,
+    mkdir: promised(mkdirSync),
+    mkdirSync,
+    remove: promised(removeSync),
+    removeSync,
     hostCall,
   });
   define(G, "sugarbun", sugarbun);

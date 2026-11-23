@@ -54,9 +54,10 @@ Bare flags grant nothing. You write the host, the name, or the path, and the mat
 sugarbun run lookup.ts --allow-net=api.example.com
 sugarbun run show-env.ts --allow-env=API_TOKEN
 sugarbun run read-note.ts --allow-read=./notes
+sugarbun run make-report.ts --allow-read=./data --allow-write=./out
 ```
 
-`--allow-read` is read only. There is no write flag in the first cut. Miss a flag and the answer is no. There is no second permission prompt.
+`--allow-read` and `--allow-write` take directories, and reach every file below them, all the way down. Writing does not grant reading, as in Deno: pass both to read back what you wrote. Miss a flag and the answer is no. There is no second permission prompt.
 
 ## Environment
 
@@ -89,7 +90,51 @@ export default function () {
 sugarbun run read-note.ts --allow-read=./notes
 ```
 
-A path outside `./notes` fails, including through a symlink. Bytes are `sugarbun.readBytes`. There is no directory listing and no write.
+A path outside `./notes` fails, including through a symlink. `sugarbun.readText` and `sugarbun.readBytes` are the synchronous first-cut names; the [file API](#files) below has async forms.
+
+## Files
+
+The file calls are Deno's, on `sugarbun` instead of `Deno`. Each async call returns a promise and has a `...Sync` twin that returns the value or throws. Relative paths are relative to the directory you ran `sugarbun` from.
+
+| Call | Grant | Returns |
+| --- | --- | --- |
+| `readTextFile(path)` | read | `Promise<string>` (UTF-8) |
+| `readFile(path)` | read | `Promise<Uint8Array>` |
+| `readDir(path)` | read | async iterable of `{ name, isFile, isDirectory, isSymlink }`, sorted by name |
+| `walk(root, { maxDepth, includeFiles, includeDirs, includeSymlinks, exts })` | read | async iterable of `{ path, name, isFile, isDirectory, isSymlink }`, depth first, root first (Deno std's `walk`) |
+| `stat(path)` | read | `Promise<{ isFile, isDirectory, isSymlink, size, mtime, atime, birthtime }>` |
+| `writeTextFile(path, text, { append, create, createNew })` | write | `Promise<void>` |
+| `writeFile(path, bytes, { append, create, createNew })` | write | `Promise<void>`; `bytes` is a `Uint8Array`, `ArrayBuffer`, or typed array view |
+| `mkdir(path, { recursive })` | write | `Promise<void>` |
+| `remove(path, { recursive })` | write | `Promise<void>`; a symlink is removed, not its target |
+
+```ts
+// make-report.ts: read every .csv under ./data, write one summary per file under ./out
+export default async function () {
+  const done = [];
+  for await (const entry of sugarbun.walk("./data", { includeDirs: false, exts: [".csv"] })) {
+    const rows = (await sugarbun.readTextFile(entry.path)).trim().split("\n").length;
+    const target = entry.path.replace("./data", "./out") + ".json";
+    await sugarbun.mkdir(target.slice(0, target.lastIndexOf("/")), { recursive: true });
+    await sugarbun.writeTextFile(target, JSON.stringify({ rows }));
+    done.push(target);
+  }
+  return done;
+}
+```
+
+```bash
+sugarbun run make-report.ts --allow-read=./data --allow-write=./out
+```
+
+The rules:
+
+- Every path is resolved through its symlinks before the check. A symlink inside a granted directory that points outside it is refused, for reads and for writes, and so is a dangling one. `readDir` and `walk` report symlinks without following them.
+- `..` that climbs out of the grant is refused.
+- A granted directory must exist. `--allow-write` must name a directory, and that directory itself cannot be removed; everything under it can.
+- Failures are named like Deno's: `PermissionDenied`, `NotFound`, `AlreadyExists`, `NotADirectory`, `IsADirectory`, `DirectoryNotEmpty`. A path outside the grant is `PermissionDenied` whether or not it exists.
+- The async calls do the work on the worker's one thread and then settle the promise. A failure is a rejection, never a synchronous throw. The run's deadline and memory cap still apply.
+- There is no disk quota. A write grant can fill the disk it points at, up to the run's timeout.
 
 ## Fetch
 
@@ -340,7 +385,11 @@ sugarbun info
 | `deno run --allow-env=API_TOKEN tool.ts` | `sugarbun run tool.ts --allow-env=API_TOKEN` |
 | `deno run --allow-read=./notes tool.ts` | `sugarbun run tool.ts --allow-read=./notes` |
 | `Deno.env.get("API_TOKEN")` | `sugarbun.env.get("API_TOKEN")` |
-| `Deno.readTextFile("./notes/hello.txt")` | `sugarbun.readText("./notes/hello.txt")` |
+| `deno run --allow-write=./out tool.ts` | `sugarbun run tool.ts --allow-write=./out` |
+| `await Deno.readTextFile("./notes/hello.txt")` | `await sugarbun.readTextFile("./notes/hello.txt")` |
+| `await Deno.writeTextFile("./out/a.txt", s)` | `await sugarbun.writeTextFile("./out/a.txt", s)` |
+| `for await (const e of Deno.readDir(dir))` | `for await (const e of sugarbun.readDir(dir))` |
+| `walk(dir)` from `@std/fs` | `sugarbun.walk(dir)` |
 | `import x from "npm:my-tool-lib"` | `"my-tool-lib"` in `package.json`, then `import x from "my-tool-lib"` |
 | `import x from "https://example.com/x.ts"` | A real dependency in `package.json` and the lockfile. URL imports are rejected. |
 | `console.log(result)` as the output | `return result`. stdout is the JSON return value. `console.log` is stderr. |

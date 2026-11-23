@@ -127,6 +127,7 @@ pub struct Grants {
     pub net_hosts: Vec<String>,
     pub env_names: Vec<String>,
     pub read_prefixes: Vec<PathBuf>,
+    pub write_prefixes: Vec<PathBuf>,
 }
 
 pub struct Limits {
@@ -220,7 +221,7 @@ One worker, one script. Parallel tools are parallel processes.
 
 ### `sugarbun-ffi`
 
-A C header for `bundle`, `run`, and `eval`. The real header is `crates/sugarbun-ffi/include/sugarbun.h` (ABI version 5). Original sketch:
+A C header for `bundle`, `run`, and `eval`. The real header is `crates/sugarbun-ffi/include/sugarbun.h` (ABI version 6). Original sketch:
 
 ```c
 typedef struct sugarbun_engine sugarbun_engine;

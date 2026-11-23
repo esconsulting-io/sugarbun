@@ -64,7 +64,7 @@ Call them from one thread at a time. This JavaScriptCore is not something to re-
 
 `sugarbun_bundle`, `sugarbun_inspect`, and `sugarbun_inspect_source` do not run guest code. They are the same as on Linux.
 
-The ABI version stays 5. `sugarbun_jsc_heap_symbols` is a new function; old callers ignore it.
+The ABI version was 5 then (it is 6 since `sugarbun_config.write_prefixes`). `sugarbun_jsc_heap_symbols` is a new function; old callers ignore it.
 
 ## Build
 

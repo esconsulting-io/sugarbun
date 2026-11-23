@@ -74,6 +74,9 @@ pub struct Init {
     pub env: Vec<(String, Option<String>)>,
     /// Canonical absolute prefixes.
     pub read_prefixes: Vec<String>,
+    /// Canonical absolute prefixes the guest may write under.
+    #[serde(default)]
+    pub write_prefixes: Vec<String>,
     /// Cap on each `fetch` request body, in bytes.
     pub max_body: usize,
 }
@@ -158,6 +161,8 @@ pub enum ParentMsg {
         args: String,
         env: Vec<(String, Option<String>)>,
         read_prefixes: Vec<String>,
+        #[serde(default)]
+        write_prefixes: Vec<String>,
         max_body: usize,
         max_stdout: usize,
         max_stderr: usize,

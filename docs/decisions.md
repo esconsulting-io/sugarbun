@@ -446,6 +446,8 @@ The parent enforces this. The worker forwards the method, the URL, the headers, 
 
 **Default:** read only, through `sugarbun.readText` and `sugarbun.readBytes`. `--allow-read` takes path prefixes. Canonicalize, then reject anything that escapes the prefix, including through symlinks. No write, no delete, no directory listing in the first cut.
 
+**Since 2026-11-23 (proposal):** `--allow-write=DIR` grants create, write, and remove under a directory, recursively, separate from `--allow-read` as in Deno. The guest API is Deno's file calls on `sugarbun` (`readTextFile`, `readFile`, `readDir`, `stat`, `writeTextFile`, `writeFile`, `mkdir`, `remove`, each with a `...Sync` form) plus `walk`, the shape of Deno std's. `readDir` and `walk` need `--allow-read`. The async forms are promise wrappers over synchronous host calls on the worker thread. Still no `Deno` object. Python `allow_write`, serve `allow_write`, C `sugarbun_config.write_prefixes` (ABI 6). See [getting started](getting-started.md#files) and [security](security.md).
+
 ### Sandbox and limits
 
 **14. What are the default caps, and what happens when a cgroup is unavailable?**

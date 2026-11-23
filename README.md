@@ -10,7 +10,7 @@ Oh and did we mention it's a lot safer?
 
 - Simple CLI based on `deno run`. It'll even bundle your module all together for you so you don't have to do it yourself. 
 - The engine is JavaScriptCore, which you likely already have on your machine. It's built into macOS or a simple package install on Linux.
-- Permissions start at deny. You have to opt-in to access anything else like network, environment variables, or files. Everything stays off.
+- Permissions start at deny. You have to opt-in to access anything else like network, environment variables, or files. Everything stays off. `--allow-read=DIR` and `--allow-write=DIR` open a directory tree, with Deno's async file calls (`sugarbun.readTextFile`, `writeTextFile`, `readDir`, `walk`, ...).
 - Packages are a normal `package.json` and a lockfile, installed by you. SugarBun never runs npm. It bundles from your `node_modules`, reads only inside the tool's project root (the nearest `package.json` directory, never `$HOME` or `/`), and refuses lockfile sources that aren't `https` registry tarballs.
 - The result is JSON on stdout. Logs stay on stderr. One run, one worker, then it exits.
 - Toolkits: a module whose exported functions are tools, in AgentFlow's JSDoc format. `sugarbun inspect` reports their names, schemas, and raw tags without running anything, `sugarbun run --export NAME` calls one, and a warm worker (`sugarbun serve`, Python `Worker`) is bound to one bundle and runs every call in a fresh JavaScript context. Grants come only from the caller; tools can call back to the host with `sugarbun.hostCall`. See [Toolkits](docs/getting-started.md#toolkits).
@@ -30,7 +30,7 @@ You hand it a `.ts`, `.js`, `.mjs`, or `.cjs` file, or a `.sugar` file you alrea
 
 Does that sound great? Well, it also means there are several things SugarBun is not going to do for you. 
 
-- **Not Node.** No `fs`, no `process`, no `require("crypto")`. A package that needs a Node built-in fails the bundle, unless an npm package of that name (such as `buffer` or `events`) is installed. We inject some polyfills so check out the documentation but generally no Node apis are available. 
+- **Not Node.** No `fs` (the file calls live on `sugarbun`), no `process`, no `require("crypto")`. A package that needs a Node built-in fails the bundle, unless an npm package of that name (such as `buffer` or `events`) is installed. We inject some polyfills so check out the documentation but generally no Node apis are available. 
 - **Not a browser.** No DOM. Timers, `AbortController`, `atob`/`btoa`, `structuredClone`, Web Streams (`ReadableStream`, `TransformStream`, `TextDecoderStream`, ...), `Blob`, `File`, and `FormData` are there; the run deadline still bounds them. `Response.body` is a `ReadableStream`, but a response arrives whole, not chunk by chunk.
 
 

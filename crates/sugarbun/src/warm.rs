@@ -431,6 +431,7 @@ call sugarbun_eval or sugarbun_run_export, which run in-process"
             export: None,
             env: vec![],
             read_prefixes: vec![],
+            write_prefixes: vec![],
             max_body,
         };
         let sent = protocol::write_frame(&mut *w.writer.lock().unwrap(), &init, &[]);
@@ -491,6 +492,7 @@ call sugarbun_eval or sugarbun_run_export, which run in-process"
             )
         })?;
         grants.canonical_read_prefixes()?;
+        grants.canonical_write_prefixes()?;
         net::Client::new(grants).map_err(Error::Usage)?;
         if let Some(b) = &mut self.bound {
             if b.hash == artifact.hash {
@@ -606,6 +608,7 @@ call sugarbun_eval or sugarbun_run_export, which run in-process"
         let call_args = toolkit::map_args(tool, args)?;
         let grants = overrides.apply(&bound.grants);
         let prefixes = grants.canonical_read_prefixes()?;
+        let write_prefixes = grants.canonical_write_prefixes()?;
         let env = grants
             .env_names
             .iter()
@@ -621,6 +624,10 @@ call sugarbun_eval or sugarbun_run_export, which run in-process"
             args: call_args,
             env,
             read_prefixes: prefixes
+                .iter()
+                .map(|p| p.to_string_lossy().into_owned())
+                .collect(),
+            write_prefixes: write_prefixes
                 .iter()
                 .map(|p| p.to_string_lossy().into_owned())
                 .collect(),

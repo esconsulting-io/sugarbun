@@ -16,7 +16,7 @@
 //! {"op":"close"}
 //! ```
 //!
-//! Grants: `load` takes `allow_net`, `allow_env`, `allow_read`,
+//! Grants: `load` takes `allow_net`, `allow_env`, `allow_read`, `allow_write`,
 //! `allow_private_net`, `allow_private_hosts`, and `ca_certs`; a missing key
 //! grants nothing. A
 //! `call` may carry the same keys: a missing key keeps the load-time grant,
@@ -105,6 +105,16 @@ fn overrides(req: &Value) -> Result<GrantOverrides, Error> {
             Some(g.read_prefixes)
         }
     };
+    let write_prefixes = match strings(req, "allow_write")? {
+        None => None,
+        Some(paths) => {
+            let mut g = Grants::default();
+            for p in paths {
+                g.add_write_prefix(&p)?;
+            }
+            Some(g.write_prefixes)
+        }
+    };
     let ca_certs = match strings(req, "ca_certs")? {
         None => None,
         Some(paths) => {
@@ -138,6 +148,7 @@ fn overrides(req: &Value) -> Result<GrantOverrides, Error> {
         net,
         env_names,
         read_prefixes,
+        write_prefixes,
         allow_private_net,
         private_hosts,
         ca_certs,

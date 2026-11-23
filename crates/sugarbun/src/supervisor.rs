@@ -405,6 +405,7 @@ pub fn execute(
     }
     let max_body = limits.max_body_bytes();
     let prefixes = grants.canonical_read_prefixes()?;
+    let write_prefixes = grants.canonical_write_prefixes()?;
     let env = grants
         .env_names
         .iter()
@@ -419,6 +420,10 @@ pub fn execute(
         export: script.export,
         env,
         read_prefixes: prefixes
+            .iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect(),
+        write_prefixes: write_prefixes
             .iter()
             .map(|p| p.to_string_lossy().into_owned())
             .collect(),
