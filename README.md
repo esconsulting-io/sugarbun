@@ -13,7 +13,7 @@ Oh and did we mention it's a lot safer?
 - Permissions start at deny. You have to opt-in to access anything else like network, environment variables, or files. Everything stays off.
 - Packages are a normal `package.json` and a lockfile, installed by you. SugarBun never runs npm. It bundles from your `node_modules`, reads only inside the tool's project root (the nearest `package.json` directory, never `$HOME` or `/`), and refuses lockfile sources that aren't `https` registry tarballs.
 - The result is JSON on stdout. Logs stay on stderr. One run, one worker, then it exits.
-- Toolkits: a module whose exported functions are tools, in AgentFlow's JSDoc format. `sugarbun inspect` reports their names, schemas, and raw tags without running anything, `sugarbun run --export NAME` calls one, and a warm worker (`sugarbun serve`, Python `Worker`) is bound to one bundle and runs every call in a fresh JavaScript context. Grants come only from the caller; tools can call back to the host with `sugarbun.hostCall`. See [Toolkits](docs/getting-started.md#toolkits).
+- Toolkits: a module whose exported functions are tools, described with JSDoc and typed with TypeScript. `sugarbun inspect` reports their names, schemas, and raw tags without running anything, `sugarbun run --export NAME` calls one, and a warm worker (`sugarbun serve`, Python `Worker`) is bound to one bundle and runs every call in a fresh JavaScript context. Grants come only from the caller; tools can call back to the host with `sugarbun.hostCall`. See [Toolkits](docs/getting-started.md#toolkits).
 - The core is Rust. Python can call it. The license is MIT.
 
 ## Overview
@@ -30,7 +30,7 @@ You hand it a `.ts`, `.js`, `.mjs`, or `.cjs` file, or a `.sugar` file you alrea
 
 Does that sound great? Well, it also means there are several things SugarBun is not going to do for you. 
 
-- **Not Node.** No `fs`, no `process`, no `require("crypto")`. A package that needs a Node built-in fails the bundle, unless an npm package of that name (such as `buffer` or `events`) is installed. We inject some polyfills so check out the documentation but generally no Node apis are available. 
+- **Not Node.** No `fs`, no `process`, no `require("crypto")`. A package that needs a Node built-in fails the bundle, unless an npm package of that name (such as `buffer` or `events`) is installed. SugarBun provides Web APIs (fetch, WebCrypto, streams, and so on), not Node ones; the full list is in [the design doc](docs/design.md#host-globals). 
 - **Not a browser.** No DOM. Timers, `AbortController`, `atob`/`btoa`, `structuredClone`, `performance.now()`, WebAssembly, Web Streams (`ReadableStream`, `TransformStream`, `TextDecoderStream`, ...), `Blob`, `File`, and `FormData` are there; the run deadline still bounds them. `Response.body` is a `ReadableStream`, but a response arrives whole, not chunk by chunk.
 
 
@@ -85,7 +85,7 @@ pip install sugarbun
 
 That wheel is the install we are aiming at. It carries the `sugarbun` CLI, so Python `run` doesn't depend on `PATH`. macOS and glibc Linux. Not Windows.
 
-On Linux you also install the distro `libjavascriptcoregtk`, with apt or yum. The wheel does not include that library, and we do not build WebKit. Debian 13 is the image this plan pins. Package names, the wheel policy, and what a future build needs are in [Prerequisites](docs/decisions.md#prerequisites).
+On Linux you also install the distro `libjavascriptcoregtk`, with apt or yum. The wheel does not include that library, and we do not build WebKit. Debian 13 and Ubuntu 24.04 are the tested distributions. The wheel policy is in [the design doc](docs/design.md#design-rules).
 
 From source on Linux:
 
@@ -103,5 +103,5 @@ On Linux the memory and CPU caps are a cgroup when `SUGARBUN_CGROUP` points at a
 
 Sugarbun is a project of [esconsulting-io](https://github.com/esconsulting-io). Copyright 2026. The license on this repository is [MIT](LICENSE).
 
-On Linux the binary links `libjavascriptcoregtk` and GLib as shared libraries. Those stay under their own LGPL and BSD terms. We don't vendor them, and we don't statically link them. The details are in [docs/decisions.md](docs/decisions.md).
+On Linux the binary links `libjavascriptcoregtk` and GLib as shared libraries. Those stay under their own LGPL and BSD terms. We don't vendor them, and we don't statically link them. The details are in [docs/design.md](docs/design.md#licensing).
 

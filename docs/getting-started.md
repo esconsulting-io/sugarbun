@@ -1,12 +1,12 @@
 # Getting started
 
-Every example on this page is the contract. They run on Linux from a source build today. macOS passes the test suite in CI only. Where the first version differs, [implementation](implementation.md) says so. On Linux, isolated runs need a delegated cgroup: `scripts/setup-cgroup.sh -- sugarbun run hello.ts`. The short page is the [README](../README.md). Settled calls and the questions still open are in [decisions](decisions.md).
+Every example on this page is the contract. They run on Linux from a source build today. macOS passes the test suite in CI. On Linux, isolated runs need a delegated cgroup: `scripts/setup-cgroup.sh -- sugarbun run hello.ts`. The short page is the [README](../README.md). The design rules, defaults, and known limitations are in [design](design.md).
 
 A tool is a module whose default export is a function. sugarbun calls it. `JSON.stringify` of the return value is the only thing that lands on stdout. `console.log` and `console.error` go to stderr, so a log line can't sneak into the result. A throw leaves stdout empty, prints the error on stderr, and exits non-zero. The return value has to be JSON: null, bool, number, string, array, or object. A function or a bigint fails the run; returning nothing (`undefined`) gives `null`.
 
 No allow flags means no network, no environment variables, and no filesystem. You opt in.
 
-Install is on the [README](../README.md#installation). It is planned, not published: `pip install sugarbun`, macOS and glibc Linux, and on Linux the distro `libjavascriptcoregtk`. We don't ship that library and we don't build WebKit.
+Install is on the [README](../README.md#installation): `pip install sugarbun`, macOS and glibc Linux, and on Linux the distro `libjavascriptcoregtk`. We don't ship that library and we don't build WebKit.
 
 ## Hello world
 
@@ -56,7 +56,7 @@ sugarbun run show-env.ts --allow-env=API_TOKEN
 sugarbun run read-note.ts --allow-read=./notes
 ```
 
-`--allow-read` is read only. There is no write flag in the first cut. Miss a flag and the answer is no. There is no second permission prompt.
+`--allow-read` is read only. There is no write flag. Miss a flag and the answer is no. There is no second permission prompt.
 
 ## Environment
 
@@ -107,7 +107,7 @@ export default async function () {
 sugarbun run lookup.ts --allow-net=api.example.com
 ```
 
-`fetch("https://other.example.com")` fails in that run. The rule is `https` only, exact host and port (a bare host means port 443; write `--allow-net=api.example.com:8443` for another port), and a redirect checked again against the same list. An IP literal works only when that exact address is listed, and private, loopback, and metadata addresses stay blocked unless `--allow-private-net` is set. To open only some names, list them with `--allow-private-host=printer.local` (Python `allow_private_hosts=[...]`, C `sugarbun_config.private_hosts`): those names may resolve to private addresses, and every other granted host stays public-only. For a server with a private CA, `--ca-cert=ca.pem` adds that certificate to the built-in Mozilla roots. An `AbortSignal` passed to `fetch` cancels the request in the parent. The full rule is [question 10](decisions.md#open-questions). How the parent and the worker pass the request is in [architecture](architecture.md).
+`fetch("https://other.example.com")` fails in that run. The rule is `https` only, exact host and port (a bare host means port 443; write `--allow-net=api.example.com:8443` for another port), and a redirect checked again against the same list. An IP literal works only when that exact address is listed, and private, loopback, and metadata addresses stay blocked unless `--allow-private-net` is set. To open only some names, list them with `--allow-private-host=printer.local` (Python `allow_private_hosts=[...]`, C `sugarbun_config.private_hosts`): those names may resolve to private addresses, and every other granted host stays public-only. For a server with a private CA, `--ca-cert=ca.pem` adds that certificate to the built-in Mozilla roots. An `AbortSignal` passed to `fetch` cancels the request in the parent. The full rule is in [security](security.md#network). How the parent and the worker pass the request is in [architecture](architecture.md).
 
 ## WebCrypto
 
@@ -127,7 +127,7 @@ export default async function () {
 sugarbun run digest.ts
 ```
 
-`crypto.subtle`, `crypto.getRandomValues`, and `crypto.randomUUID` are the three calls. Which algorithms land in the first cut is [question 50](decisions.md#open-questions). SHA-256 is where the plan starts.
+`crypto.subtle`, `crypto.getRandomValues`, and `crypto.randomUUID` are the three calls. `subtle` supports SHA-256/384/512 digests, HMAC, AES-GCM, and ECDSA P-256; anything else throws `NotSupportedError`. The full list is in [design](design.md#design-rules).
 
 ## An npm package
 
@@ -169,7 +169,7 @@ If `my-tool-lib` imports `node:fs`, or touches an unbound `process` when it load
 
 ## Check, then bundle
 
-`sugarbun check` does the same lockfile check, confined bundle, and Node-builtin checks, and it writes nothing. Shipping `check` is still [question 44](decisions.md#open-questions). The default in that question is yes.
+`sugarbun check` does the same lockfile check, confined bundle, and Node-builtin checks, and it writes nothing.
 
 ```bash
 sugarbun check tool.ts
@@ -200,7 +200,7 @@ sugarbun run tool.ts --max-stdout-bytes=4194304 --max-stderr-bytes=65536
 
 `--max-body-mb` caps each `fetch` request body and each response body (default 1 MiB, at most 1024). Raise it for large uploads or long model responses.
 
-On Linux the memory and CPU caps are a cgroup on the worker. On macOS they are `setrlimit` plus a process-group kill for the clock. (In this first version, macOS memory is a parent-side watchdog, because macOS rejects `RLIMIT_AS`. See [implementation](implementation.md).) The flag names are the current default in the plan ([question 14](decisions.md#open-questions)).
+On Linux the memory and CPU caps are a cgroup on the worker. On macOS they are `setrlimit` for CPU time, a process-group kill for the clock, and a parent-side memory watchdog, because macOS rejects `RLIMIT_AS`. See [known limitations](design.md#known-limitations).
 
 ## Python
 
@@ -239,7 +239,7 @@ result = await sugarbun.run_async("lookup.ts", allow_net=["api.example.com"])
 
 ## Toolkits
 
-A toolkit is a module whose exported functions are tools, written the way AgentFlow writes them: a JSDoc block above each one, TypeScript types for the arguments. Exported function declarations are tools, and so are exported `const` arrow functions and function expressions (`export const name = (...) => ...`).
+A toolkit is a module whose exported functions are tools, described the usual way: a JSDoc block above each one, TypeScript types for the arguments. Exported function declarations are tools, and so are exported `const` arrow functions and function expressions (`export const name = (...) => ...`).
 
 ```ts
 /**
@@ -275,11 +275,11 @@ sugarbun bundle examples/toolkits/weather/weather.ts --toolkit -o weather.sugar
 sugarbun bundle - --toolkit --name=weather.ts -o weather.sugar < weather.ts
 ```
 
-A toolkit may import relative paths (`./`, `../`) and the modules you supply. Supply one with `--module=NAME=FILE`: an import of exactly `NAME` bundles `FILE`. That is how a host such as AgentFlow injects its SDK:
+A toolkit may import relative paths (`./`, `../`) and the modules you supply. Supply one with `--module=NAME=FILE`: an import of exactly `NAME` bundles `FILE`. That is how a host injects its own SDK:
 
 ```bash
-sugarbun bundle tools.ts --toolkit --module=@agentflow/sandbox=agentflow-sdk.ts -o tools.sugar
-sugarbun inspect tools.ts --module=@agentflow/sandbox
+sugarbun bundle tools.ts --toolkit --module=@my-host/sdk=host-sdk.ts -o tools.sugar
+sugarbun inspect tools.ts --module=@my-host/sdk
 ```
 
 `export default`, overloaded exports, `export declare function`, and destructured or rest parameters are errors in a toolkit. A tool that returns nothing returns `null`.

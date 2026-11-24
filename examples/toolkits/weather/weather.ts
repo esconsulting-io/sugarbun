@@ -1,4 +1,4 @@
-// A toolkit in AgentFlow's format: every exported function (a declaration,
+// A toolkit: every exported function (a declaration,
 // or a const arrow or function expression) is a tool, its JSDoc is the
 // tool's metadata, and its TypeScript parameter types become the tool's
 // args_schema. No npm packages; one relative import.
@@ -9,7 +9,7 @@
 //     --args '{"latitude": 59.91, "longitude": 10.75}'
 //
 // SugarBun reports tags such as @allowNet and @tags raw and grants nothing
-// from them: a host (AgentFlow) reads get_forecast's @allowNet and passes
+// from them: the embedding host reads get_forecast's @allowNet and passes
 // that host as the call's network grant.
 
 import { round, summarizeDay } from "./format.ts";

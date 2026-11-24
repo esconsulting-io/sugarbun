@@ -1,7 +1,7 @@
 //! The byte-level half of WebCrypto. The JavaScript half (`CryptoKey`,
 //! `SubtleCrypto`, usages, promises) is in the prelude.
 //!
-//! First cut, per the plan: SHA-256, SHA-384, SHA-512, HMAC, AES-GCM, and
+//! Supported: SHA-256, SHA-384, SHA-512, HMAC, AES-GCM, and
 //! ECDSA P-256. Bytes come from the OS CSPRNG through `getrandom`.
 
 use aes_gcm::aead::{AeadInPlace, KeyInit};

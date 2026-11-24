@@ -167,7 +167,7 @@ fn name_tag() {
         one("/** @name lookup_city */\nexport function f() {}").name,
         "lookup_city"
     );
-    // An empty @name falls back to the export name, as in AgentFlow.
+    // An empty @name falls back to the export name.
     let t = one("/** @name */\nexport function get_weather() {}");
     assert_eq!(t.name, "get_weather");
     assert_eq!(tags(&t), [("name".into(), "".into())]);
@@ -441,7 +441,7 @@ fn import_policy_allows_relative_and_embedder_modules() {
 }
 
 #[test]
-fn syntax_errors_use_agentflow_wording() {
+fn syntax_errors_use_the_documented_wording() {
     let i = inspect("export function f( {\n");
     assert!(i.tools.is_empty());
     let d = &i.diagnostics[0];

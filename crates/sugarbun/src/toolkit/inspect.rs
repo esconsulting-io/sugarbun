@@ -3,8 +3,7 @@
 //! Only code facts come out: each tool's name, description, parameter
 //! names, an input schema from the TypeScript types (or literal defaults),
 //! and the raw JSDoc tags. What a tag such as `@allowNet` means is the
-//! host's business. Error messages use AgentFlow's wording where AgentFlow
-//! has one.
+//! host's business.
 
 use std::collections::{HashMap, HashSet};
 
