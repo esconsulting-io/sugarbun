@@ -706,3 +706,51 @@ export default function (arg?: { add?: number }) {
     t.run(&["eval", "1 + 1", "--stateful"])
         .fails_with(2, "--stateful applies to serve only");
 }
+
+#[test]
+fn stateful_reset_rejects_dangling_host_calls() {
+    let t = Tool::new();
+    t.file(
+        "dangling.ts",
+        r#"
+let pending: Promise<unknown> | undefined;
+
+export function start() {
+  pending = sugarbun.hostCall("never");
+  return "started";
+}
+
+export async function check() {
+  try {
+    await pending;
+    return "settled";
+  } catch (e: any) {
+    return e?.message ?? String(e);
+  }
+}
+"#,
+    );
+    let mut s = Serve::start(&t.path(), &["--stateful"]);
+    let r = s.send(json!({"op": "load", "path": "dangling.ts"}));
+    assert_eq!(r["ok"], true, "{r}");
+
+    // Start a fire-and-forget host call and let the first call return without answering it.
+    s.write(json!({"op": "call", "export": "start"}));
+    let mut done = None;
+    for _ in 0..2 {
+        let msg = s.read();
+        if msg.get("host_call").is_some() {
+            continue;
+        }
+        done = Some(msg);
+        break;
+    }
+    let done = done.expect("start call result");
+    assert_eq!(done["ok"], true, "{done}");
+    assert_eq!(done["value"], json!("started"));
+
+    // Next call's reset() should reject the stale hostCall promise rather than leaving it hanging.
+    let r = s.send(json!({"op": "call", "export": "check", "timeout_s": 2.0}));
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(r["value"], json!("the previous call ended"));
+}

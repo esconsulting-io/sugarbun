@@ -383,7 +383,9 @@ fn warm(
 
 /// Stateful warm loop: one global context and loaded module kept alive across
 /// calls, while grants, stderr capture, and pending async handles reset per
-/// call.
+/// call. Module-level state and `globalThis` (including anything cached from a
+/// prior call's `env`/`read` grants) are not reset; embedders must not reuse
+/// one stateful worker across callers with differing grants.
 fn warm_stateful(
     mut chan: UnixStream,
     rx: &Inbox,

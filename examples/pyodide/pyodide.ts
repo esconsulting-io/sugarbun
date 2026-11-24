@@ -23,7 +23,6 @@ type Args = {
 };
 
 let pyodidePromise: ReturnType<typeof loadPyodide> | undefined;
-let currentStdout: string[] = [];
 
 function getPyodide() {
   if (!pyodidePromise) {
@@ -32,7 +31,6 @@ function getPyodide() {
       // Pyodide would load its Emscripten module with import(url); hand over
       // the bundled one instead.
       createPyodideModule,
-      stdout: (line: string) => currentStdout.push(line),
       stderr: (line: string) => console.error(line),
     }).catch((err) => {
       pyodidePromise = undefined;
@@ -46,7 +44,6 @@ export default async function ({ code }: Args) {
   if (typeof code !== "string") throw new TypeError('pass the program as {"code": "..."}');
 
   const stdout: string[] = [];
-  currentStdout = stdout;
   const pyodide = await getPyodide();
 
   // `import pandas` is enough: Pyodide fetches the packages a program imports.
@@ -59,11 +56,13 @@ export default async function ({ code }: Args) {
   // imported modules (sys.modules) stay warm.
   const globals = pyodide.toPy({});
   let value;
+  pyodide.setStdout({ batched: (line: string) => stdout.push(line) });
   try {
     value = await pyodide.runPythonAsync(code, { globals });
     const result = value?.toJs ? value.toJs({ dict_converter: Object.fromEntries }) : value;
     return { stdout: stdout.join("\n"), result: result ?? null };
   } finally {
+    pyodide.setStdout();
     value?.destroy?.();
     globals.destroy();
   }

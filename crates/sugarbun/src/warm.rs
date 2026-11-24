@@ -64,6 +64,11 @@ pub struct WorkerOptions {
     pub max_stderr_bytes: usize,
     /// Keep one JavaScriptCore global context and loaded module across calls
     /// instead of starting a fresh context per call. Off by default.
+    ///
+    /// Grants, stderr capture, and pending async handles still reset per call,
+    /// but `globalThis` and module-level state (including values cached from a
+    /// prior call's `env`/`read` grants) persist. Do not share one stateful
+    /// worker across untrusted callers or differing grant boundaries.
     pub stateful: bool,
 }
 

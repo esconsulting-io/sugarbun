@@ -1575,11 +1575,16 @@
     },
     reset() {
       timers.clear();
-      for (const p of pending.values()) {
-        if (p.onAbort) p.signal.removeEventListener("abort", p.onAbort);
-      }
+      const stale = new Error("the previous call ended");
+      const staleFetches = [...pending.values()];
       pending.clear();
+      for (const p of staleFetches) {
+        if (p.onAbort) p.signal.removeEventListener("abort", p.onAbort);
+        p.reject(stale);
+      }
+      const staleHost = [...hostPending.values()];
       hostPending.clear();
+      for (const p of staleHost) p.reject(stale);
     },
     finishEval(value) {
       report(value);
