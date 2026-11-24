@@ -3,9 +3,9 @@ name: ci
 on:
   push:
     branches: [main]
-    paths-ignore: ['**/*.md', 'docs/**', 'LICENSE']
+    paths-ignore: ['**/*.md', '**/*.yml', '**/*.yaml', 'docs/**', 'LICENSE']
   pull_request:
-    paths-ignore: ['**/*.md', 'docs/**', 'LICENSE']
+    paths-ignore: ['**/*.md', '**/*.yml', '**/*.yaml', 'docs/**', 'LICENSE']
 
 jobs:
   linux:
