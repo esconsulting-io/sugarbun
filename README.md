@@ -73,7 +73,7 @@ sugarbun run tool.ts --allow-net=api.example.com
 
 Fetch, env, files, WebCrypto, npm, `check`, `.sugar`, limits, Python, and the rest of that translation are in [Getting started](docs/getting-started.md). They run from a source build today (see below).
 
-Runnable examples, including the Vercel AI SDK against OpenRouter, are in [examples/](examples/README.md).
+Runnable examples, including the Vercel AI SDK against OpenRouter and Python (pandas) through Pyodide, are in [examples/](examples/README.md).
 
 ## Installation
 
