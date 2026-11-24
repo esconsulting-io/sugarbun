@@ -26,7 +26,7 @@ A version with a `-` (`0.1.0-rc.1`) makes a GitHub prerelease.
 | `sugarbun-<v>.tar.gz` | The sdist |
 | `sugarbun-<v>-x86_64-unknown-linux-gnu.tar.gz` | The CLI: `sugarbun`, `LICENSE`, `README.md` |
 | `sugarbun-<v>-aarch64-unknown-linux-gnu.tar.gz` | Same, arm64 |
-| `sugarbun-<v>-{aarch64,x86_64}-apple-darwin.tar.gz` | The signed, notarized macOS CLI. Only when the Apple secrets are set |
+| `sugarbun-<v>-{aarch64,x86_64}-apple-darwin.tar.gz` | The macOS CLI (signed and notarized when the macOS signing and App Store Connect API key secrets are set; otherwise unsigned with a warning) |
 | `sugarbun-<v>-aarch64-linux-android.tar.gz` | `libsugarbun.so`, `libjsc.so`, `libc++_shared.so`, `include/sugarbun.h`, a small harness. See [android](android.md) |
 | `sugarbun-<v>-x86_64-linux-android.tar.gz` | Same, for the emulator and x86_64 devices |
 | `<file>.sha256`, `SHA256SUMS` | SHA-256 of every asset, `sha256sum -c` format |
@@ -56,11 +56,10 @@ To test with TestPyPI first, register the same publisher on test.pypi.org and te
 
 ## macOS CLI (signing and notarization)
 
-The `macos` job is skipped unless all five secrets below exist. No unsigned macOS binary is ever uploaded. When the secrets exist, the job does the following:
+The `macos` job always builds `aarch64-apple-darwin` and `x86_64-apple-darwin` on `macos-15`, smoke-tests the arm64 binary, and packages both tarballs:
 
-1. Builds `aarch64-apple-darwin` and `x86_64-apple-darwin` on `macos-15`.
-2. Signs each binary with the Developer ID Application certificate. It uses the hardened runtime, a secure timestamp, and `scripts/macos-entitlements.plist`, which grants `com.apple.security.cs.allow-jit` for JavaScriptCore's JIT and nothing else.
-3. Notarizes each binary with `notarytool`, runs the arm64 binary once, and only then packages both tarballs.
+1. If `MACOS_CERTIFICATE_P12` is set, it signs each binary with the Developer ID Application certificate (`MACOS_SIGNING_IDENTITY`), hardened runtime, a secure timestamp, and `scripts/macos-entitlements.plist` (which grants `com.apple.security.cs.allow-jit` for JavaScriptCore's JIT and nothing else). If `MACOS_CERTIFICATE_P12` is unset, it emits a warning and uploads unsigned tarballs.
+2. If `APPLE_API_KEY_P8`, `APPLE_API_KEY_ID`, and `APPLE_API_ISSUER_ID` are set, it notarizes each signed binary with `xcrun notarytool` using the App Store Connect API key. If those secrets are unset, it emits a warning and skips notarization.
 
 A bare Mach-O cannot be stapled, so Gatekeeper checks the notarization ticket online.
 
@@ -68,13 +67,14 @@ Add these under Settings → Secrets and variables → Actions → Secrets:
 
 | Secret | Value |
 | --- | --- |
-| `APPLE_CERTIFICATE_P12` | Base64 of the exported "Developer ID Application" certificate and private key: `base64 -i DeveloperID.p12 \| pbcopy` |
-| `APPLE_CERTIFICATE_PASSWORD` | The password you set when exporting that `.p12` |
-| `APPLE_TEAM_ID` | The 10-character Team ID (developer.apple.com → Membership). The job checks that the certificate belongs to this team |
-| `APPLE_ID` | The Apple ID email used for notarization |
-| `APPLE_APP_SPECIFIC_PASSWORD` | An app-specific password for that Apple ID (account.apple.com → Sign-In and Security → App-Specific Passwords) |
+| `MACOS_CERTIFICATE_P12` | Base64 of the exported "Developer ID Application" certificate and private key: `base64 -i DeveloperID.p12 \| pbcopy` |
+| `MACOS_CERTIFICATE_PASSWORD` | The password you set when exporting that `.p12` |
+| `MACOS_SIGNING_IDENTITY` | The signing identity name (e.g. `Developer ID Application: ... (TEAMID)`) or SHA-1 hash |
+| `APPLE_API_KEY_P8` | Base64 of the App Store Connect API private key `.p8` file: `base64 -i AuthKey_XXXXXXXXXX.p8 \| pbcopy` |
+| `APPLE_API_KEY_ID` | The App Store Connect API Key ID |
+| `APPLE_API_ISSUER_ID` | The App Store Connect API Issuer ID (UUID) |
 
-Getting the certificate: in Xcode → Settings → Accounts → Manage Certificates, add a "Developer ID Application" certificate. This needs the Account Holder role on a paid Apple Developer Program team. Then, in Keychain Access, export the certificate together with its private key as a `.p12`.
+Getting the certificate: in Xcode → Settings → Accounts → Manage Certificates, add a "Developer ID Application" certificate. This needs the Account Holder role on a paid Apple Developer Program team. Then, in Keychain Access, export the certificate together with its private key as a `.p12`. Create the App Store Connect API key under App Store Connect → Users and Access → Integrations → App Store Connect API.
 
 The first run after adding the secrets can be a dry run. The signed tarballs appear in the `macos` and `release-assets` workflow artifacts.
 
