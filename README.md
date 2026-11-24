@@ -31,7 +31,7 @@ You hand it a `.ts`, `.js`, `.mjs`, or `.cjs` file, or a `.sugar` file you alrea
 Does that sound great? Well, it also means there are several things SugarBun is not going to do for you. 
 
 - **Not Node.** No `fs`, no `process`, no `require("crypto")`. A package that needs a Node built-in fails the bundle, unless an npm package of that name (such as `buffer` or `events`) is installed. We inject some polyfills so check out the documentation but generally no Node apis are available. 
-- **Not a browser.** No DOM. Timers, `AbortController`, `atob`/`btoa`, `structuredClone`, Web Streams (`ReadableStream`, `TransformStream`, `TextDecoderStream`, ...), `Blob`, `File`, and `FormData` are there; the run deadline still bounds them. `Response.body` is a `ReadableStream`, but a response arrives whole, not chunk by chunk.
+- **Not a browser.** No DOM. Timers, `AbortController`, `atob`/`btoa`, `structuredClone`, `performance.now()`, WebAssembly, Web Streams (`ReadableStream`, `TransformStream`, `TextDecoderStream`, ...), `Blob`, `File`, and `FormData` are there; the run deadline still bounds them. `Response.body` is a `ReadableStream`, but a response arrives whole, not chunk by chunk.
 
 
 Also not a package manager, a test runner, or a language server. If you want those things then you are writing a whole JavaScript/Typescript application and you are in the wrong place (maybe get the bun without all the sugar).

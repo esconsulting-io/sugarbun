@@ -39,6 +39,10 @@ Luke answered every call this page used to list as open (2026-10-26). Those answ
   - Timers: `setTimeout`, `clearTimeout`, `setInterval`, `clearInterval`, bounded by the run deadline.
   - `queueMicrotask`, `atob`, `btoa`, `structuredClone`.
   - `TextEncoder`, `TextDecoder` (including `{ stream: true }`), `URL`, `URLSearchParams`, `DOMException`, `crypto`, `CryptoKey`, `SubtleCrypto`, `sugarbun`.
+    - `TextDecoder` decodes UTF-8, UTF-16LE, UTF-16BE, and windows-1252, under every WHATWG label for them (`latin1`, `ascii`, and `iso-8859-1` are windows-1252 in the Encoding spec). Any other label is a `RangeError`. Emscripten and Pyodide decode Python strings as `utf-16le` and `latin1`.
+  - `performance.now()` and `performance.timeOrigin`. `now()` is a monotonic host clock, in milliseconds since the context was made, at 100 µs resolution. There are no marks, measures, or entries.
+  - `WebAssembly.compile`, `instantiate`, `compileStreaming`, and `instantiateStreaming` are the prelude's. JavaScriptCore delivers an asynchronous compile's result through its run loop, which the worker does not run, so the engine's own promises never settled. The prelude's versions compile with the synchronous `WebAssembly.Module` and `Instance` constructors and return promises. The streaming forms take a `Response` or a promise of one, reject on a non-ok status, and do not check the content type. A worker runs one tool, so there is no other work for a background compile to overlap with.
+  - `import.meta` is an object with a null prototype and `url: "sugarbun:bundle"`. A classic script cannot contain `import.meta`, so the wrap step rewrites each one to a binding of the same length, which keeps source map columns right on long minified lines. The whole bundle shares one object, because it is one script.
   - Web Streams: `ReadableStream`, `WritableStream`, `TransformStream`, their readers, writers, and controllers, and `ByteLengthQueuingStrategy` / `CountQueuingStrategy`, from [web-streams-polyfill](https://github.com/MattiasBuelens/web-streams-polyfill) 4.3.0 (MIT), vendored unmodified as `crates/sugarbun/src/worker/web-streams-polyfill.js`. The prelude evaluates it the first time one of these globals is read, so a tool that never touches streams does not parse it. `TextEncoderStream` and `TextDecoderStream` are sugarbun's, built on its `TransformStream`.
   - `Blob`, `File`, and `FormData`. `fetch` sends a `Blob` with its type and a `FormData` as `multipart/form-data` with a random boundary. `Response`/`Request` have `blob()` and `formData()` (multipart and urlencoded).
 - Bodies. `Response.body` and `Request.body` are `ReadableStream`s, for fetched responses and for ones the guest builds. A buffered body is one chunk, then close. A guest can construct a `Response` or `Request` from a `ReadableStream`. A body is single-use: reading it through `.body`, `text()`, `json()`, `arrayBuffer()`, `bytes()`, `blob()`, or `formData()` sets `bodyUsed`, a second read throws `TypeError`, and `text()` on a locked stream throws. `clone()` tees a stream body. A `null` body, a GET/HEAD request, and a 204/205/304 response have `body === null`. A `ReadableStream` request body is read to the end in the worker, under the body cap, and sent as one frame. The proxy protocol did not change. True chunked streaming is not built: a response arrives whole, so `streamText` sees every event at once.
@@ -47,14 +51,16 @@ Luke answered every call this page used to list as open (2026-10-26). Those answ
 - Output caps: `--max-stdout-bytes` and `--max-stderr-bytes` (1 MiB each), in the CLI, the library's capture mode, the C ABI, and Python sync and async. Both pipes are drained continuously.
 - Both Node built-in layers:
   - Layer 1 is a rolldown resolve hook. It refuses every `node:*` specifier, URL imports, `jsr:`, `npm:`, and bare builtin names with no package of that name installed. Each error names the package, the file, the line, and the import. An installed package named after a builtin (`events`, `buffer`, ...) is bundled.
+    - A dynamic `import()` of a Node built-in in a dependency is a warning; see [Node built-ins in dependencies](#node-built-ins-in-dependencies).
   - Layer 2 is an SWC pass with scope resolution. It flags unbound `process`, `Buffer`, `require`, `__dirname`, `__filename`, `global`, and `setImmediate`.
     - A `typeof` check, an `x?.` use, and any use in the guarded rest of that expression or statement are warnings. The guarded rest is the right side of `&&`/`||`/`??`, and both branches of `?:`/`if`, for the same name.
     - An early exit guards the rest of its block. After `if (typeof X === "undefined") { ...; throw/return }` with no `else`, later uses of `X` in the same block (and in functions nested in it) are warnings. The test may be `typeof X === "undefined"`, `typeof X !== "object"` (or any other type name), or an `||` with one of those on either side (`settingValue != null || typeof process === "undefined"`). An `&&` counts only when both sides do. This is the shape of `loadApiKey` and `loadOptionalSetting` in `@ai-sdk/provider-utils`.
     - `globalThis.X`, `globalThis["X"]`, and `globalThis.X?.` are warnings: they read `undefined` here, not a ReferenceError.
     - The downleveled `X?.`, `X == null ? void 0 : X.y` (or `X === null || X === void 0 ? void 0 : ...`), is treated like `X?.`, a warning. tsup emits it for `process?.env.NODE_ENV` in `ai`'s `wrapGatewayError`.
-    - A bare `Buffer` in a dependency is a warning; see [Bare `Buffer` in dependencies](#bare-buffer-in-dependencies).
+    - An unguarded use in a dependency is a warning; see [Node built-ins in dependencies](#node-built-ins-in-dependencies).
     - Any other unguarded use is an error.
     - A `.sugar` run repeats layer 2 on `code`.
+  - A diagnostic prints its source line trimmed. A line over 160 characters is cut to 160 around the reported column, with `…` where text was left out. One line of minified code can be a whole package: before this, `sugarbun check` on a tool that imports Pyodide wrote 50 MB of warnings.
 - `.sugar` format 1. The bytes are canonical JSON, with a SHA-256 returned by `bundle` and never checked by `run`. An unknown format is refused. The shape of `code` (an async wrapper around the bundle) is internal.
 - The C ABI (`crates/sugarbun-ffi`, header `include/sugarbun.h` generated by cbindgen and checked by a test, ABI version 5):
   - `sugarbun_run` and `sugarbun_bundle`.
@@ -164,24 +170,36 @@ The review's medium and low items are not fixed in this PR, apart from M2 (cover
 - **M7:** cancelling during prepare. With no npm, this is now only the bundle step.
 - **L1 to L12.**
 
-## Bare `Buffer` in dependencies
+## Node built-ins in dependencies
 
-**For Luke to review.** `ai` always bundles `@ai-sdk/gateway`, and its `maybeEncodeFileParts` calls `Buffer.from(...)` with no guard. That runs only for the Vercel AI Gateway provider when a prompt has file parts. No guard rule can honestly call that use guarded, and failing the bundle would block every `ai` tool. So:
+**For Luke to review.** Packages built to run in several places reach for Node on their Node code path and nowhere else. They decide which path to take with a runtime flag, which no static rule can see through. Emscripten output and Pyodide are the clearest case: `pyodide.asm.mjs` names `process` and `setImmediate`, and `pyodide.mjs` has seven `await import("node:fs")`-style imports and a bare `__dirname`, all behind `IN_NODE` or `ENVIRONMENT_IS_NODE`. Failing the bundle on them blocks the package outright, though none of that code runs in sugarbun. So, in code the bundle places under a `node_modules` directory:
 
-- An unbound `Buffer` in code that the bundle's source map places under a `node_modules` directory is a **warning**: `unbound Node global "Buffer" in a dependency`. If that code runs, it throws a `ReferenceError`, the same as before.
-- An unbound `Buffer` in the tool's own code (any source outside `node_modules`) stays an **error**.
-- Only `Buffer` gets this. `process`, `require`, `global`, `__dirname`, `__filename`, and `setImmediate` in a dependency are still errors unless guarded.
-- Without a source map (a hand-made `.sugar` with none), nothing marks code as a dependency, so `Buffer` is an error.
+- **Layer 2.** An unguarded `process`, `Buffer`, `require`, `global`, `__dirname`, `__filename`, or `setImmediate` is a **warning**: `unbound Node global "process" in a dependency`. If that code runs, it throws a `ReferenceError`, the same as before. The source map decides what is a dependency; without one (a hand-made `.sugar`), nothing is, and these stay errors.
+- **Layer 1.** A dynamic `import()` of a Node built-in (`node:fs`, or a bare `fs` with no package of that name installed) is a **warning**: `package "pyodide" imports node:fs dynamically`. The import resolves to a module that throws `Error: node:fs is not available in sugarbun` when it is evaluated, so that `import()` rejects if it ever runs. In a toolkit, the toolkit import policy still refuses it.
+- In the tool's own code (anything outside `node_modules`), all of these stay **errors**. So do a static `import` or a `require` of a Node built-in anywhere, since those run when the module loads.
 
-The alternative is to keep it an error and have AI SDK tools install the `buffer` package and assign `globalThis.Buffer` themselves. That does not help here: layer 2 sees the bare identifier either way.
+This started with `Buffer` alone, for the AI SDK: `@ai-sdk/gateway`'s `maybeEncodeFileParts` calls `Buffer.from(...)` with no guard, on a path that runs only for the Vercel AI Gateway provider with file parts. The same reasoning covers the other names, so the rule no longer singles out `Buffer`.
+
+[decisions.md](decisions.md) still says, under layers 1 and 2 and question 42, that an unguarded use and every `node:*` import are errors. This section is the exception the code makes, as the `Buffer` one was.
 
 ## Calls in the AI SDK change for Luke to confirm
 
-- **Bare `Buffer` in dependencies is a warning** (above).
+- **Node built-ins in dependencies are warnings** (above). This began as bare `Buffer` only.
 - **The downleveled `X == null ? void 0 : X...` counts as `X?.`.** Both forms throw a `ReferenceError` if `X` is undeclared, and `X?.` was already a warning, so the compiled form gets the same treatment.
 - **A vendored polyfill for Web Streams**, loaded lazily. Question 40 was about Node polyfills. Streams are a Web API, like `URL`.
 - **`--max-body-mb` is 1 to 1024 MiB, a whole number.** The memory cap still applies, and a body sits in worker memory more than once while it is copied. The C ABI went to version 3, on top of the output caps' version 2.
 - **A stream request body is buffered in the worker** and refused once it passes the cap. A `duplex` option is accepted and ignored.
+
+## Calls in the bundled WebAssembly change for Luke to confirm
+
+These came out of running Pyodide ([examples/pyodide/](../examples/pyodide/README.md)) as an ordinary bundled package.
+
+- **Node built-ins in dependencies are warnings**, layer 1 dynamic imports included ([above](#node-built-ins-in-dependencies)).
+- **The asynchronous WebAssembly functions are the prelude's**, built on the synchronous constructors. The alternative is to run JavaScriptCore's run loop in the worker's job pump. That is backend-specific, and the pump cannot tell when a background compile is still pending, so it could not tell "waiting" from "never settles".
+- **`TextDecoder` gained UTF-16 and windows-1252.** Nothing else from the Encoding spec.
+- **`performance` has `now()` and `timeOrigin` only.** 100 µs resolution, like browsers.
+- **`import.meta` is defined**, with `url` set to `sugarbun:bundle`. There is no `import.meta.resolve`.
+- **sugarbun does not present itself as a web worker.** Pyodide needs `self`, `WorkerGlobalScope`, and `location` to choose its fetch-based loader. Defining those globally would change how every package detects its runtime, so the example sets them in its own `worker-shim.ts`.
 
 ## Stubbed or not built
 

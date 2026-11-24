@@ -3,18 +3,19 @@
 //! * [`wrap_esm`] turns the bundler's single ESM chunk into the classic
 //!   script the worker evaluates: the body runs inside an async function so
 //!   top-level `await` works, and the exports become its return value.
+//!   `import.meta` becomes a binding the wrapper defines.
 //! * [`check_script`] is layer 2: unbound references to Node globals.
 //!   Guarded uses warn: a `typeof` test, `X?.` (also as bundlers lower it,
 //!   `X == null ? void 0 : X.y`), `globalThis.X`, the guarded rest of an
 //!   expression or `if`, and the statements after an early exit such as
 //!   `if (typeof X === "undefined") throw ...`. Unguarded uses fail, except
-//!   a bare `Buffer` in code the source map places under `node_modules`.
+//!   that in code the source map places under `node_modules` they warn.
 
 use swc_common::sync::Lrc;
 use swc_common::{FileName, GLOBALS, Globals, Mark, SourceMap, Spanned, SyntaxContext};
 use swc_ecma_ast::{
-    DefaultDecl, Expr, Lit, MemberExpr, MemberProp, ModuleDecl, ModuleExportName, ModuleItem,
-    OptChainBase, OptChainExpr, Program, Stmt, UnaryExpr, UnaryOp,
+    DefaultDecl, Expr, Lit, MemberExpr, MemberProp, MetaPropExpr, MetaPropKind, ModuleDecl,
+    ModuleExportName, ModuleItem, OptChainBase, OptChainExpr, Program, Stmt, UnaryExpr, UnaryOp,
 };
 use swc_ecma_parser::{Parser, StringInput, Syntax};
 use swc_ecma_transforms_base::resolver;
@@ -25,7 +26,31 @@ use super::builtins::NODE_GLOBALS;
 
 /// First line of every wrapped script. It sits on its own line, so the
 /// bundler's source map shifts by exactly one generated line.
-pub const WRAP_HEAD: &str = "globalThis.__sugarbun_entry = (async function () { \"use strict\";\n";
+///
+/// A classic script cannot contain `import.meta`, and packages built for
+/// several runtimes do (Emscripten output reads `import.meta.url`). Each one
+/// becomes [`IMPORT_META`], defined here: an object with a null prototype and
+/// the bundle's URL, as in a module.
+pub const WRAP_HEAD: &str = "globalThis.__sugarbun_entry = (async function () { \"use strict\"; \
+     const $sugar$meta = Object.assign(Object.create(null), { url: \"sugarbun:bundle\" });\n";
+
+/// What `import.meta` becomes: as long as `import.meta`, so the columns after
+/// it on the line (one line of minified code can be the whole package) keep
+/// matching the bundler's source map.
+const IMPORT_META: &str = "$sugar$meta";
+const _: () = assert!(IMPORT_META.len() == "import.meta".len());
+
+/// The spans of every `import.meta` in the module.
+#[derive(Default)]
+struct ImportMetaFinder(Vec<swc_common::Span>);
+
+impl Visit for ImportMetaFinder {
+    fn visit_meta_prop_expr(&mut self, n: &MetaPropExpr) {
+        if n.kind == MetaPropKind::ImportMeta {
+            self.0.push(n.span);
+        }
+    }
+}
 
 pub fn wrap_esm(code: &str, display: &str) -> Result<String, Diagnostic> {
     let cm: Lrc<SourceMap> = Default::default();
@@ -149,6 +174,12 @@ pub fn wrap_esm(code: &str, display: &str) -> Result<String, Diagnostic> {
         }
     }
 
+    let mut metas = ImportMetaFinder::default();
+    module.visit_with(&mut metas);
+    for span in metas.0 {
+        edits.push((off(span.lo), off(span.hi), IMPORT_META.into()));
+    }
+
     edits.sort_by_key(|e| std::cmp::Reverse(e.0));
     let mut body = code.to_string();
     for (a, b, r) in edits {
@@ -225,10 +256,8 @@ struct Finder {
     guarded: Vec<Vec<String>>,
 }
 
-/// The Node global only a dependency may use unguarded (as a warning).
-const DEPENDENCY_WARNING_GLOBALS: &[&str] = &["Buffer"];
-
-fn is_dependency_path(path: &str) -> bool {
+/// Whether a source path is inside a package: any `node_modules` component.
+pub(crate) fn is_dependency_path(path: &str) -> bool {
     path.split(['/', '\\']).any(|c| c == "node_modules")
 }
 
@@ -616,23 +645,24 @@ pub fn check_script(code: &str, source_map: Option<&str>, display: &str) -> Vec<
                 let bundle_line = code
                     .lines()
                     .nth(line as usize - 1)
-                    .map(|l| l.trim().to_string());
+                    .map(|l| super::snippet(l, col as usize));
                 let mapped = map.as_ref().and_then(|m| {
                     let tok = m.lookup_token(line - 1, col)?;
                     let src = tok.get_source()?.to_string();
                     let snippet = tok
                         .get_source_view()
                         .and_then(|v| v.get_line(tok.get_src_line()))
-                        .map(|l| l.trim().to_string());
+                        .map(|l| super::snippet(l, tok.get_src_col() as usize));
                     Some((src, tok.get_src_line() + 1, tok.get_src_col() + 1, snippet))
                 });
                 let from_dependency = mapped.as_ref().is_some_and(|m| is_dependency_path(&m.0));
                 let (file, l, c, snippet) =
                     mapped.unwrap_or((display.to_string(), line, col + 1, bundle_line));
-                if is_error
-                    && from_dependency
-                    && DEPENDENCY_WARNING_GLOBALS.contains(&name.as_str())
-                {
+                // In a dependency, an unguarded Node global is a warning: it
+                // throws a ReferenceError only if that code runs, and code
+                // built for several runtimes reaches these names on its Node
+                // path alone, behind checks layer 2 cannot see.
+                if is_error && from_dependency && NODE_GLOBALS.contains(&name.as_str()) {
                     Diagnostic::warning(
                         &file,
                         l,
@@ -825,7 +855,7 @@ mod tests {
     }
 
     #[test]
-    fn bare_buffer_in_a_dependency_is_a_warning() {
+    fn bare_node_globals_in_a_dependency_are_warnings() {
         let map = |src: &str| {
             format!(r#"{{"version":3,"sources":["{src}"],"names":[],"mappings":"AAAA,MAAM"}}"#)
         };
@@ -833,24 +863,36 @@ mod tests {
         let run = |src: &str| check_script(code, Some(&map(src)), "t.js");
 
         let dep = run("node_modules/@ai-sdk/gateway/dist/index.mjs");
-        let dep_errors: Vec<_> = dep.iter().filter(|d| d.is_error()).collect();
-        assert_eq!(dep_errors.len(), 1, "{dep:?}");
-        assert!(dep_errors[0].message.contains("process"), "{dep:?}");
-        assert!(
-            dep.iter()
-                .any(|d| !d.is_error() && d.message.contains("\"Buffer\" in a dependency")),
-            "{dep:?}"
-        );
-        assert_eq!(
-            dep.iter().filter(|d| d.is_error()).count(),
-            1,
-            "process stays an error even in a dependency"
-        );
+        assert!(!dep.iter().any(|d| d.is_error()), "{dep:?}");
+        for name in ["Buffer", "process"] {
+            assert!(
+                dep.iter()
+                    .any(|d| !d.is_error()
+                        && d.message.contains(&format!("\"{name}\" in a dependency"))),
+                "{name}: {dep:?}"
+            );
+        }
 
         let own = run("src/tool.ts");
         assert_eq!(own.iter().filter(|d| d.is_error()).count(), 2, "{own:?}");
         // Without a source map nothing says it is a dependency.
         assert_eq!(errors(code).len(), 2);
+    }
+
+    #[test]
+    fn wrap_rewrites_import_meta_in_place() {
+        let esm = "const u = import.meta.url; function f() { return import.meta; }\nexport default () => [u, f()];\n";
+        let w = wrap_esm(esm, "b.js").unwrap();
+        assert!(!w.contains("import.meta"), "{w}");
+        let body = w.lines().nth(1).unwrap();
+        assert_eq!(
+            body,
+            "const u = $sugar$meta.url; function f() { return $sugar$meta; }"
+        );
+        // Same length, so source map columns after it still line up.
+        assert_eq!(body.len(), esm.lines().next().unwrap().len());
+        assert!(WRAP_HEAD.contains(&format!("{:?}", super::super::BUNDLE_URL)));
+        assert!(errors(&w).is_empty(), "{:?}", errors(&w));
     }
 
     #[test]

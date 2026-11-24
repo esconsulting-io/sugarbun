@@ -156,18 +156,68 @@
   };
 
   if (typeof G.TextDecoder !== "function") {
-    const LABELS = new Set(["utf-8", "utf8", "unicode-1-1-utf-8"]);
-    const BOM = [0xef, 0xbb, 0xbf];
+    // The WHATWG labels for the encodings sugarbun decodes: UTF-8, both
+    // UTF-16s, and windows-1252, which is what "latin1", "ascii", and
+    // "iso-8859-1" mean in the Encoding spec. Emscripten and Pyodide decode
+    // Python's strings with "utf-16le" and "latin1".
+    const ENCODINGS = new Map([
+      ...["ansi_x3.4-1968", "ascii", "cp1252", "cp819", "csisolatin1", "ibm819", "iso-8859-1", "iso-ir-100",
+        "iso8859-1", "iso88591", "iso_8859-1", "iso_8859-1:1987", "l1", "latin1", "us-ascii", "windows-1252",
+        "x-cp1252"].map((l) => [l, "windows-1252"]),
+      ...["unicode-1-1-utf-8", "unicode11utf8", "unicode20utf8", "utf-8", "utf8", "x-unicode20utf8"]
+        .map((l) => [l, "utf-8"]),
+      ...["csunicode", "iso-10646-ucs-2", "ucs-2", "unicode", "unicodefeff", "utf-16", "utf-16le"]
+        .map((l) => [l, "utf-16le"]),
+      ...["unicodefffe", "utf-16be"].map((l) => [l, "utf-16be"]),
+    ]);
+    // windows-1252 bytes 0x80-0x9F; every other byte is its own code point.
+    const CP1252_HIGH = [
+      0x20ac, 0x81, 0x201a, 0x192, 0x201e, 0x2026, 0x2020, 0x2021, 0x2c6, 0x2030, 0x160, 0x2039, 0x152, 0x8d, 0x17d, 0x8f,
+      0x90, 0x2018, 0x2019, 0x201c, 0x201d, 0x2022, 0x2013, 0x2014, 0x2dc, 0x2122, 0x161, 0x203a, 0x153, 0x9d, 0x17e, 0x178,
+    ];
+    function cp1252Decode(u8) {
+      const units = new Uint16Array(u8.length);
+      for (let i = 0; i < u8.length; i++) {
+        const b = u8[i];
+        units[i] = b >= 0x80 && b < 0xa0 ? CP1252_HIGH[b - 0x80] : b;
+      }
+      let s = "";
+      for (let i = 0; i < units.length; i += 8192) s += String.fromCharCode.apply(null, units.subarray(i, i + 8192));
+      return s;
+    }
+    const BOMS = {
+      "utf-8": [0xef, 0xbb, 0xbf],
+      "utf-16le": [0xff, 0xfe],
+      "utf-16be": [0xfe, 0xff],
+    };
+    const isHighSurrogate = (u) => u >= 0xd800 && u <= 0xdbff;
+
+    // UTF-16 code units to a string. Unpaired surrogates become U+FFFD, or
+    // throw with `fatal`, as the Encoding spec says.
+    function utf16Decode(u8, bigEndian, fatal, trailingByte) {
+      const n = u8.length >> 1;
+      const units = new Uint16Array(n);
+      for (let i = 0, j = 0; i < n; i++, j += 2) {
+        units[i] = bigEndian ? (u8[j] << 8) | u8[j + 1] : u8[j] | (u8[j + 1] << 8);
+      }
+      let s = "";
+      for (let i = 0; i < n; i += 8192) s += String.fromCharCode.apply(null, units.subarray(i, i + 8192));
+      if (fatal && (trailingByte || !s.isWellFormed())) throw new TypeError("TextDecoder: the encoded data is not valid UTF-16");
+      return s.toWellFormed() + (trailingByte ? "�" : "");
+    }
+
     class TextDecoder {
-      #fatal; #ignoreBOM; #pending = null; #bomSeen = false;
+      #encoding; #fatal; #ignoreBOM; #pending = null; #bomSeen = false;
       constructor(label = "utf-8", options = {}) {
-        if (!LABELS.has(String(label).trim().toLowerCase())) {
-          throw new RangeError(`TextDecoder: only utf-8 is supported, not ${JSON.stringify(String(label))}`);
+        const encoding = ENCODINGS.get(String(label).trim().toLowerCase());
+        if (encoding === undefined) {
+          throw new RangeError(`TextDecoder: ${JSON.stringify(String(label))} is not supported; use utf-8, utf-16le, utf-16be, or windows-1252`);
         }
+        this.#encoding = encoding;
         this.#fatal = !!(options && options.fatal);
         this.#ignoreBOM = !!(options && options.ignoreBOM);
       }
-      get encoding() { return "utf-8"; }
+      get encoding() { return this.#encoding; }
       get fatal() { return this.#fatal; }
       get ignoreBOM() { return this.#ignoreBOM; }
       decode(input = undefined, options = {}) {
@@ -177,25 +227,41 @@
           u8 = concatBytes([this.#pending, u8]);
           this.#pending = null;
         }
+        // A single-byte encoding has no BOM, no invalid bytes, and nothing
+        // to carry over between streamed chunks.
+        if (this.#encoding === "windows-1252") return cp1252Decode(u8);
         if (!this.#ignoreBOM && !this.#bomSeen && u8.length > 0) {
-          const prefix = u8.length < 3 && u8.every((b, i) => b === BOM[i]);
+          const BOM = BOMS[this.#encoding];
+          const prefix = u8.length < BOM.length && u8.every((b, i) => b === BOM[i]);
           if (prefix && stream) {
             this.#pending = u8;
             return "";
           }
-          if (u8.length >= 3 && u8[0] === BOM[0] && u8[1] === BOM[1] && u8[2] === BOM[2]) u8 = u8.slice(3);
+          if (u8.length >= BOM.length && BOM.every((b, i) => u8[i] === b)) u8 = u8.slice(BOM.length);
           this.#bomSeen = true;
         }
-        if (stream) {
-          const cut = utf8Boundary(u8);
-          if (cut < u8.length) {
-            this.#pending = u8.slice(cut);
-            u8 = u8.slice(0, cut);
+        if (!stream) this.#bomSeen = false;
+        if (this.#encoding === "utf-8") {
+          if (stream) {
+            const cut = utf8Boundary(u8);
+            if (cut < u8.length) {
+              this.#pending = u8.slice(cut);
+              u8 = u8.slice(0, cut);
+            }
           }
-        } else {
-          this.#bomSeen = false;
+          return u8.length ? H.utf8Decode(u8, this.#fatal) : "";
         }
-        return u8.length ? H.utf8Decode(u8, this.#fatal) : "";
+        const bigEndian = this.#encoding === "utf-16be";
+        let cut = u8.length & ~1;
+        if (stream && cut >= 2) {
+          const last = bigEndian ? (u8[cut - 2] << 8) | u8[cut - 1] : u8[cut - 2] | (u8[cut - 1] << 8);
+          if (isHighSurrogate(last)) cut -= 2;
+        }
+        if (stream && cut < u8.length) {
+          this.#pending = u8.slice(cut);
+          u8 = u8.slice(0, cut);
+        }
+        return utf16Decode(u8, bigEndian, this.#fatal, !stream && (u8.length & 1) === 1);
       }
     }
     define(G, "TextDecoder", TextDecoder);
@@ -250,6 +316,51 @@
       }
     });
   });
+
+  // ---------------------------------------------------------------- performance
+
+  // A monotonic clock from the host, in milliseconds since this context was
+  // made, at 100-microsecond resolution. No marks, measures, or entries.
+  const timeOrigin = Date.now();
+  const performance = {
+    get timeOrigin() { return timeOrigin; },
+    now: () => H.nowMs(),
+    toJSON: () => ({ timeOrigin }),
+  };
+  define(G, "performance", performance);
+
+  // ---------------------------------------------------------------- WebAssembly
+
+  // JavaScriptCore hands the result of an asynchronous WebAssembly compile
+  // back through its run loop, which a sugarbun worker does not run, so the
+  // engine's WebAssembly.compile and WebAssembly.instantiate promises would
+  // never settle. These versions compile with the synchronous constructors
+  // and return promises, as the spec's do. A worker runs one tool, so there
+  // is no other work for an asynchronous compile to overlap with.
+  if (typeof G.WebAssembly === "object" && G.WebAssembly !== null) {
+    const WA = G.WebAssembly;
+    const { Module, Instance } = WA;
+    const compileNow = (bytes) => new Module(bytes);
+    const instantiateNow = (source, imports) => {
+      if (source instanceof Module) return new Instance(source, imports);
+      const module = new Module(source);
+      return { module, instance: new Instance(module, imports) };
+    };
+    const responseBytes = async (source) => {
+      const res = await source;
+      if (!(res instanceof Response)) throw new TypeError("WebAssembly streaming needs a Response or a promise of one");
+      if (!res.ok) throw new TypeError(`WebAssembly streaming: the response status is ${res.status}`);
+      return res.arrayBuffer();
+    };
+    define(WA, "compile", async function compile(bytes) { return compileNow(bytes); });
+    define(WA, "instantiate", async function instantiate(source, imports) { return instantiateNow(source, imports); });
+    define(WA, "compileStreaming", async function compileStreaming(source) {
+      return compileNow(await responseBytes(source));
+    });
+    define(WA, "instantiateStreaming", async function instantiateStreaming(source, imports) {
+      return instantiateNow(await responseBytes(source), imports);
+    });
+  }
 
   // ---------------------------------------------------------------- base64
 
