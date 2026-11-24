@@ -39,6 +39,7 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
+  CARGO_TERM_COLOR: always
   # The CLI links the distro libjavascriptcoregtk-6.0 and is built on Ubuntu
   # 24.04 (glibc 2.39), so that is the honest manylinux floor. The build fails
   # if either the CLI or the extension needs a newer glibc symbol.
@@ -55,7 +56,6 @@ jobs:
       tag: ${{ steps.plan.outputs.tag }}
       dry_run: ${{ steps.plan.outputs.dry_run }}
       prerelease: ${{ steps.plan.outputs.prerelease }}
-      macos_signing: ${{ steps.plan.outputs.macos_signing }}
     steps:
       - uses: actions/checkout@v4
       - id: plan
@@ -65,11 +65,12 @@ jobs:
           REF_TYPE: ${{ github.ref_type }}
           REF_NAME: ${{ github.ref_name }}
           INPUT_DRY_RUN: ${{ inputs.dry_run }}
-          APPLE_CERTIFICATE_P12: ${{ secrets.APPLE_CERTIFICATE_P12 }}
-          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
-          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-          APPLE_ID: ${{ secrets.APPLE_ID }}
-          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+          MACOS_CERTIFICATE_P12: ${{ secrets.MACOS_CERTIFICATE_P12 }}
+          MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+          MACOS_SIGNING_IDENTITY: ${{ secrets.MACOS_SIGNING_IDENTITY }}
+          APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
         run: |
           cargo_version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')
           py_version=$(python3 -c 'import tomllib; print(tomllib.load(open("bindings/python/pyproject.toml", "rb"))["project"]["version"])')
@@ -101,10 +102,14 @@ jobs:
           prerelease=false
           [[ "$version" == *-* ]] && prerelease=true
 
-          macos_signing=false
-          if [[ -n "$APPLE_CERTIFICATE_P12" && -n "$APPLE_CERTIFICATE_PASSWORD" && -n "$APPLE_TEAM_ID" \
-                && -n "$APPLE_ID" && -n "$APPLE_APP_SPECIFIC_PASSWORD" ]]; then
-            macos_signing=true
+          if [[ -n "$MACOS_CERTIFICATE_P12" ]]; then
+            if [[ -n "$APPLE_API_KEY_P8" && -n "$APPLE_API_KEY_ID" && -n "$APPLE_API_ISSUER_ID" ]]; then
+              macos_mode="signed + notarized"
+            else
+              macos_mode="signed only (APPLE_API_KEY_* secrets not set)"
+            fi
+          else
+            macos_mode="unsigned (MACOS_CERTIFICATE_P12 not set)"
           fi
 
           {
@@ -112,7 +117,6 @@ jobs:
             echo "tag=$tag"
             echo "dry_run=$dry_run"
             echo "prerelease=$prerelease"
-            echo "macos_signing=$macos_signing"
           } >> "$GITHUB_OUTPUT"
           {
             echo "### Release plan"
@@ -121,7 +125,7 @@ jobs:
             echo "| version | \`$version\` |"
             echo "| tag | \`${tag:-none}\` |"
             echo "| dry run | $dry_run |"
-            echo "| macOS signed CLI | $macos_signing (needs all five APPLE_* secrets) |"
+            echo "| macOS CLI | $macos_mode |"
             echo "| PyPI | ${{ vars.PYPI_PUBLISH == 'true' && 'enabled (vars.PYPI_PUBLISH)' || 'disabled (vars.PYPI_PUBLISH is not true)' }} |"
           } >> "$GITHUB_STEP_SUMMARY"
 
@@ -129,6 +133,7 @@ jobs:
     name: Linux ${{ matrix.arch }} (wheel + CLI)
     needs: plan
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:
@@ -146,6 +151,9 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y libjavascriptcoregtk-6.0-dev python3-venv
       - name: Toolchain
         run: rustup show
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-linux-${{ matrix.arch }}
       - name: Install maturin
         run: |
           python3 -m venv "$RUNNER_TEMP/venv"
@@ -278,79 +286,109 @@ jobs:
           EOF
 
   macos:
-    name: macOS CLI (signed + notarized)
+    name: macOS CLI (aarch64 + x86_64)
     needs: plan
-    if: needs.plan.outputs.macos_signing == 'true'
     runs-on: macos-15
+    timeout-minutes: 40
     env:
       VERSION: ${{ needs.plan.outputs.version }}
     steps:
       - uses: actions/checkout@v4
       - name: Toolchain
         run: rustup show && rustup target add aarch64-apple-darwin x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-macos
       - name: Build
         run: |
-          cargo build --release -p sugarbun-cli --target aarch64-apple-darwin
-          cargo build --release -p sugarbun-cli --target x86_64-apple-darwin
-      - name: Import the Developer ID certificate into a temporary keychain
+          cargo build --release --locked -p sugarbun-cli --target aarch64-apple-darwin
+          cargo build --release --locked -p sugarbun-cli --target x86_64-apple-darwin
+      - name: Sign and notarize macOS binaries
         env:
-          APPLE_CERTIFICATE_P12: ${{ secrets.APPLE_CERTIFICATE_P12 }}
-          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
-          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          MACOS_CERTIFICATE_P12: ${{ secrets.MACOS_CERTIFICATE_P12 }}
+          MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+          MACOS_SIGNING_IDENTITY: ${{ secrets.MACOS_SIGNING_IDENTITY }}
+          APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
         run: |
-          keychain="$RUNNER_TEMP/signing.keychain-db"
-          kc_pass="$(openssl rand -hex 24)"
-          echo "$APPLE_CERTIFICATE_P12" | base64 --decode > "$RUNNER_TEMP/cert.p12"
-          security create-keychain -p "$kc_pass" "$keychain"
-          security set-keychain-settings -lut 3600 "$keychain"
-          security unlock-keychain -p "$kc_pass" "$keychain"
-          security import "$RUNNER_TEMP/cert.p12" -k "$keychain" -P "$APPLE_CERTIFICATE_PASSWORD" -f pkcs12 -A -t cert \
-            -T /usr/bin/codesign
-          rm -f "$RUNNER_TEMP/cert.p12"
-          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$kc_pass" "$keychain" >/dev/null
-          read -r -a existing <<< "$(security list-keychains -d user | tr -d '"' | xargs)"
-          security list-keychains -d user -s "$keychain" "${existing[@]}"
-          identity=$(security find-identity -v -p codesigning "$keychain" \
-            | grep "Developer ID Application:.*($APPLE_TEAM_ID)" | head -1 | awk '{print $2}')
-          if [[ -z "$identity" ]]; then
-            echo "::error::no 'Developer ID Application: ... ($APPLE_TEAM_ID)' identity in APPLE_CERTIFICATE_P12"
-            security find-identity -v -p codesigning "$keychain"
+          set -euo pipefail
+
+          if [[ -z "$MACOS_CERTIFICATE_P12" ]]; then
+            echo "::warning::MACOS_CERTIFICATE_P12 is not set; skipping macOS code signing and notarization."
+            exit 0
+          fi
+
+          if [[ -z "$MACOS_CERTIFICATE_PASSWORD" || -z "$MACOS_SIGNING_IDENTITY" ]]; then
+            echo "::error::MACOS_CERTIFICATE_P12 is set, but MACOS_CERTIFICATE_PASSWORD or MACOS_SIGNING_IDENTITY is missing."
             exit 1
           fi
-          echo "KEYCHAIN=$keychain" >> "$GITHUB_ENV"
-          echo "SIGNING_IDENTITY=$identity" >> "$GITHUB_ENV"
-      - name: Sign (hardened runtime, secure timestamp)
-        run: |
+
+          keychain_path="$RUNNER_TEMP/app-signing.keychain-db"
+          cert_path="$RUNNER_TEMP/certificate.p12"
+          keychain_password="$(openssl rand -base64 32)"
+
+          echo "$MACOS_CERTIFICATE_P12" | base64 --decode > "$cert_path"
+
+          security create-keychain -p "$keychain_password" "$keychain_path"
+          security set-keychain-settings -lut 21600 "$keychain_path"
+          security unlock-keychain -p "$keychain_password" "$keychain_path"
+          security import "$cert_path" \
+            -P "$MACOS_CERTIFICATE_PASSWORD" \
+            -A -t cert -f pkcs12 \
+            -T /usr/bin/codesign \
+            -k "$keychain_path"
+          rm -f "$cert_path"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$keychain_password" "$keychain_path" >/dev/null
+          read -r -a existing <<< "$(security list-keychains -d user | tr -d '"' | xargs)"
+          security list-keychains -d user -s "$keychain_path" "${existing[@]}"
+
           for t in aarch64-apple-darwin x86_64-apple-darwin; do
             bin="target/$t/release/sugarbun"
-            codesign --force --timestamp --options runtime \
+            codesign --force --options runtime --timestamp \
               --entitlements scripts/macos-entitlements.plist \
               --identifier io.esconsulting.sugarbun \
-              --keychain "$KEYCHAIN" --sign "$SIGNING_IDENTITY" "$bin"
+              --keychain "$keychain_path" \
+              --sign "$MACOS_SIGNING_IDENTITY" \
+              "$bin"
             codesign --verify --strict --verbose=2 "$bin"
             codesign --display --verbose=2 "$bin"
           done
-      - name: Notarize
-        env:
-          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-          APPLE_ID: ${{ secrets.APPLE_ID }}
-          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+
+          if [[ -n "$APPLE_API_KEY_P8" && -n "$APPLE_API_KEY_ID" && -n "$APPLE_API_ISSUER_ID" ]]; then
+            api_key_path="$RUNNER_TEMP/AuthKey.p8"
+            echo "$APPLE_API_KEY_P8" | base64 --decode > "$api_key_path"
+            chmod 600 "$api_key_path"
+
+            # A bare Mach-O cannot be stapled; Gatekeeper looks the ticket up online.
+            for t in aarch64-apple-darwin x86_64-apple-darwin; do
+              notarize_zip="$RUNNER_TEMP/sugarbun-$t-notarize.zip"
+              ditto -c -k --keepParent "target/$t/release/sugarbun" "$notarize_zip"
+              xcrun notarytool submit "$notarize_zip" \
+                --key "$api_key_path" \
+                --key-id "$APPLE_API_KEY_ID" \
+                --issuer "$APPLE_API_ISSUER_ID" \
+                --wait --timeout 30m --output-format json | tee "$RUNNER_TEMP/notary-$t.json"
+              status=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["status"])' "$RUNNER_TEMP/notary-$t.json")
+              if [[ "$status" != "Accepted" ]]; then
+                id=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["id"])' "$RUNNER_TEMP/notary-$t.json")
+                xcrun notarytool log "$id" \
+                  --key "$api_key_path" \
+                  --key-id "$APPLE_API_KEY_ID" \
+                  --issuer "$APPLE_API_ISSUER_ID"
+                echo "::error::notarization of $t returned $status"
+                exit 1
+              fi
+            done
+          else
+            echo "::warning::App Store Connect API key secrets are not set; binaries are signed but not notarized."
+          fi
+      - name: Clean up signing keychain
+        if: always()
         run: |
-          # A bare Mach-O cannot be stapled; Gatekeeper looks the ticket up online.
-          for t in aarch64-apple-darwin x86_64-apple-darwin; do
-            zip="$RUNNER_TEMP/sugarbun-$t.zip"
-            ditto -c -k --keepParent "target/$t/release/sugarbun" "$zip"
-            xcrun notarytool submit "$zip" --apple-id "$APPLE_ID" --password "$APPLE_APP_SPECIFIC_PASSWORD" \
-              --team-id "$APPLE_TEAM_ID" --wait --timeout 30m --output-format json | tee "$RUNNER_TEMP/notary-$t.json"
-            status=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["status"])' "$RUNNER_TEMP/notary-$t.json")
-            if [[ "$status" != "Accepted" ]]; then
-              id=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["id"])' "$RUNNER_TEMP/notary-$t.json")
-              xcrun notarytool log "$id" --apple-id "$APPLE_ID" --password "$APPLE_APP_SPECIFIC_PASSWORD" --team-id "$APPLE_TEAM_ID"
-              echo "::error::notarization of $t returned $status"
-              exit 1
-            fi
-          done
-      - name: Smoke test the signed arm64 CLI
+          security delete-keychain "$RUNNER_TEMP/app-signing.keychain-db" 2>/dev/null || true
+          rm -f "$RUNNER_TEMP/certificate.p12" "$RUNNER_TEMP/AuthKey.p8" "$RUNNER_TEMP"/sugarbun-*-notarize.zip
+      - name: Smoke test the arm64 CLI
         run: |
           bin=target/aarch64-apple-darwin/release/sugarbun
           mkdir -p "$RUNNER_TEMP/tool"
@@ -370,18 +408,19 @@ jobs:
           name: macos
           path: dist/*
           if-no-files-found: error
-      - name: Remove the temporary keychain
-        if: always()
-        run: '[[ -z "${KEYCHAIN:-}" ]] || security delete-keychain "$KEYCHAIN"'
 
   android:
     name: Android libsugarbun.so (aarch64 + x86_64)
     needs: plan
     runs-on: ubicloud-standard-2
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
       - name: Toolchain
         run: rustup show && rustup target add aarch64-linux-android x86_64-linux-android
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-android
       - name: Cross-compile and package
         run: scripts/build-android.sh
       - uses: actions/upload-artifact@v4
@@ -398,8 +437,7 @@ jobs:
     if: >-
       !cancelled() &&
       needs.linux.result == 'success' && needs.sdist.result == 'success' && needs.smoke.result == 'success' &&
-      needs.android.result == 'success' &&
-      (needs.macos.result == 'success' || needs.macos.result == 'skipped')
+      needs.android.result == 'success' && needs.macos.result == 'success'
     runs-on: ubicloud-standard-2
     steps:
       - uses: actions/download-artifact@v4
@@ -436,6 +474,7 @@ jobs:
     needs: [plan, assemble]
     if: needs.plan.outputs.dry_run == 'false' && needs.assemble.result == 'success'
     runs-on: ubicloud-standard-2
+    timeout-minutes: 10
     permissions:
       contents: write
     steps:
