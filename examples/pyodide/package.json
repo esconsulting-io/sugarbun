@@ -1,0 +1,8 @@
+{
+  "name": "sugarbun-example-pyodide",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "pyodide": "314.0.7"
+  }
+}

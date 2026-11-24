@@ -1,4 +1,5 @@
-//! Timers, base64, structuredClone, queueMicrotask, and AbortController.
+//! Timers, base64, structuredClone, queueMicrotask, AbortController, performance,
+//! TextDecoder encodings, and the asynchronous WebAssembly APIs.
 
 mod common;
 use common::*;
@@ -308,4 +309,93 @@ fn blob_file_and_form_data() {
     );
     assert_eq!(v["url"], serde_json::json!(["1", "two"]));
     assert_eq!(v["clone"], "abcd");
+}
+
+/// `(module (func (export "add") (param i32 i32) (result i32) ...))`
+const ADD_WASM: &str = "new Uint8Array([0,97,115,109,1,0,0,0,1,7,1,96,2,127,127,1,127,3,2,1,0,7,7,1,3,97,100,100,0,0,10,9,1,7,0,32,0,32,1,106,11])";
+
+#[test]
+fn webassembly_async_apis_settle() {
+    let v = value(&format!(
+        r#"export default async () => {{
+  const bytes = {ADD_WASM};
+  const a = await WebAssembly.instantiate(bytes);
+  const m = await WebAssembly.compile(bytes);
+  const i = await WebAssembly.instantiate(m);
+  const s = await WebAssembly.instantiateStreaming(new Response(bytes));
+  const c = await WebAssembly.compileStreaming(Promise.resolve(new Response(bytes)));
+  const bad = await WebAssembly.compile(new Uint8Array([1, 2, 3])).then(() => "compiled", (e) => e instanceof WebAssembly.CompileError);
+  const notOk = await WebAssembly.instantiateStreaming(new Response(bytes, {{ status: 404 }})).then(() => "ok", (e) => e.name);
+  return {{
+    add: a.instance.exports.add(2, 3),
+    module: a.module instanceof WebAssembly.Module && m instanceof WebAssembly.Module && c instanceof WebAssembly.Module,
+    fromModule: i instanceof WebAssembly.Instance && i.exports.add(4, 5),
+    streamed: s.instance.exports.add(1, 1),
+    bad,
+    notOk,
+  }};
+}}"#
+    ));
+    assert_eq!(
+        v,
+        serde_json::json!({"add": 5, "module": true, "fromModule": 9, "streamed": 2, "bad": true, "notOk": "TypeError"})
+    );
+}
+
+#[test]
+fn performance_now_is_monotonic_milliseconds() {
+    let v = value(
+        r#"export default async () => {
+  const a = performance.now();
+  await new Promise((r) => setTimeout(r, 25));
+  const b = performance.now();
+  return { a: a >= 0 && a < 5000, waited: b - a >= 20, origin: Math.abs(performance.timeOrigin - Date.now()) < 60000, json: Object.keys(performance.toJSON()) };
+}"#,
+    );
+    assert_eq!(
+        v,
+        serde_json::json!({"a": true, "waited": true, "origin": true, "json": ["timeOrigin"]})
+    );
+}
+
+#[test]
+fn text_decoder_utf16_and_windows_1252() {
+    let v = value(
+        r#"export default () => {
+  const le = new TextDecoder("utf-16le");
+  const s = new TextDecoder("utf-16le").decode(new Uint8Array([0xff, 0xfe, 0x68, 0, 0x69, 0, 0x3d, 0xd8, 0x00, 0xde]));
+  const be = new TextDecoder("utf-16be").decode(new Uint8Array([0xfe, 0xff, 0, 0x68, 0, 0x69]));
+  const lone = new TextDecoder("utf-16le").decode(new Uint8Array([0x00, 0xd8, 0x41, 0]));
+  const odd = new TextDecoder("utf-16le").decode(new Uint8Array([0x41, 0, 0x42]));
+  const streamed = [le.decode(new Uint8Array([0x3d]), { stream: true }), le.decode(new Uint8Array([0xd8]), { stream: true }),
+    le.decode(new Uint8Array([0, 0xde]), { stream: true }), le.decode()];
+  let fatal = "";
+  try { new TextDecoder("utf-16le", { fatal: true }).decode(new Uint8Array([0, 0xd8])); } catch (e) { fatal = e.name; }
+  let unknown = "";
+  try { new TextDecoder("shift_jis"); } catch (e) { unknown = e.name; }
+  const latin1 = new TextDecoder("latin1");
+  const cp1252 = latin1.decode(new Uint8Array([0x68, 0x69, 0x80, 0x81, 0x9f, 0xa0, 0xe9, 0xff]));
+  return { s, be, lone, odd, streamed, fatal, unknown, cp1252, labels: [new TextDecoder("UTF-16").encoding, new TextDecoder("unicodefffe").encoding, new TextDecoder("utf8").encoding, latin1.encoding, new TextDecoder("ascii").encoding] };
+}"#,
+    );
+    assert_eq!(
+        v,
+        serde_json::json!({
+            "s": "hi😀", "be": "hi", "lone": "\u{fffd}A", "odd": "A\u{fffd}",
+            "streamed": ["", "", "😀", ""], "fatal": "TypeError", "unknown": "RangeError",
+            "cp1252": "hi\u{20ac}\u{81}\u{178}\u{a0}\u{e9}\u{ff}",
+            "labels": ["utf-16le", "utf-16be", "utf-8", "windows-1252", "windows-1252"]
+        })
+    );
+}
+
+#[test]
+fn import_meta_is_an_object_with_the_bundle_url() {
+    let v = value(
+        "const meta = import.meta;\nexport default () => ({ url: meta.url, proto: Object.getPrototypeOf(meta) === null, same: import.meta === meta });\n",
+    );
+    assert_eq!(
+        v,
+        serde_json::json!({"url": "sugarbun:bundle", "proto": true, "same": true})
+    );
 }

@@ -23,6 +23,7 @@ use rolldown::plugin::{
 use rolldown::{
     Bundler, BundlerOptions, CodeSplittingMode, InputItem, OutputFormat, Platform, SourceMapType,
 };
+use rolldown_common::ImportKind;
 
 /// Source extensions the bundler may read. Everything else (`.txt`, `.env`,
 /// `.pem`, `.wasm`, assets) is refused, so a host file cannot be inlined.
@@ -88,6 +89,34 @@ impl Diagnostic {
     pub fn is_error(&self) -> bool {
         self.severity == Severity::Error
     }
+}
+
+/// The longest snippet a diagnostic prints, in characters.
+const SNIPPET_MAX: usize = 160;
+
+/// A source line as a diagnostic shows it: trimmed and, when it is long (one
+/// line of minified code can be megabytes), cut to a window around `column`
+/// (in characters, 0-based) with "…" where text was left out.
+pub(crate) fn snippet(line: &str, column: usize) -> String {
+    let lead = line.chars().take_while(|c| c.is_whitespace()).count();
+    let chars: Vec<char> = line.trim().chars().collect();
+    if chars.len() <= SNIPPET_MAX {
+        return chars.into_iter().collect();
+    }
+    let at = column.saturating_sub(lead).min(chars.len());
+    let start = at
+        .saturating_sub(SNIPPET_MAX / 2)
+        .min(chars.len() - SNIPPET_MAX);
+    let end = start + SNIPPET_MAX;
+    let mut out = String::new();
+    if start > 0 {
+        out.push('…');
+    }
+    out.extend(&chars[start..end]);
+    if end < chars.len() {
+        out.push('…');
+    }
+    out
 }
 
 impl std::fmt::Display for Diagnostic {
@@ -328,6 +357,10 @@ struct NodeBuiltinHook {
 /// The resolved id of an embedder-supplied module.
 const VIRTUAL_PREFIX: &str = "\0sugarbun-module:";
 
+/// The resolved id of a Node built-in that a dependency imports dynamically.
+/// The module throws when evaluated, so that `import()` rejects if it runs.
+const UNAVAILABLE_PREFIX: &str = "\0sugarbun-unavailable:";
+
 /// How to bundle.
 #[derive(Debug, Clone, Default)]
 pub struct PrepareOptions {
@@ -387,14 +420,38 @@ impl NodeBuiltinHook {
             return (0, None);
         };
         for (i, line) in text.lines().enumerate() {
-            if line.contains(&format!("\"{specifier}\""))
-                || line.contains(&format!("'{specifier}'"))
-                || line.contains(&format!("`{specifier}`"))
-            {
-                return (i as u32 + 1, Some(line.trim().to_string()));
+            let found = ['"', '\'', '`']
+                .iter()
+                .find_map(|q| line.find(&format!("{q}{specifier}{q}")));
+            if let Some(at) = found {
+                let column = line[..at].chars().count();
+                return (i as u32 + 1, Some(snippet(line, column)));
             }
         }
         (0, None)
+    }
+
+    /// A dependency's `import("node:fs")` is a warning, not an error: it
+    /// fails only if it runs, and packages that work in several runtimes
+    /// (Pyodide, Emscripten output) load Node modules this way on their Node
+    /// path alone. The import resolves to a module that throws.
+    fn unavailable(&self, importer: &str, spec: &str) -> HookResolveIdReturn {
+        let (line, snippet) = Self::locate(importer, spec);
+        self.found.lock().unwrap().push(Diagnostic::warning(
+            &self.display(importer),
+            line,
+            0,
+            format!(
+                "package \"{}\" imports {spec} dynamically (a warning, not an error: \
+                 that import() rejects only if this code runs)",
+                self.package_of(importer)
+            ),
+            snippet,
+        ));
+        Ok(Some(HookResolveIdOutput {
+            id: format!("{UNAVAILABLE_PREFIX}{spec}").into(),
+            ..Default::default()
+        }))
     }
 
     fn deny(&self, importer: &str, spec: &str, message: String) -> HookResolveIdReturn {
@@ -489,6 +546,15 @@ impl Plugin for NodeBuiltinHook {
             None
         };
         if let Some(message) = message {
+            if !self.toolkit
+                && args.kind == ImportKind::DynamicImport
+                && builtins::node_builtin(spec).is_some()
+                && Path::new(importer)
+                    .strip_prefix(&self.root)
+                    .is_ok_and(|rel| swc::is_dependency_path(&rel.to_string_lossy()))
+            {
+                return self.unavailable(importer, spec);
+            }
             return self.deny(importer, spec, message);
         }
         // Confinement: resolve it the way the bundler will, then require the
@@ -534,6 +600,14 @@ impl Plugin for NodeBuiltinHook {
             return Ok(Some(rolldown::plugin::HookLoadOutput {
                 code: source.into(),
                 module_type: Some(rolldown_common::ModuleType::Ts),
+                ..Default::default()
+            }));
+        }
+        if let Some(spec) = id.strip_prefix(UNAVAILABLE_PREFIX) {
+            let message = format!("{spec} is not available in sugarbun");
+            return Ok(Some(rolldown::plugin::HookLoadOutput {
+                code: format!("throw new Error({});\n", serde_json::to_string(&message)?).into(),
+                module_type: Some(rolldown_common::ModuleType::Js),
                 ..Default::default()
             }));
         }
@@ -918,6 +992,25 @@ fn rolldown_errors<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn snippets_are_trimmed_and_long_lines_are_cut_around_the_column() {
+        assert_eq!(
+            snippet("    return process.env;  ", 11),
+            "return process.env;"
+        );
+        let long = format!("  {}process.env{}", "a".repeat(5000), "b".repeat(5000));
+        let s = snippet(&long, 2 + 5000);
+        assert_eq!(s.chars().count(), SNIPPET_MAX + 2, "{s}");
+        assert!(s.starts_with('…') && s.ends_with('…'), "{s}");
+        assert!(s.contains("process.env"), "{s}");
+        // At either end of the line, only one side is cut.
+        assert!(snippet(&long, 0).starts_with("aaa"));
+        assert!(snippet(&long, 99_999).ends_with("bbb"));
+        // Multi-byte characters are never split.
+        let wide = "é".repeat(1000);
+        assert_eq!(snippet(&wide, 500).chars().count(), SNIPPET_MAX + 2);
+    }
 
     fn write(dir: &Path, name: &str, body: &str) {
         let path = dir.join(name);
