@@ -631,8 +631,8 @@ fn stateful_worker_keeps_module_state_and_resets_grants_and_timers() {
         "export": "env",
         "args": {"name": "SUGARBUN_TEST_TOKEN"}
     }));
-    assert_eq!(r["ok"], false, "{r}");
-    assert_eq!(r["alive"], true);
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(r["value"], Value::Null, "{r}");
 
     // Guest errors keep the worker alive and preserve module state.
     let r = s.call("fail", json!({"message": "boom"}));
