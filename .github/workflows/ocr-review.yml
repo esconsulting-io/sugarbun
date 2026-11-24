@@ -150,8 +150,9 @@ jobs:
           llm_model: ${{ secrets.OPENROUTER_REVIEW_MODEL }}
           llm_protocol: openai
           llm_use_anthropic: 'false'
+          llm_extra_body: '{"reasoning": {"enabled": false}}'
           effort: low
-          review_task_timeout: '8'
+          review_task_timeout: '15'
           stream_progress: 'true'
           checkpoint_range: 'true'
           base_ref: ${{ steps.scope.outputs.base_ref }}
