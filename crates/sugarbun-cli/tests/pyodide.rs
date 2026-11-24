@@ -127,12 +127,7 @@ fn live_stateful_warm_pyodide_reuses_runtime() {
     let dir = npm_ci();
     let ts_code = std::fs::read_to_string(dir.join("timeseries.py")).unwrap();
     let mut child = Command::new(BIN)
-        .args([
-            "serve",
-            "--stateful",
-            "--memory-mb=512",
-            "--max-body-mb=32",
-        ])
+        .args(["serve", "--stateful", "--memory-mb=512", "--max-body-mb=32"])
         .current_dir(&dir)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

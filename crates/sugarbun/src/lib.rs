@@ -189,10 +189,7 @@ pub fn bundle_source(
 /// Load a default-export module for a warm worker: a source file is bundled
 /// with its `node_modules` dependencies, and a `.sugar` file is read and
 /// checked without requiring toolkit metadata.
-pub fn load_module(
-    path: &Path,
-    report: &mut dyn FnMut(&Diagnostic),
-) -> Result<BundleArtifact> {
+pub fn load_module(path: &Path, report: &mut dyn FnMut(&Diagnostic)) -> Result<BundleArtifact> {
     match file_kind(path)? {
         FileKind::Source => prepare::prepare_source(path, report),
         FileKind::Sugar => {

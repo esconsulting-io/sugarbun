@@ -644,7 +644,10 @@ fn stateful_worker_keeps_module_state_and_resets_grants_and_timers() {
     // Pending timers from an earlier call do not fire in a later call.
     assert_eq!(s.value("arm", json!({})), json!("armed"));
     std::thread::sleep(Duration::from_millis(30));
-    assert_eq!(s.value("fired", json!({})), json!({"fired": false, "microtask": true}));
+    assert_eq!(
+        s.value("fired", json!({})),
+        json!({"fired": false, "microtask": true})
+    );
 
     // Timeouts still kill a stateful worker.
     let pid = s.worker_pid;
