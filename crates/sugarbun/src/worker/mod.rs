@@ -995,6 +995,14 @@ fn install_host(ctx: &Context, host: &Value<'_>, state: &Rc<RefCell<State>>) {
         Ok(ctx.undefined())
     });
 
+    // `performance.now()`: milliseconds on a monotonic clock since this
+    // context was made, coarsened to 100 microseconds like browsers do.
+    let origin = Instant::now();
+    ctx.set_function(host, "nowMs", move |ctx, _| {
+        let tenths = origin.elapsed().as_micros() / 100;
+        Ok(ctx.number(tenths as f64 / 10.0))
+    });
+
     let st = state.clone();
     ctx.set_function(host, "timerSchedule", move |ctx, args| {
         let id = arg(args, 0).map(|v| v.to_number()).unwrap_or(-1.0);

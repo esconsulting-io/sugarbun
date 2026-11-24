@@ -2,7 +2,7 @@
 
 Most examples are sugarbun tools: a module whose default export is a function. Examples that need npm packages get a directory of their own with one `package.json` and one `package-lock.json`. Python examples that call sugarbun from a host program get a directory of their own with a `pyproject.toml` for uv.
 
-SugarBun never runs npm. Run `npm ci --ignore-scripts` in the example's directory yourself before you run or bundle it. sugarbun bundles from the `node_modules` you installed, and it reads only inside the example's project root, which is the nearest `package.json` directory (`examples/agents/vercel-ai-sdk/`, `examples/page-to-markdown/`). Every lockfile here lists only registry tarballs with integrity hashes, which is all sugarbun accepts.
+SugarBun never runs npm. Run `npm ci --ignore-scripts` in the example's directory yourself before you run or bundle it. sugarbun bundles from the `node_modules` you installed, and it reads only inside the example's project root, which is the nearest `package.json` directory (`examples/agents/vercel-ai-sdk/`, `examples/page-to-markdown/`, `examples/pyodide/`). Every lockfile here lists only registry tarballs with integrity hashes, which is all sugarbun accepts.
 
 Commands below run from the repository root, with a built `sugarbun` on `PATH` (`cargo build --release` puts it in `target/release/`). On Linux a run also needs a delegated cgroup; see [CONTRIBUTING.md](../CONTRIBUTING.md).
 
@@ -13,7 +13,17 @@ Commands below run from the repository root, with a built `sugarbun` on `PATH` (
 | [`toolkits/swapi/`](toolkits/swapi/README.md) | Seven related Star Wars API tools in one bundle: search, details, and two tools that return relationship graphs as node-link JSON | every tool needs `--allow-net=swapi.dev`, the host its `@allowNet` tag names |
 | [`agents/swapi-graph-agent/`](agents/swapi-graph-agent/README.md) | A Python pydantic-ai agent that loads the swapi toolkit into one warm worker, gives the model every tool from `inspect`, and saves each graph as JSON, PNG, and HTML | the worker gets only `allow_net=["swapi.dev"]`, 128 MiB, and 30 s per call |
 | [`agents/pydantic-ai-codemode/`](agents/pydantic-ai-codemode/README.md) | A Python pydantic-ai agent in code mode: the model writes one JavaScript program against the Star Wars API, and sugarbun runs it through the async Python API | the program gets only `allow_net=["swapi.dev"]`, 30 s, 128 MiB |
+| [`pyodide/`](pyodide/README.md) | Python through Pyodide (CPython on WebAssembly): `run.sh` pipes a program from stdin into one bundled tool. `timeseries.py` is the pandas time series walkthrough | `--allow-net=cdn.jsdelivr.net --max-body-mb=32 --memory-mb=512` |
 | [`page-to-markdown/`](page-to-markdown/README.md) | A web page's main article as Markdown: linkedom's worker build for the DOM, Mozilla's Readability, and Turndown, with its own `package.json` and lockfile | `--allow-net=` the page's host |
+
+## pyodide/
+
+Pyodide is bundled from `node_modules` like any package, and loads the interpreter's `.wasm`, the standard library, and pandas from the Pyodide CDN. `run.sh` installs the npm package and runs whatever Python arrives on stdin. Details, the expected warnings, and the run without `run.sh` are in [pyodide/README.md](pyodide/README.md):
+
+```bash
+examples/pyodide/run.sh < examples/pyodide/timeseries.py
+echo 'print("hello from Python")' | examples/pyodide/run.sh
+```
 
 ## agents/vercel-ai-sdk/
 

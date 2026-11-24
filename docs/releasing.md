@@ -58,7 +58,7 @@ To test with TestPyPI first, register the same publisher on test.pypi.org and te
 
 The `macos` job is skipped unless all five secrets below exist. No unsigned macOS binary is ever uploaded. When the secrets exist, the job does the following:
 
-1. Builds `aarch64-apple-darwin` and `x86_64-apple-darwin` on `macos-14`.
+1. Builds `aarch64-apple-darwin` and `x86_64-apple-darwin` on `macos-15`.
 2. Signs each binary with the Developer ID Application certificate. It uses the hardened runtime, a secure timestamp, and `scripts/macos-entitlements.plist`, which grants `com.apple.security.cs.allow-jit` for JavaScriptCore's JIT and nothing else.
 3. Notarizes each binary with `notarytool`, runs the arm64 binary once, and only then packages both tarballs.
 

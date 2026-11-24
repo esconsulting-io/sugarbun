@@ -1,0 +1,154 @@
+name: OpenCodeReview
+
+# Reviews pull requests with OpenCodeReview (https://open-codereview.ai).
+# OPENROUTER_API_KEY is an organization secret. OPENROUTER_REVIEW_MODEL is a
+# repository secret. The action reads the diff and does not run pull request
+# code. pull_request_target is what makes the organization secret available
+# for forks; from 2026-12-02 a public repository must allow that event for
+# this workflow under Settings → Actions → Policies.
+#
+# A pull request is not reviewed when every changed path is documentation
+# (docs/) or markdown. A maintainer can ask again with a comment that starts
+# with /open-code-review or @open-code-review; the same skip still applies.
+
+concurrency:
+  group: >-
+    ${{
+      (
+        github.event_name == 'pull_request_target'
+        || (
+          github.event_name == 'issue_comment'
+          && github.event.issue.pull_request
+          && github.event.comment.user.type != 'Bot'
+          && (
+            github.event.comment.author_association == 'MEMBER'
+            || github.event.comment.author_association == 'OWNER'
+            || github.event.comment.author_association == 'COLLABORATOR'
+          )
+          && (
+            startsWith(github.event.comment.body, '/open-code-review')
+            || startsWith(github.event.comment.body, '@open-code-review')
+          )
+        )
+      )
+      && format('ocr-{0}', github.event.pull_request.number || github.event.issue.number)
+      || format('noop-{0}', github.run_id)
+    }}
+  cancel-in-progress: true
+
+on:
+  pull_request_target:
+    types: [opened, synchronize, reopened]
+  issue_comment:
+    types: [created]
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  code-review:
+    name: OpenCodeReview
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    if: |
+      github.event_name == 'pull_request_target'
+      || (
+        github.event_name == 'issue_comment'
+        && github.event.issue.pull_request
+        && github.event.comment.user.type != 'Bot'
+        && (
+          github.event.comment.author_association == 'MEMBER'
+          || github.event.comment.author_association == 'OWNER'
+          || github.event.comment.author_association == 'COLLABORATOR'
+        )
+        && (
+          startsWith(github.event.comment.body, '/open-code-review')
+          || startsWith(github.event.comment.body, '@open-code-review')
+        )
+      )
+    steps:
+      - name: Skip documentation and markdown only changes
+        id: scope
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const prNumber = context.payload.pull_request?.number || context.issue.number;
+            if (!prNumber) {
+              core.setFailed('No pull request number on this event.');
+              return;
+            }
+
+            const files = await github.paginate(github.rest.pulls.listFiles, {
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              pull_number: prNumber,
+              per_page: 100,
+            });
+
+            // A missing previous name counts as documentation so an add,
+            // edit, or delete is classified by the path that remains.
+            const isDocsOrMarkdown = (filePath) => {
+              if (!filePath) return true;
+              const lower = String(filePath).split('\\').join('/').toLowerCase();
+              if (lower === 'docs' || lower.startsWith('docs/')) return true;
+              return lower.endsWith('.md') || lower.endsWith('.markdown') || lower.endsWith('.mdx');
+            };
+
+            const reviewable = files.filter((file) => {
+              const current = isDocsOrMarkdown(file.filename);
+              const previous = isDocsOrMarkdown(file.previous_filename);
+              return !(current && previous);
+            });
+
+            const names = reviewable.map((file) => file.filename).join(', ') || 'none';
+            core.info(`Changed files: ${files.length}. Outside documentation and markdown: ${names}.`);
+
+            // pulls.listFiles stops at 3000. If the cap is full and every
+            // returned path is documentation, a later code file may exist.
+            if (reviewable.length === 0 && files.length < 3000) {
+              core.notice('Skipping OpenCodeReview: this pull request only changes documentation and markdown.');
+              core.setOutput('review', 'false');
+              return;
+            }
+
+            core.setOutput('review', 'true');
+            if (context.eventName !== 'issue_comment') return;
+
+            const { data: pullRequest } = await github.rest.pulls.get({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              pull_number: prNumber,
+            });
+            core.setOutput('base_ref', pullRequest.base.ref);
+            core.setOutput('head_sha', pullRequest.head.sha);
+
+      - name: Check OpenRouter secrets
+        if: steps.scope.outputs.review == 'true'
+        env:
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          OPENROUTER_REVIEW_MODEL: ${{ secrets.OPENROUTER_REVIEW_MODEL }}
+        run: |
+          missing=0
+          if [ -z "$OPENROUTER_API_KEY" ]; then
+            echo "::error::OPENROUTER_API_KEY is not available to Actions. The organization secret must be granted to this repository."
+            missing=1
+          fi
+          if [ -z "$OPENROUTER_REVIEW_MODEL" ]; then
+            echo "::error::OPENROUTER_REVIEW_MODEL is not available to Actions."
+            missing=1
+          fi
+          exit "$missing"
+
+      - name: Run OpenCodeReview
+        if: steps.scope.outputs.review == 'true'
+        uses: alibaba/open-code-review@f6379f71edba1e59dbc056e8f455df1f84396498 # v1.14.3
+        with:
+          ocr_version: '1.14.3'
+          llm_url: https://openrouter.ai/api/v1
+          llm_auth_token: ${{ secrets.OPENROUTER_API_KEY }}
+          llm_model: ${{ secrets.OPENROUTER_REVIEW_MODEL }}
+          llm_protocol: openai
+          llm_use_anthropic: 'false'
+          base_ref: ${{ steps.scope.outputs.base_ref }}
+          head_sha: ${{ steps.scope.outputs.head_sha }}

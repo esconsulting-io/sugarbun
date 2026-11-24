@@ -1,0 +1,7 @@
+{
+  "name": "multi-tool",
+  "private": true,
+  "dependencies": {
+    "multi-lib": "1.0.0"
+  }
+}

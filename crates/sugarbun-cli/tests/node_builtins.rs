@@ -217,10 +217,74 @@ fn npm_cjs_package_requiring_crypto() {
 }
 
 #[test]
-fn npm_package_touching_process_fails_layer2() {
-    let r = sugarbun(&["check", "tool.ts"], &fixture("npm-process"), &[]);
-    r.fails_with(3, "node_modules/proc-lib/index.js");
+fn npm_package_touching_process_warns_and_throws_if_it_runs() {
+    let dir = fixture("npm-process");
+    let r = sugarbun(&["check", "tool.ts"], &dir, &[]);
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    assert!(
+        r.stderr.contains("node_modules/proc-lib/index.js:")
+            && r.stderr
+                .contains("warning  unbound Node global \"process\" in a dependency"),
+        "{}",
+        r.stderr
+    );
+    let r = sugarbun(&["run", "tool.ts"], &dir, &[]);
+    r.fails_with(1, "ReferenceError");
+    assert!(r.stderr.contains("process"), "{}", r.stderr);
+}
+
+#[test]
+fn own_code_touching_process_still_fails_layer2() {
+    let t = Tool::new();
+    t.file("package.json", r#"{"name":"own","private":true}"#);
+    t.file(
+        "src/lib.js",
+        "export const mode = () => process.env.NODE_ENV;\n",
+    );
+    t.file(
+        "tool.ts",
+        "import { mode } from './src/lib.js';\nexport default () => mode();\n",
+    );
+    let r = t.run(&["check", "tool.ts"]);
+    r.fails_with(3, "src/lib.js:1  error");
     assert!(r.stderr.contains("unbound Node global \"process\""));
+}
+
+#[test]
+fn dependency_dynamic_node_import_warns_and_rejects_if_it_runs() {
+    let r = sugarbun(&["run", "tool.ts"], &fixture("npm-dynamic-node"), &[]);
+    assert_eq!(
+        r.json(),
+        serde_json::json!({"config": "defaults", "forced": "node:fs is not available in sugarbun"}),
+        "{}",
+        r.stderr
+    );
+    assert!(
+        r.stderr
+            .contains("node_modules/multi-lib/index.js:8  warning")
+            && r.stderr
+                .contains("package \"multi-lib\" imports node:fs dynamically"),
+        "{}",
+        r.stderr
+    );
+    assert!(
+        r.stderr
+            .contains("unbound Node global \"__dirname\" in a dependency"),
+        "{}",
+        r.stderr
+    );
+}
+
+#[test]
+fn own_code_dynamic_node_import_still_fails() {
+    let t = Tool::new();
+    t.file("package.json", r#"{"name":"own","private":true}"#);
+    t.file(
+        "tool.ts",
+        "export default async () => (await import('node:fs')).readFileSync;\n",
+    );
+    t.run(&["check", "tool.ts"])
+        .fails_with(3, "imports node:fs");
 }
 
 #[test]
