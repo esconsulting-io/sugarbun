@@ -603,3 +603,103 @@ fn load_from_source_text() {
         s.send(json!({"op": "load", "source": "import x from 'lodash';\nexport function f() {}"}));
     assert_eq!(r["exit_code"], 3);
 }
+
+#[test]
+fn stateful_worker_keeps_module_state_and_resets_grants_and_timers() {
+    let t = kit();
+    let mut s = loaded(&t, &["--stateful"]);
+
+    // Module state and globalThis persist across calls.
+    assert_eq!(s.value("bump", json!({})), json!({"calls": 1, "leaked": 1}));
+    assert_eq!(s.value("bump", json!({})), json!({"calls": 2, "leaked": 2}));
+    assert_eq!(
+        s.value("peek", json!({})),
+        json!({"calls": 2, "leaked": 2, "timers": "undefined"})
+    );
+
+    // Per-call grants still apply and revoke between calls.
+    let r = s.send(json!({
+        "op": "call",
+        "export": "env",
+        "args": {"name": "SUGARBUN_TEST_TOKEN"},
+        "allow_env": ["SUGARBUN_TEST_TOKEN"]
+    }));
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(r["value"], json!("tok"));
+    let r = s.send(json!({
+        "op": "call",
+        "export": "env",
+        "args": {"name": "SUGARBUN_TEST_TOKEN"}
+    }));
+    assert_eq!(r["ok"], false, "{r}");
+    assert_eq!(r["alive"], true);
+
+    // Guest errors keep the worker alive and preserve module state.
+    let r = s.call("fail", json!({"message": "boom"}));
+    assert_eq!(r["ok"], false);
+    assert_eq!(r["alive"], true);
+    assert!(r["stderr"].as_str().unwrap().contains("before the throw"));
+    assert_eq!(s.value("bump", json!({})), json!({"calls": 3, "leaked": 3}));
+
+    // Pending timers from an earlier call do not fire in a later call.
+    assert_eq!(s.value("arm", json!({})), json!("armed"));
+    std::thread::sleep(Duration::from_millis(30));
+    assert_eq!(s.value("fired", json!({})), json!({"fired": false, "microtask": true}));
+
+    // Timeouts still kill a stateful worker.
+    let pid = s.worker_pid;
+    let r = s.send(json!({"op": "call", "export": "spin", "timeout_s": 0.2}));
+    assert_eq!(r["ok"], false);
+    assert_eq!(r["alive"], false);
+    assert!(gone_within(pid, Duration::from_secs(2)));
+}
+
+#[test]
+fn default_export_bundle_runs_in_stateless_and_stateful_serve() {
+    let t = Tool::new();
+    t.file(
+        "counter.ts",
+        r#"
+let n = 0;
+export default function (arg?: { add?: number }) {
+  n += arg?.add ?? 1;
+  return { n };
+}
+"#,
+    );
+    t.run(&["bundle", "counter.ts", "-o", "counter.sugar"]).ok();
+
+    // Stateless: state resets each call.
+    let mut s = Serve::start(&t.path(), &[]);
+    let r = s.send(json!({"op": "load", "path": "counter.sugar", "toolkit": false}));
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(r["tools"], json!([]));
+    let r1 = s.send(json!({"op": "call", "args": {"add": 2}}));
+    assert_eq!(r1["ok"], true, "{r1}");
+    assert_eq!(r1["value"], json!({"n": 2}));
+    let r2 = s.send(json!({"op": "call", "args": {"add": 3}}));
+    assert_eq!(r2["ok"], true, "{r2}");
+    assert_eq!(r2["value"], json!({"n": 3}));
+    // Named export call on a default-export bundle is a usage error.
+    let bad = s.send(json!({"op": "call", "export": "default"}));
+    assert_eq!(bad["ok"], false);
+    assert_eq!(bad["exit_code"], 2);
+    assert_eq!(bad["alive"], true);
+
+    // Stateful: state persists across calls (loading from .ts directly).
+    let mut s = Serve::start(&t.path(), &["--stateful"]);
+    let r = s.send(json!({"op": "load", "path": "counter.ts", "toolkit": false}));
+    assert_eq!(r["ok"], true, "{r}");
+    let r1 = s.send(json!({"op": "call", "args": {"add": 2}}));
+    assert_eq!(r1["value"], json!({"n": 2}));
+    let r2 = s.send(json!({"op": "call", "args": {"add": 3}}));
+    assert_eq!(r2["value"], json!({"n": 5}));
+    let r3 = s.send(json!({"op": "call"}));
+    assert_eq!(r3["value"], json!({"n": 6}));
+
+    // --stateful is rejected on `run` and `eval`.
+    t.run(&["run", "counter.ts", "--stateful"])
+        .fails_with(2, "--stateful applies to serve only");
+    t.run(&["eval", "1 + 1", "--stateful"])
+        .fails_with(2, "--stateful applies to serve only");
+}

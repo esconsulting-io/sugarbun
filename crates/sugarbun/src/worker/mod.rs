@@ -139,7 +139,7 @@ fn worker(mut chan: UnixStream) -> Result<i32, String> {
     });
     let ids = Rc::new(Cell::new(1u32));
     if init.mode == Mode::Warm {
-        return warm(chan, &rx, &ids);
+        return warm(chan, &rx, &ids, init.stateful);
     }
     let job = Job {
         mode: init.mode,
@@ -257,9 +257,43 @@ struct Bundle {
     source_map: Option<String>,
 }
 
+fn finish_call(
+    outcome: Option<Outcome>,
+    stderr: Vec<u8>,
+    max_stdout: usize,
+    b: &Bundle,
+) -> (CallStatus, Vec<u8>, Vec<u8>) {
+    match outcome {
+        Some(Outcome::Done(json)) if json.len() > max_stdout => (CallStatus::Over, vec![], stderr),
+        Some(Outcome::Done(json)) => (CallStatus::Ok, json.into_bytes(), stderr),
+        Some(Outcome::Failed {
+            name,
+            message,
+            stack,
+        }) => {
+            let mapper = b
+                .source_map
+                .as_deref()
+                .and_then(|m| sourcemap::SourceMap::from_slice(m.as_bytes()).ok());
+            let text = format_error(&name, &message, &stack, &b.source_url, mapper.as_ref());
+            (CallStatus::Guest, text.into_bytes(), stderr)
+        }
+        None => (
+            CallStatus::Internal,
+            b"the job queue went idle without a result".to_vec(),
+            stderr,
+        ),
+    }
+}
+
 /// The warm loop: bind to one bundle, then answer calls until the parent
 /// closes the channel (the reader thread exits the process then).
-fn warm(mut chan: UnixStream, rx: &Inbox, ids: &Rc<Cell<u32>>) -> Result<i32, String> {
+fn warm(
+    mut chan: UnixStream,
+    rx: &Inbox,
+    ids: &Rc<Cell<u32>>,
+    stateful: bool,
+) -> Result<i32, String> {
     let mut bundle: Option<Bundle> = None;
     loop {
         let Ok((msg, body)) = rx.recv() else {
@@ -271,6 +305,7 @@ fn warm(mut chan: UnixStream, rx: &Inbox, ids: &Rc<Cell<u32>>) -> Result<i32, St
                 source_url,
                 source_map,
             } => {
+                let mut just_bound = false;
                 let error = match &bundle {
                     Some(b) if b.hash != hash => Some(format!(
                         "this worker is bound to bundle {}; it cannot load {hash}",
@@ -286,11 +321,15 @@ fn warm(mut chan: UnixStream, rx: &Inbox, ids: &Rc<Cell<u32>>) -> Result<i32, St
                             source_url,
                             source_map,
                         });
+                        just_bound = true;
                         None
                     }
                 };
                 protocol::write_frame(&mut chan, &WorkerMsg::Loaded { hash, error }, &[])
                     .map_err(|e| e.to_string())?;
+                if stateful && just_bound {
+                    return warm_stateful(chan, rx, ids, bundle.unwrap());
+                }
             }
             ParentMsg::Call {
                 call,
@@ -313,44 +352,15 @@ fn warm(mut chan: UnixStream, rx: &Inbox, ids: &Rc<Cell<u32>>) -> Result<i32, St
                             mode: Mode::Warm,
                             code: &b.code,
                             source_url: &b.source_url,
-                            args: Some(&args),
-                            export: Some(&export),
+                            args: args.as_deref(),
+                            export: export.as_deref(),
                             env: &env,
                             read_prefixes: &read_prefixes,
                             max_body,
                             capture: Some(max_stderr),
                         };
                         let (outcome, stderr) = evaluate(&chan, &job, rx, ids)?;
-                        match outcome {
-                            Some(Outcome::Done(json)) if json.len() > max_stdout => {
-                                (CallStatus::Over, vec![], stderr)
-                            }
-                            Some(Outcome::Done(json)) => {
-                                (CallStatus::Ok, json.into_bytes(), stderr)
-                            }
-                            Some(Outcome::Failed {
-                                name,
-                                message,
-                                stack,
-                            }) => {
-                                let mapper = b.source_map.as_deref().and_then(|m| {
-                                    sourcemap::SourceMap::from_slice(m.as_bytes()).ok()
-                                });
-                                let text = format_error(
-                                    &name,
-                                    &message,
-                                    &stack,
-                                    &b.source_url,
-                                    mapper.as_ref(),
-                                );
-                                (CallStatus::Guest, text.into_bytes(), stderr)
-                            }
-                            None => (
-                                CallStatus::Internal,
-                                b"the job queue went idle without a result".to_vec(),
-                                stderr,
-                            ),
-                        }
+                        finish_call(outcome, stderr, max_stdout, b)
                     }
                 };
                 let msg = WorkerMsg::Result {
@@ -363,6 +373,141 @@ fn warm(mut chan: UnixStream, rx: &Inbox, ids: &Rc<Cell<u32>>) -> Result<i32, St
                 protocol::write_frame(&mut chan, &msg, &frame).map_err(|e| e.to_string())?;
             }
             // A late answer to a request of an earlier call.
+            ParentMsg::Response { .. }
+            | ParentMsg::Error { .. }
+            | ParentMsg::Aborted { .. }
+            | ParentMsg::HostResult { .. } => {}
+        }
+    }
+}
+
+/// Stateful warm loop: one global context and loaded module kept alive across
+/// calls, while grants, stderr capture, and pending async handles reset per
+/// call.
+fn warm_stateful(
+    mut chan: UnixStream,
+    rx: &Inbox,
+    ids: &Rc<Cell<u32>>,
+    bundle: Bundle,
+) -> Result<i32, String> {
+    let state = Rc::new(RefCell::new(State {
+        chan: chan.try_clone().map_err(|e| e.to_string())?,
+        next_id: ids.clone(),
+        pending: HashSet::new(),
+        aborted: HashSet::new(),
+        timers: BinaryHeap::new(),
+        live_timers: HashSet::new(),
+        timer_seq: 0,
+        outcome: None,
+        env: HashMap::new(),
+        read_prefixes: Vec::new(),
+        max_body: protocol::MAX_BODY,
+        capture: None,
+        host_calls: HashSet::new(),
+    }));
+
+    let ctx = Context::new()?;
+    let host = ctx
+        .eval("({})", "sugarbun:host")
+        .map_err(|e| e.to_string())?;
+    install_host(&ctx, &host, &state);
+    let prelude = ctx
+        .eval(PRELUDE, "sugarbun:prelude")
+        .map_err(|e| format!("prelude: {e}"))?;
+    let api = prelude.call(&[host]).map_err(|e| format!("prelude: {e}"))?;
+    let mut evaluated = false;
+
+    loop {
+        let Ok((msg, _body)) = rx.recv() else {
+            return Ok(EXIT_ORPHANED);
+        };
+        match msg {
+            ParentMsg::Load { hash, .. } => {
+                let error = if bundle.hash != hash {
+                    Some(format!(
+                        "this worker is bound to bundle {}; it cannot load {hash}",
+                        bundle.hash
+                    ))
+                } else {
+                    None
+                };
+                protocol::write_frame(&mut chan, &WorkerMsg::Loaded { hash, error }, &[])
+                    .map_err(|e| e.to_string())?;
+            }
+            ParentMsg::Call {
+                call,
+                export,
+                args,
+                env,
+                read_prefixes,
+                max_body,
+                max_stdout,
+                max_stderr,
+            } => {
+                {
+                    let mut s = state.borrow_mut();
+                    s.outcome = None;
+                    s.env = env.into_iter().collect();
+                    s.read_prefixes = read_prefixes.into_iter().map(PathBuf::from).collect();
+                    s.max_body = max_body;
+                    s.capture = Some(HeadTail::new(max_stderr.max(2)));
+                    s.pending.clear();
+                    s.aborted.clear();
+                    s.host_calls.clear();
+                    s.timers.clear();
+                    s.live_timers.clear();
+                }
+                api.get("reset")
+                    .call(&[])
+                    .map_err(|e| format!("reset: {e}"))?;
+
+                let run_start = if !evaluated {
+                    match ctx.eval(&bundle.code, &bundle.source_url) {
+                        Ok(_) => {
+                            evaluated = true;
+                            true
+                        }
+                        Err(e) => {
+                            fail_from_js_error(&state, e, &bundle.source_url);
+                            false
+                        }
+                    }
+                } else {
+                    true
+                };
+
+                if run_start {
+                    let args_val = match args.as_deref() {
+                        Some(a) => ctx.string(a),
+                        None => ctx.undefined(),
+                    };
+                    let export_val = match export.as_deref() {
+                        Some(e) => ctx.string(e),
+                        None => ctx.undefined(),
+                    };
+                    api.get("start")
+                        .call(&[args_val, export_val])
+                        .map_err(|e| format!("start: {e}"))?;
+                }
+
+                pump(&ctx, &api, &state, rx, &bundle.source_url);
+
+                let (outcome, stderr) = {
+                    let mut s = state.borrow_mut();
+                    let outcome = s.outcome.take();
+                    let captured = s.capture.take().map(HeadTail::finish).unwrap_or_default();
+                    (outcome, captured)
+                };
+                let (status, value, stderr) = finish_call(outcome, stderr, max_stdout, &bundle);
+                let msg = WorkerMsg::Result {
+                    call,
+                    status,
+                    value_len: value.len(),
+                };
+                let mut frame = value;
+                frame.extend_from_slice(&stderr);
+                protocol::write_frame(&mut chan, &msg, &frame).map_err(|e| e.to_string())?;
+            }
             ParentMsg::Response { .. }
             | ParentMsg::Error { .. }
             | ParentMsg::Aborted { .. }

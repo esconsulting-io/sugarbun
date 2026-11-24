@@ -423,6 +423,7 @@ pub fn execute(
             .map(|p| p.to_string_lossy().into_owned())
             .collect(),
         max_body,
+        stateful: false,
     };
     let client = net::Client::new(grants).map_err(Error::Usage)?;
     let exe = worker_exe(config)?;

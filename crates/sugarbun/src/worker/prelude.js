@@ -1543,14 +1543,19 @@
       .then((json) => H.done(json), (e) => H.fail(...errorParts(e)));
   }
 
+  let loadedEntry;
+
   return {
     // Without `exportName`, call the default export with the one --args
     // value. With it, `argsJson` is {"names": [...], "args": {...}}: named
     // arguments go to positional parameters by name, and an omitted one is
     // undefined so its default applies.
     start(argsJson, exportName) {
-      const entry = G.__sugarbun_entry;
-      delete G.__sugarbun_entry;
+      if (G.__sugarbun_entry !== undefined) {
+        loadedEntry = G.__sugarbun_entry;
+        delete G.__sugarbun_entry;
+      }
+      const entry = loadedEntry;
       report((async () => {
         const mod = await entry;
         if (exportName === undefined) {
@@ -1567,6 +1572,14 @@
         const named = call.args || {};
         return await fn(...call.names.map((n) => (has(named, n) ? named[n] : undefined)));
       })());
+    },
+    reset() {
+      timers.clear();
+      for (const p of pending.values()) {
+        if (p.onAbort) p.signal.removeEventListener("abort", p.onAbort);
+      }
+      pending.clear();
+      hostPending.clear();
     },
     finishEval(value) {
       report(value);

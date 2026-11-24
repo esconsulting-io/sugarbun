@@ -114,3 +114,92 @@ fn live_pandas_time_series() {
     );
     assert!(r.stderr.contains("Loaded numpy, pandas"), "{}", r.stderr);
 }
+
+#[test]
+fn live_stateful_warm_pyodide_reuses_runtime() {
+    if std::env::var_os("SKIP_NETWORK_TESTS").is_some() {
+        eprintln!("skipping live_stateful_warm_pyodide_reuses_runtime: SKIP_NETWORK_TESTS is set");
+        return;
+    }
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::Stdio;
+
+    let dir = npm_ci();
+    let ts_code = std::fs::read_to_string(dir.join("timeseries.py")).unwrap();
+    let mut child = Command::new(BIN)
+        .args([
+            "serve",
+            "--stateful",
+            "--memory-mb=512",
+            "--max-body-mb=32",
+        ])
+        .current_dir(&dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .unwrap();
+
+    let mut stdin = child.stdin.take().unwrap();
+    let mut out = BufReader::new(child.stdout.take().unwrap());
+    let mut read_line = || -> serde_json::Value {
+        let mut s = String::new();
+        out.read_line(&mut s).unwrap();
+        serde_json::from_str(&s).unwrap_or_else(|e| panic!("bad json {s:?}: {e}"))
+    };
+
+    let ready = read_line();
+    assert_eq!(ready["ready"], true, "{ready}");
+    assert_eq!(ready["stateful"], true, "{ready}");
+
+    let mut send = |req: serde_json::Value| -> serde_json::Value {
+        writeln!(stdin, "{req}").unwrap();
+        stdin.flush().unwrap();
+        read_line()
+    };
+
+    let loaded = send(serde_json::json!({
+        "op": "load",
+        "path": "pyodide.ts",
+        "toolkit": false,
+        "allow_net": ["cdn.jsdelivr.net"],
+    }));
+    assert_eq!(loaded["ok"], true, "{loaded}");
+
+    // Cold call: downloads and initializes Pyodide + pandas.
+    let first = send(serde_json::json!({
+        "op": "call",
+        "args": { "code": ts_code },
+        "timeout_s": 120,
+    }));
+    assert_eq!(first["ok"], true, "{first}");
+    assert_eq!(first["value"]["result"]["rows"], 5, "{first}");
+
+    // Warm call: reuses the initialized Pyodide runtime and loaded packages.
+    let second = send(serde_json::json!({
+        "op": "call",
+        "args": { "code": ts_code },
+        "timeout_s": 120,
+    }));
+    assert_eq!(second["ok"], true, "{second}");
+    assert_eq!(second["value"]["result"]["rows"], 5, "{second}");
+    let first_ms = first["wall_ms"].as_f64().unwrap();
+    let second_ms = second["wall_ms"].as_f64().unwrap();
+    assert!(
+        second_ms < first_ms / 5.0,
+        "expected warm call ({second_ms:.1} ms) to be much faster than cold call ({first_ms:.1} ms)"
+    );
+
+    // Top-level Python variables do not leak across calls.
+    let third = send(serde_json::json!({
+        "op": "call",
+        "args": { "code": "import pandas as pd\n{\"leaked\": \"ts_utc\" in globals(), \"pandas\": pd.__version__}" },
+        "timeout_s": 30,
+    }));
+    assert_eq!(third["ok"], true, "{third}");
+    assert_eq!(third["value"]["result"]["leaked"], false, "{third}");
+
+    let _ = writeln!(stdin, "{{\"op\":\"close\"}}");
+    drop(stdin);
+    assert!(child.wait().unwrap().success());
+}
