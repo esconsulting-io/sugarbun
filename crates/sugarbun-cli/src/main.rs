@@ -24,7 +24,8 @@ Usage:
   sugarbun bundle <entry|-> -o <out.sugar> [--toolkit] [--name=FILE] [--module=NAME=FILE...]
   sugarbun inspect <file|-> [--name=FILE] [--module=NAME...]
                                      a toolkit's tools and diagnostics as JSON, without running it
-  sugarbun serve [limits]            one warm worker, JSON lines on stdin and stdout
+  sugarbun serve [limits] [--stateful]
+                                     one warm worker, JSON lines on stdin and stdout
   sugarbun info                      this host's memory cap (cgroup or fallback) as JSON
   sugarbun check <file>
 
@@ -127,6 +128,7 @@ struct Parsed {
     output: Option<String>,
     export: Option<String>,
     toolkit: bool,
+    stateful: bool,
     name: Option<String>,
     /// (name, file) from `--module`; the file is empty for a bare name.
     modules: Vec<(String, String)>,
@@ -281,6 +283,7 @@ fn parse(argv: &[String], allow_grants: bool) -> Result<Parsed, Error> {
             }
             "-o" | "--output" if !allow_grants => p.output = Some(value("--output")?),
             "--toolkit" if !allow_grants && inline.is_none() => p.toolkit = true,
+            "--stateful" if allow_grants && inline.is_none() => p.stateful = true,
             "--name" if !allow_grants => p.name = Some(value("--name")?),
             "--export" if allow_grants => p.export = Some(value("--export")?),
             "--module" => {
@@ -348,6 +351,9 @@ fn real_main(argv: Vec<String>) -> Result<ExitCode, Error> {
         }
         "run" => {
             let p = parse(rest, true)?;
+            if p.stateful {
+                return Err(Error::Usage("--stateful applies to serve only".into()));
+            }
             let file = PathBuf::from(one_positional(&p, "file")?);
             let out = match &p.export {
                 Some(export) => {
@@ -416,10 +422,13 @@ fn real_main(argv: Vec<String>) -> Result<ExitCode, Error> {
                 ));
             }
             SERVING.store(true, Ordering::SeqCst);
-            serve::serve(&p.limits, &run_config(&p))
+            serve::serve(&p.limits, &run_config(&p), p.stateful)
         }
         "eval" => {
             let p = parse(rest, true)?;
+            if p.stateful {
+                return Err(Error::Usage("--stateful applies to serve only".into()));
+            }
             if p.args.is_some() {
                 return Err(Error::Usage("--args does not apply to eval".into()));
             }

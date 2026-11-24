@@ -62,6 +62,14 @@ pub struct WorkerOptions {
     pub max_stdout_bytes: usize,
     /// At most this much of a call's stderr is kept.
     pub max_stderr_bytes: usize,
+    /// Keep one JavaScriptCore global context and loaded module across calls
+    /// instead of starting a fresh context per call. Off by default.
+    ///
+    /// Grants, stderr capture, and pending async handles still reset per call,
+    /// but `globalThis` and module-level state (including values cached from a
+    /// prior call's `env`/`read` grants) persist. Do not share one stateful
+    /// worker across untrusted callers or differing grant boundaries.
+    pub stateful: bool,
 }
 
 impl Default for WorkerOptions {
@@ -71,6 +79,7 @@ impl Default for WorkerOptions {
             worker_exe: None,
             max_stdout_bytes: DEFAULT_MAX_STDOUT,
             max_stderr_bytes: DEFAULT_MAX_STDERR,
+            stateful: false,
         }
     }
 }
@@ -178,7 +187,7 @@ impl Drop for HostReply {
 
 struct Bound {
     hash: String,
-    tools: Vec<ToolPreview>,
+    tools: Option<Vec<ToolPreview>>,
     /// The grants given at load; a call's overrides apply on top.
     grants: Grants,
 }
@@ -432,6 +441,7 @@ call sugarbun_eval or sugarbun_run_export, which run in-process"
             env: vec![],
             read_prefixes: vec![],
             max_body,
+            stateful: w.options.stateful,
         };
         let sent = protocol::write_frame(&mut *w.writer.lock().unwrap(), &init, &[]);
         if let Err(e) = sent {
@@ -462,11 +472,11 @@ call sugarbun_eval or sugarbun_run_export, which run in-process"
         self.bound.as_ref().map(|b| b.hash.as_str())
     }
 
-    /// The tools of the bound bundle.
+    /// The tools of the bound bundle (empty for a default-export bundle).
     pub fn tools(&self) -> &[ToolPreview] {
         self.bound
             .as_ref()
-            .map(|b| b.tools.as_slice())
+            .and_then(|b| b.tools.as_deref())
             .unwrap_or(&[])
     }
 
@@ -476,20 +486,15 @@ call sugarbun_eval or sugarbun_run_export, which run in-process"
             .map(|why| Error::Sandbox(format!("the worker is gone ({why}); spawn a new one")))
     }
 
-    /// Bind the worker to a toolkit bundle, with the grants every call gets
-    /// unless it overrides them. Nothing in the bundle grants anything.
-    /// Loading the bundle it is already bound to again only replaces the
-    /// grants; any other bundle is refused.
+    /// Bind the worker to a bundle (toolkit or default-export module), with
+    /// the grants every call gets unless it overrides them. Nothing in the
+    /// bundle grants anything. Loading the bundle it is already bound to again
+    /// only replaces the grants; any other bundle is refused.
     pub fn load(&mut self, artifact: &BundleArtifact, grants: &Grants) -> Result<()> {
         if let Some(e) = self.gone() {
             return Err(e);
         }
-        let tools = artifact.tools.clone().ok_or_else(|| {
-            Error::Usage(
-                "the bundle has no toolkit metadata; bundle it with `sugarbun bundle --toolkit`"
-                    .into(),
-            )
-        })?;
+        let tools = artifact.tools.clone();
         grants.canonical_read_prefixes()?;
         net::Client::new(grants).map_err(Error::Usage)?;
         if let Some(b) = &mut self.bound {
@@ -571,18 +576,18 @@ call sugarbun_eval or sugarbun_run_export, which run in-process"
         Ok(a)
     }
 
-    /// Call one export of the bound bundle in a fresh global context.
-    /// `args` is a JSON object of named arguments. The call's grants are the
-    /// load-time grants with `overrides` applied. `host` answers the guest's
-    /// `sugarbun.hostCall`; without one, host calls fail. A call past
-    /// `timeout`, host calls included, kills the worker.
+    /// Call one export of the bound toolkit bundle. `args` is a JSON object of
+    /// named arguments. The call's grants are the load-time grants with
+    /// `overrides` applied. `host` answers the guest's `sugarbun.hostCall`;
+    /// without one, host calls fail. A call past `timeout`, host calls
+    /// included, kills the worker.
     pub fn call(
         &mut self,
         export: &str,
         args: &serde_json::Value,
         overrides: &GrantOverrides,
         timeout: Duration,
-        mut host: Option<&mut dyn HostHandler>,
+        host: Option<&mut dyn HostHandler>,
     ) -> std::result::Result<CallOutput, CallError> {
         if let Some(e) = self.gone() {
             return Err(CallError {
@@ -591,6 +596,59 @@ call sugarbun_eval or sugarbun_run_export, which run in-process"
                 worker_alive: false,
             });
         }
+        let bound = self
+            .bound
+            .as_ref()
+            .ok_or_else(|| Error::Usage("load a bundle before calling it".into()))?;
+        let tools = bound.tools.as_deref().ok_or_else(|| {
+            Error::Usage(
+                "this bundle has no named tool exports; call its default export without \"export\""
+                    .into(),
+            )
+        })?;
+        let tool = tools
+            .iter()
+            .find(|t| t.export_name == export)
+            .ok_or_else(|| crate::no_such_tool(export, tools))?;
+        let call_args = toolkit::map_args(tool, args)?;
+        self.call_inner(Some(export), Some(call_args), overrides, timeout, host)
+    }
+
+    /// Call the default export of the bound default-export bundle with a
+    /// single JSON argument (or none when `args` is `None`).
+    pub fn call_default(
+        &mut self,
+        args: Option<&serde_json::Value>,
+        overrides: &GrantOverrides,
+        timeout: Duration,
+        host: Option<&mut dyn HostHandler>,
+    ) -> std::result::Result<CallOutput, CallError> {
+        if let Some(e) = self.gone() {
+            return Err(CallError {
+                error: e,
+                stderr: vec![],
+                worker_alive: false,
+            });
+        }
+        let bound = self
+            .bound
+            .as_ref()
+            .ok_or_else(|| Error::Usage("load a bundle before calling it".into()))?;
+        if bound.tools.is_some() {
+            return Err(Error::Usage("call needs \"export\"".into()).into());
+        }
+        let call_args = args.map(|v| v.to_string());
+        self.call_inner(None, call_args, overrides, timeout, host)
+    }
+
+    fn call_inner(
+        &mut self,
+        export: Option<&str>,
+        call_args: Option<String>,
+        overrides: &GrantOverrides,
+        timeout: Duration,
+        mut host: Option<&mut dyn HostHandler>,
+    ) -> std::result::Result<CallOutput, CallError> {
         if timeout.is_zero() {
             return Err(Error::Usage("the timeout must be positive".into()).into());
         }
@@ -598,12 +656,6 @@ call sugarbun_eval or sugarbun_run_export, which run in-process"
             .bound
             .as_ref()
             .ok_or_else(|| Error::Usage("load a bundle before calling it".into()))?;
-        let tool = bound
-            .tools
-            .iter()
-            .find(|t| t.export_name == export)
-            .ok_or_else(|| crate::no_such_tool(export, &bound.tools))?;
-        let call_args = toolkit::map_args(tool, args)?;
         let grants = overrides.apply(&bound.grants);
         let prefixes = grants.canonical_read_prefixes()?;
         let env = grants
@@ -617,7 +669,7 @@ call sugarbun_eval or sugarbun_run_export, which run in-process"
         self.next_call += 1;
         let msg = ParentMsg::Call {
             call,
-            export: export.to_string(),
+            export: export.map(str::to_string),
             args: call_args,
             env,
             read_prefixes: prefixes

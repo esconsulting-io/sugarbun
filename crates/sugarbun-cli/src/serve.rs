@@ -2,14 +2,18 @@
 //!
 //! stdout carries only protocol lines; the guest's console output comes
 //! back inside each call's answer. The first line is
-//! `{"ready":true,"worker_pid":N,"sugarbun":"X","memory_limit":"cgroup"}`.
+//! `{"ready":true,"worker_pid":N,"sugarbun":"X","memory_limit":"cgroup","stateful":false}`.
+//! Pass `--stateful` to keep one JavaScript context and loaded module alive
+//! across calls (default is a fresh context per call).
 //! Then one request per line on stdin, one answer per line on stdout:
 //!
 //! ```text
 //! {"op":"load","path":"tools.sugar","allow_net":["api.example.com"]}
-//!     (or "sugar": file text, or "source" + "name" + optional "modules": {name: source})
+//!     (or "sugar": file text, or "source" + "name" + optional "modules": {name: source};
+//!      set "toolkit": false to load a default-export bundle with npm dependencies)
 //!   {"ok":true,"hash":"...","tools":[...]}
 //! {"op":"call","export":"get_weather","args":{"city":"Oslo"},"timeout_s":30}
+//!     (omit "export" for a default-export bundle loaded with "toolkit": false)
 //!   {"host_call":{"id":1,"name":"credential","payload":{...}}}     zero or more, then
 //!   {"ok":true,"value":<the JSON result>,"stderr":"...","wall_ms":1.2}
 //! {"op":"host_result","id":1,"ok":true,"value":{...}}              any time during the call
@@ -162,17 +166,34 @@ fn modules(req: &Value) -> Result<Vec<(String, String)>, Error> {
 fn load(w: &mut WarmWorker, req: &Value) -> Result<String, Error> {
     let grants = overrides(req)?.apply(&Grants::default());
     let mods = modules(req)?;
+    let toolkit = match req.get("toolkit") {
+        None | Some(Value::Null) => true,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => return Err(Error::Usage("toolkit must be true or false".into())),
+    };
     let artifact = if let Some(p) = req.get("path").and_then(Value::as_str) {
-        sugarbun::load_toolkit(std::path::Path::new(p), &mods, &mut |_| {})?
+        let path = std::path::Path::new(p);
+        if toolkit {
+            sugarbun::load_toolkit(path, &mods, &mut |_| {})?
+        } else {
+            sugarbun::load_module(path, &mut |_| {})?
+        }
     } else if let Some(text) = req.get("sugar").and_then(Value::as_str) {
-        sugarbun::artifact::parse_sugar(text.as_bytes(), "bundle")?
+        let a = sugarbun::artifact::parse_sugar(text.as_bytes(), "bundle")?;
+        if toolkit && a.tools.is_none() {
+            return Err(Error::Usage(
+                "the bundle has no toolkit metadata; bundle it with `sugarbun bundle --toolkit`"
+                    .into(),
+            ));
+        }
+        a
     } else if let Some(src) = req.get("source").and_then(Value::as_str) {
         let name = req
             .get("name")
             .and_then(Value::as_str)
-            .unwrap_or("toolkit.ts");
+            .unwrap_or(if toolkit { "toolkit.ts" } else { "module.ts" });
         let opts = sugarbun::BundleOptions {
-            toolkit: true,
+            toolkit,
             modules: mods,
         };
         sugarbun::bundle_source(src, name, &opts, &mut |_| {})?
@@ -190,11 +211,11 @@ type Pending = Arc<Mutex<HashMap<u64, HostReply>>>;
 /// The answer line, and whether the worker is still alive.
 fn call(w: &mut WarmWorker, req: &Value, pending: &Pending, next_id: &mut u64) -> (String, bool) {
     let parsed = (|| {
-        let export = req
-            .get("export")
-            .and_then(Value::as_str)
-            .ok_or_else(|| Error::Usage("call needs \"export\"".into()))?
-            .to_string();
+        let export = match req.get("export") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) => Some(s.clone()),
+            Some(_) => return Err(Error::Usage("export must be a string".into())),
+        };
         let timeout = req.get("timeout_s").and_then(Value::as_f64).unwrap_or(30.0);
         if !(timeout.is_finite() && timeout > 0.0 && timeout <= 86_400.0) {
             return Err(Error::Usage(
@@ -207,7 +228,6 @@ fn call(w: &mut WarmWorker, req: &Value, pending: &Pending, next_id: &mut u64) -
         Ok(p) => p,
         Err(e) => return (failure(&e, &[], true), true),
     };
-    let args = req.get("args").cloned().unwrap_or(Value::Null);
     let mut handler = |name: &str, payload: Value, reply: HostReply| {
         let id = *next_id;
         *next_id += 1;
@@ -216,7 +236,13 @@ fn call(w: &mut WarmWorker, req: &Value, pending: &Pending, next_id: &mut u64) -
             &json!({ "host_call": { "id": id, "name": name, "payload": payload } }).to_string(),
         );
     };
-    let result = w.call(&export, &args, &grants, timeout, Some(&mut handler));
+    let result = match export {
+        Some(export) => {
+            let args = req.get("args").cloned().unwrap_or(Value::Null);
+            w.call(&export, &args, &grants, timeout, Some(&mut handler))
+        }
+        None => w.call_default(req.get("args"), &grants, timeout, Some(&mut handler)),
+    };
     // Unanswered host calls of this call answer with an error, which a
     // finished call ignores.
     pending.lock().unwrap().clear();
@@ -270,12 +296,13 @@ fn read_requests(pending: Pending) -> mpsc::Receiver<String> {
     rx
 }
 
-pub fn serve(limits: &Limits, config: &RunConfig) -> Result<ExitCode, Error> {
+pub fn serve(limits: &Limits, config: &RunConfig, stateful: bool) -> Result<ExitCode, Error> {
     let mut w = WarmWorker::spawn(WorkerOptions {
         limits: limits.clone(),
         worker_exe: config.worker_exe.clone(),
         max_stdout_bytes: config.max_stdout_bytes,
         max_stderr_bytes: config.max_stderr_bytes,
+        stateful,
     })?;
     line(
         &json!({
@@ -283,6 +310,7 @@ pub fn serve(limits: &Limits, config: &RunConfig) -> Result<ExitCode, Error> {
             "worker_pid": w.pid(),
             "sugarbun": sugarbun::VERSION,
             "memory_limit": w.memory_limit().as_str(),
+            "stateful": stateful,
         })
         .to_string(),
     )?;

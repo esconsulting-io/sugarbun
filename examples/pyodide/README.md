@@ -1,18 +1,46 @@
 # Python with Pyodide
 
-A sugarbun tool that runs a Python program with [Pyodide](https://pyodide.org), CPython compiled to WebAssembly. `run.sh` reads the program from stdin, so any Python file can be piped in. `timeseries.py` is the [Time series](https://pandas.pydata.org/docs/user_guide/10min.html#time-series) section of "10 minutes to pandas".
+Run a Python program in sugarbun using [Pyodide](https://pyodide.org) (CPython compiled to WebAssembly). `timeseries.py` is the [Time series](https://pandas.pydata.org/docs/user_guide/10min.html#time-series) section of "10 minutes to pandas".
+
+## Quick start
 
 ```bash
-examples/pyodide/run.sh < examples/pyodide/timeseries.py
+cd examples/pyodide
+npm ci --ignore-scripts
+sugarbun run pyodide.ts \
+  --allow-net=cdn.jsdelivr.net \
+  --max-body-mb=32 \
+  --memory-mb=512 \
+  --timeout-s=120 \
+  --args "$(jq -Rs '{code: .}' < timeseries.py)"
 ```
 
-stdout is one JSON object: what the program printed, and the value of its last expression.
+Or use `run.sh`, which installs dependencies if needed and reads the Python script from stdin:
+
+```bash
+cd examples/pyodide
+./run.sh < timeseries.py
+```
+
+Hello world works the same way:
+
+```bash
+echo 'print("hello from Python")' | ./run.sh
+```
+
+```json
+{"stdout":"hello from Python","result":null}
+```
+
+## Output
+
+stdout is a single JSON object containing what the program printed (`stdout`) and the value of its last expression (`result`):
 
 ```json
 {"stdout":"2012-01-01    24153\nFreq: 5min, dtype: int32\n2012-03-06 00:00:00+00:00    0.248531\n...","result":{"pandas":"3.0.2","rows":5}}
 ```
 
-Pipe it through `jq -r .stdout` for the program's own output:
+Pipe it through `jq -r .stdout` for the program's printed output:
 
 ```
 2012-01-01    24153
@@ -34,59 +62,48 @@ DatetimeIndex(['2012-03-13', '2012-03-14', '2012-03-15', '2012-03-16',
               dtype='datetime64[us]', freq=None)
 ```
 
-Hello world works the same way:
+## Fast repeat runs (stateful warm worker)
+
+A one-shot `sugarbun run` boots CPython and imports `pandas` from scratch every time. For repeated Python invocations in a session, run a stateful warm worker with `sugarbun serve --stateful`. It keeps the JavaScript context and loaded module alive across calls, so `pyodide.ts` reuses the initialized Pyodide runtime and already-loaded packages (`pandas`, `numpy`, `tzdata`, etc.):
 
 ```bash
-echo 'print("hello from Python")' | examples/pyodide/run.sh
+cd examples/pyodide
+npm ci --ignore-scripts
+cat <<'EOF' | sugarbun serve --stateful --memory-mb=512 --max-body-mb=32
+{"op":"load","path":"pyodide.ts","toolkit":false,"allow_net":["cdn.jsdelivr.net"]}
+{"op":"call","args":{"code":"import pandas as pd\nprint(pd.__version__)\n{\"rows\": len(pd.date_range('2026-01-01', periods=5))}"},"timeout_s":120}
+{"op":"call","args":{"code":"import pandas as pd\nprint('warm!')\n{\"rows\": len(pd.date_range('2026-01-01', periods=10))}"},"timeout_s":30}
+{"op":"close"}
+EOF
 ```
 
-```json
-{"stdout":"hello from Python","result":null}
-```
+- The first call downloads and compiles Pyodide + `pandas` (tens of seconds on a cold run).
+- Subsequent calls reuse the live CPython/WASM instance and complete in tens of milliseconds (for example, `timeseries.py` drops from ~58 s on the first call to ~67 ms on the second).
+- Each call runs in a fresh Python `globals` dict (`pyodide.toPy({})`), so top-level variables do not collide across calls while `sys.modules` stays warm.
+- Grants (`allow_net`, `allow_env`, `allow_read`), `timeout_s`, and stderr capture still apply per call. Because the worker's in-memory filesystem and imported module state persist for the worker's lifetime, use one stateful worker per session and respawn between untrusted callers.
 
 ## How it works
 
-`pyodide.ts` is Pyodide's [bundler setup](https://pyodide.org/en/stable/usage/working-with-bundlers.html) with no changes for sugarbun beyond one shim:
+`pyodide.ts` uses Pyodide's [bundler setup](https://pyodide.org/en/stable/usage/working-with-bundlers.html) with one small shim (`worker-shim.ts`):
 
-- The `pyodide` npm package is bundled from `node_modules` like any other package, including its Emscripten module, `pyodide/pyodide.asm.mjs`, which goes to `loadPyodide` as `createPyodideModule` so Pyodide does not need a dynamic `import()` of a URL.
-- `indexURL` is the jsDelivr directory for the installed Pyodide version. The interpreter's `.wasm`, the standard library, and the packages a program imports come from there. `import pandas` is enough: `loadPackagesFromImports` fetches pandas, numpy, and their dependencies, and Pyodide checks each one against the sha256 in its lockfile. `timeseries.py` imports `tzdata` for the same reason, since `tz_convert` needs time zone data and nothing imports it otherwise.
-- `worker-shim.ts` gives Pyodide `self`, `WorkerGlobalScope`, and `location`. Pyodide picks its loader from the runtime it detects, and sugarbun is not one it knows. A module web worker is the closest match: that loader fetches everything. The shim lives in the example, not in sugarbun, because defining those globals for every tool would change how every package detects its runtime.
+- `pyodide` and its Emscripten module (`pyodide/pyodide.asm.mjs`) are bundled from `node_modules`.
+- `getPyodide()` caches the `loadPyodide(...)` promise at module scope so a stateful warm worker boots CPython once and reuses it across calls.
+- At runtime, Pyodide fetches its `.wasm`, the Python standard library, and any imported packages (such as `pandas`, `numpy`, and `tzdata`) from jsDelivr, verifying each against its lockfile sha256.
+- `worker-shim.ts` defines `self`, `WorkerGlobalScope`, and `location` so Pyodide selects its module web worker loader.
 
-| Flag in `run.sh` | Why |
+| Flag | Why |
 | --- | --- |
-| `--allow-net=cdn.jsdelivr.net` | Everything Pyodide loads at run time comes from there |
+| `--allow-net=cdn.jsdelivr.net` | Pyodide fetches its `.wasm` and packages from jsDelivr |
 | `--max-body-mb=32` | The `.wasm` is 9.6 MB; the default cap is 1 MiB |
 | `--memory-mb=512` | `timeseries.py` peaks between 320 and 384 MiB |
-| `--timeout-s=120` | A cold run of `timeseries.py` takes about 10 s, most of it downloading |
-
-Arguments after `--` go to `sugarbun run`, for example a proxy's CA certificate:
-
-```bash
-examples/pyodide/run.sh -- --ca-cert=/path/to/proxy-ca.pem < examples/pyodide/timeseries.py
-```
-
-## Without run.sh
-
-SugarBun never runs npm. Install the locked dependencies yourself, then pass the program as `{"code": "..."}` in `--args`. Commands run from the repository root with a built `sugarbun` on `PATH`; on Linux a run also needs a delegated cgroup (see [CONTRIBUTING.md](../../CONTRIBUTING.md)).
-
-```bash
-(cd examples/pyodide && npm ci --ignore-scripts)
-sugarbun run examples/pyodide/pyodide.ts --allow-net=cdn.jsdelivr.net --max-body-mb=32 --memory-mb=512 --timeout-s=120 \
-  --args "$(jq -Rs '{code: .}' < examples/pyodide/timeseries.py)"
-```
+| `--timeout-s=120` | Cold runs spend ~10–60 s downloading and compiling packages |
 
 ## Expected warnings
 
-Every run prints about 70 warnings on stderr. They come from code in Pyodide that runs only under Node or in a browser, and none of it runs here:
-
-- `package "pyodide" imports node:fs dynamically` (and `node:path`, `node:vm`, ...). Pyodide loads Node modules this way on its Node path. In sugarbun each of those `import()` calls would reject.
-- `unbound Node global "process" in a dependency` (and `setImmediate`, `__dirname`). Emscripten names them behind `ENVIRONMENT_IS_NODE` checks that a static check cannot see.
-- `guarded use of ...`, the bundler's notes about direct `eval` in `pyodide.asm.mjs`, and one about the CommonJS `module` variable.
-
-`2>/dev/null` hides them, along with Python's own stderr.
+Each run prints warnings on stderr from Node/browser code paths inside Pyodide that are never executed in sugarbun (dynamic `node:*` imports, unbound Node globals like `process`/`Buffer`/`setImmediate`, and bundler notes about `eval` and `module`). Add `2>/dev/null` to hide them (along with Python's stderr).
 
 ## Troubleshooting
 
-- `the tool's promise never settled`, with `wasm instantiation failed!` and `response body is over the ... cap` above it: raise `--max-body-mb`.
-- `the run hit its memory limit and was killed`: raise `--memory-mb`. Bigger packages (scipy, scikit-learn) need more.
-- `ModuleNotFoundError` for a package Pyodide ships: import it in the program so `loadPackagesFromImports` sees it. Packages that are not in Pyodide's lockfile would need `micropip` and a grant for `pypi.org` and `files.pythonhosted.org`.
+- `response body is over the ... cap` / `wasm instantiation failed!`: raise `--max-body-mb`.
+- `the run hit its memory limit and was killed`: raise `--memory-mb` (larger packages like `scipy` or `scikit-learn` need more).
+- `ModuleNotFoundError`: import the package in your Python code so `loadPackagesFromImports` fetches it. Packages outside Pyodide's lockfile require `micropip` and grants for `pypi.org` and `files.pythonhosted.org`.

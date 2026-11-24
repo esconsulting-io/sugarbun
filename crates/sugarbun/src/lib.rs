@@ -186,6 +186,20 @@ pub fn bundle_source(
     prepare::prepare_string(source, filename, opts, report)
 }
 
+/// Load a default-export module for a warm worker: a source file is bundled
+/// with its `node_modules` dependencies, and a `.sugar` file is read and
+/// checked without requiring toolkit metadata.
+pub fn load_module(path: &Path, report: &mut dyn FnMut(&Diagnostic)) -> Result<BundleArtifact> {
+    match file_kind(path)? {
+        FileKind::Source => prepare::prepare_source(path, report),
+        FileKind::Sugar => {
+            let a = artifact::read_sugar(path)?;
+            prepare::check_script(&a.code, a.source_map.as_deref(), report)?;
+            Ok(a)
+        }
+    }
+}
+
 /// Load a toolkit for `run --export` or a warm worker: a source file is
 /// bundled as a toolkit with `modules`, a `.sugar` file must carry toolkit
 /// metadata. The metadata only describes the tools; it grants nothing.

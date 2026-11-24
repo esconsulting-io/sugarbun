@@ -76,6 +76,9 @@ pub struct Init {
     pub read_prefixes: Vec<String>,
     /// Cap on each `fetch` request body, in bytes.
     pub max_body: usize,
+    /// Warm worker: keep one global context and loaded module across calls.
+    #[serde(default)]
+    pub stateful: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -149,13 +152,16 @@ pub enum ParentMsg {
         source_url: String,
         source_map: Option<String>,
     },
-    /// Warm worker: call one export of the loaded bundle in a new global
-    /// context, with this call's grants.
+    /// Warm worker: call one export of the loaded bundle (or the default
+    /// export when `export` is `None`), with this call's grants.
     Call {
         call: u64,
-        export: String,
-        /// From [`crate::toolkit::map_args`].
-        args: String,
+        #[serde(default)]
+        export: Option<String>,
+        /// From [`crate::toolkit::map_args`] for a named export, or raw JSON
+        /// for a default export.
+        #[serde(default)]
+        args: Option<String>,
         env: Vec<(String, Option<String>)>,
         read_prefixes: Vec<String>,
         max_body: usize,

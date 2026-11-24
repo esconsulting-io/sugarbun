@@ -882,6 +882,7 @@ pub unsafe extern "C" fn sugarbun_worker_spawn(
             worker_exe: Some(run.worker.clone()),
             max_stdout_bytes: run.max_stdout,
             max_stderr_bytes: run.max_stderr,
+            stateful: false,
         })
         .map_err(|e| (e.exit_code(), e.to_string()))?;
         result = Box::into_raw(Box::new(sugarbun_worker {

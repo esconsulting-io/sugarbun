@@ -300,6 +300,18 @@ with sugarbun.Worker.spawn(memory_mb=128) as w:
 
 `AsyncWorker` is the same with `await`. Underneath, both drive `sugarbun serve`, which speaks one JSON line per request on stdin and stdout. The C ABI has `sugarbun_worker_spawn`, `sugarbun_worker_load`, `sugarbun_worker_call`, and `sugarbun_worker_close`. SugarBun does no pooling: which worker serves which caller is yours to decide.
 
+#### Stateful warm workers and default-export bundles
+
+By default, every call on a warm worker starts in a fresh JavaScript context so no state carries over. When a tool has heavy one-time startup (such as a bundled WebAssembly runtime like [Pyodide](../examples/pyodide/README.md)), pass `--stateful` to `sugarbun serve` (or set `WorkerOptions { stateful: true, .. }` in Rust) to keep one JavaScript context and loaded module alive across calls:
+
+```bash
+sugarbun serve --stateful --memory-mb=512 --max-body-mb=32
+```
+
+- **Default-export bundles:** `load` defaults to `"toolkit": true`, which expects named tool exports and forbids npm packages. Pass `"toolkit": false` on `load` to load a regular default-export bundle (`.ts`/`.js` with `node_modules`, or a `.sugar` file bundled without `--toolkit`), then omit `"export"` on `call` (or call `WarmWorker::call_default` in Rust) to invoke the default export with `"args"` as its single JSON argument.
+- **What stays warm vs. what resets:** Module-level state and `globalThis` persist across calls. Grants (`allow_net`, `allow_env`, `allow_read`), `timeout_s`, stderr capture, and any leftover timers/fetches/host calls still reset on every call. A timeout, OOM, or crash still kills the worker process.
+- **Session scope:** Because JavaScript and WASM state persists for the worker's lifetime, use one stateful worker per user or agent session and spawn a fresh worker between untrusted callers.
+
 ### Host calls
 
 A tool can ask the host for something it should not hold itself, such as a credential. In the guest, `sugarbun.hostCall(name, payload)` returns a promise; on the host, a handler on the call answers it. The names and payloads mean whatever the host says they mean:
