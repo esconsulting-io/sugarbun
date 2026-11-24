@@ -49,7 +49,7 @@ env:
 jobs:
   plan:
     name: Plan (version, mode, optional jobs)
-    runs-on: ubuntu-24.04
+    runs-on: ubicloud-standard-2
     outputs:
       version: ${{ steps.plan.outputs.version }}
       tag: ${{ steps.plan.outputs.tag }}
@@ -134,9 +134,9 @@ jobs:
       matrix:
         include:
           - arch: x86_64
-            runner: ubuntu-24.04
+            runner: ubicloud-standard-2
           - arch: aarch64
-            runner: ubuntu-24.04-arm
+            runner: ubicloud-standard-2-arm
     env:
       VERSION: ${{ needs.plan.outputs.version }}
       TARGET: ${{ matrix.arch }}-unknown-linux-gnu
@@ -183,7 +183,7 @@ jobs:
   sdist:
     name: sdist
     needs: plan
-    runs-on: ubuntu-24.04
+    runs-on: ubicloud-standard-2
     steps:
       - uses: actions/checkout@v4
       - name: Toolchain
@@ -215,10 +215,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { arch: x86_64, runner: ubuntu-24.04, os: Ubuntu 24.04, container: '' }
-          - { arch: aarch64, runner: ubuntu-24.04-arm, os: Ubuntu 24.04, container: '' }
-          - { arch: x86_64, runner: ubuntu-24.04, os: Debian 13, container: 'debian:trixie' }
-          - { arch: aarch64, runner: ubuntu-24.04-arm, os: Debian 13, container: 'debian:trixie' }
+          - { arch: x86_64, runner: ubicloud-standard-2, os: Ubuntu 24.04, container: '' }
+          - { arch: aarch64, runner: ubicloud-standard-2-arm, os: Ubuntu 24.04, container: '' }
+          - { arch: x86_64, runner: ubicloud-standard-2, os: Debian 13, container: 'debian:trixie' }
+          - { arch: aarch64, runner: ubicloud-standard-2-arm, os: Debian 13, container: 'debian:trixie' }
     env:
       VERSION: ${{ needs.plan.outputs.version }}
       TARGET: ${{ matrix.arch }}-unknown-linux-gnu
@@ -377,7 +377,7 @@ jobs:
   android:
     name: Android libsugarbun.so (aarch64 + x86_64)
     needs: plan
-    runs-on: ubuntu-24.04
+    runs-on: ubicloud-standard-2
     steps:
       - uses: actions/checkout@v4
       - name: Toolchain
@@ -400,7 +400,7 @@ jobs:
       needs.linux.result == 'success' && needs.sdist.result == 'success' && needs.smoke.result == 'success' &&
       needs.android.result == 'success' &&
       (needs.macos.result == 'success' || needs.macos.result == 'skipped')
-    runs-on: ubuntu-24.04
+    runs-on: ubicloud-standard-2
     steps:
       - uses: actions/download-artifact@v4
         with:
@@ -435,7 +435,7 @@ jobs:
     name: GitHub Release
     needs: [plan, assemble]
     if: needs.plan.outputs.dry_run == 'false' && needs.assemble.result == 'success'
-    runs-on: ubuntu-24.04
+    runs-on: ubicloud-standard-2
     permissions:
       contents: write
     steps:
@@ -462,7 +462,7 @@ jobs:
     name: PyPI (Trusted Publishing)
     needs: [plan, github-release]
     if: needs.plan.outputs.dry_run == 'false' && vars.PYPI_PUBLISH == 'true'
-    runs-on: ubuntu-24.04
+    runs-on: ubicloud-standard-2
     environment:
       name: pypi
       url: https://pypi.org/project/sugarbun/${{ needs.plan.outputs.version }}/
