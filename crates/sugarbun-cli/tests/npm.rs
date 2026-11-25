@@ -1,4 +1,4 @@
-//! C2 from the PR #2 security review: sugarbun no longer runs npm. It bundles
+//! sugarbun runs no package manager. It bundles
 //! from the node_modules the developer installed, and refuses a lockfile that
 //! pins anything but an https registry tarball with an integrity hash.
 
@@ -34,8 +34,8 @@ fn lock_with(entry: &str) -> String {
 }
 
 #[test]
-fn review_poc_npmrc_git_and_a_git_lockfile_run_nothing() {
-    // The original PoC: `.npmrc` sets `git=` to a script and the lockfile pins
+fn npmrc_git_and_a_git_lockfile_run_nothing() {
+    // The attack: `.npmrc` sets `git=` to a script and the lockfile pins
     // a git+ssh dependency; `npm ci` ran the script as the host user.
     let t = Tool::new();
     let evil = t.path().join("evil.sh");

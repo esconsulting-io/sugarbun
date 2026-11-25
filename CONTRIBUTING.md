@@ -1,6 +1,11 @@
 # Contributing
 
-The plan is [docs/decisions.md](docs/decisions.md). Decisions in that file are settled. Anything marked **proposal** is a default, not a decision anyone has signed. If a default is wrong, the open question is the place to say so. What the code does today, and the calls it made that the plan does not cover, are in [docs/implementation.md](docs/implementation.md).
+Thanks for helping. Bug reports, fixes, and focused features are welcome.
+
+- **Bugs.** Open an issue with the sugarbun commit or version, your platform, and the smallest tool or command that reproduces it.
+- **Security problems.** Do not open a public issue. See [Reporting a vulnerability](docs/security.md#reporting-a-vulnerability).
+- **Changes.** For anything beyond a small fix, open an issue first so we can agree on the approach. Keep pull requests focused, add a test that fails without the change, and run `scripts/ci.sh` before you push.
+- **Design.** [docs/design.md](docs/design.md) has the goals, the non-goals, and the rules sugarbun follows. A change that crosses one of them (Node polyfills, a package manager, in-process evaluation) needs a discussion first.
 
 How a run is put together is in [docs/architecture.md](docs/architecture.md). The threat model is in [docs/security.md](docs/security.md).
 

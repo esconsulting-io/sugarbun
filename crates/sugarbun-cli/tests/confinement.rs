@@ -1,7 +1,7 @@
-//! C1 and M2 from the PR #2 security review: the bundler runs on the host,
+//! The bundler runs on the host,
 //! so it is confined to the project root (the nearest `package.json`
 //! directory at or above the entry, never `$HOME` or `/`) and to source
-//! extensions. Each test reproduces an original exploit.
+//! extensions. Each test reproduces an escape this confinement blocks.
 
 mod common;
 use common::*;
@@ -87,8 +87,8 @@ fn refused_everywhere(dir: &std::path::Path, needles: &[&str]) {
 }
 
 #[test]
-fn review_poc_absolute_json_and_relative_txt_are_refused() {
-    // The original PoC: no grants at all, and the secrets came back on stdout.
+fn absolute_json_and_relative_txt_imports_are_refused() {
+    // Without confinement: no grants at all, and the secrets came back on stdout.
     let (_base, secrets, tool) = layout();
     std::fs::write(
         tool.join("tool.ts"),
@@ -307,7 +307,7 @@ fn src_entry_still_cannot_escape_the_package_root() {
 
 #[test]
 fn the_root_walk_stops_before_home() {
-    // M2: a package.json in $HOME (or above it) is never the root.
+    // A package.json in $HOME (or above it) is never the root.
     let home = tempfile::tempdir().unwrap();
     let home = home.path().canonicalize().unwrap();
     package_with_up(&home);

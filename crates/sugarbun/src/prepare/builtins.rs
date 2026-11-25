@@ -79,7 +79,7 @@ pub const NODE_BUILTINS: &[&str] = &[
     "test/reporters",
 ];
 
-/// Unbound references to these fail layer 2 (question 42 policy).
+/// Unbound references to these fail layer 2 unless guarded (see `docs/design.md`).
 pub const NODE_GLOBALS: &[&str] = &[
     "process",
     "Buffer",

@@ -1,4 +1,4 @@
-//! H1 from the PR #2 security review: fetch-and-abort churn used to free
+//! Regression test: fetch-and-abort churn used to free
 //! each slot at the abort while the parent's thread lived on, so the
 //! supervisor grew to ~2000 threads (against a cap of 8). A slot is now held
 //! until its thread exits, and connect, TLS, and DNS have hard timeouts.
@@ -6,7 +6,7 @@
 mod common;
 use common::*;
 
-/// The review's PoC, verbatim apart from the port.
+/// A tool that starts and aborts fetches in a tight loop.
 #[cfg(target_os = "linux")]
 fn churn_tool(port: u16, rounds: usize) -> String {
     format!(
@@ -31,7 +31,7 @@ fn churn_tool(port: u16, rounds: usize) -> String {
 
 #[test]
 #[cfg(target_os = "linux")]
-fn review_poc_fetch_abort_churn_keeps_parent_threads_bounded() {
+fn fetch_abort_churn_keeps_parent_threads_bounded() {
     let (port, _held) = tarpit();
     let t = Tool::new();
     t.file("churn.ts", &churn_tool(port, 250));

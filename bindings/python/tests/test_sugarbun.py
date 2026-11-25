@@ -317,8 +317,8 @@ def test_output_caps_async():
 
 
 @pytest.mark.parametrize("mode", ["sync", "async"])
-def test_review_poc_flood_keeps_python_memory_bounded(tmp_path, mode):
-    # The review's PoC held ~1.1 GiB of stderr and 2.3 GiB of RSS in the host.
+def test_stderr_flood_keeps_python_memory_bounded(tmp_path, mode):
+    # Uncapped, this flood held ~1.1 GiB of stderr and 2.3 GiB of RSS in the host.
     script = tmp_path / "flood.py"
     script.write_text(textwrap.dedent(f"""
         import asyncio, resource, sugarbun

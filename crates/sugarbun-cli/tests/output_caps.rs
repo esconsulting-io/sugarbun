@@ -1,4 +1,4 @@
-//! H2 from the PR #2 security review: the guest's stdout and stderr were
+//! Regression test: the guest's stdout and stderr were once
 //! buffered in the host without a cap (~1.1 GiB of stderr and 2.3 GiB of
 //! host RSS in five seconds). Both are now capped and read continuously.
 
@@ -39,8 +39,8 @@ fn run_measured(dir: &std::path::Path, args: &[&str]) -> (i32, Vec<u8>, Vec<u8>,
 }
 
 #[test]
-fn review_poc_console_flood_is_capped() {
-    // The original PoC: `for(;;) console.log("x".repeat(1<<20))` for 5 s.
+fn console_flood_is_capped() {
+    // The flood: `for(;;) console.log("x".repeat(1<<20))` for 5 s.
     let t = Tool::new();
     let (code, out, err, rss) = run_measured(
         &t.path(),

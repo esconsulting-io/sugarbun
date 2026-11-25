@@ -64,4 +64,4 @@ From the library's `RunStats` over 5 runs each (median): `wait4` peak RSS of the
 
 - macOS. The macOS backend passes its tests in CI, but no benchmarks have run there.
 - A cold OS page cache. Every case had warm-up runs, so binaries and libraries were already in the page cache.
-- Deno with a cold module cache, and sugarbun with a bundle cache (sugarbun has none yet, question 41).
+- Deno with a cold module cache, and sugarbun with a bundle cache (sugarbun has none).

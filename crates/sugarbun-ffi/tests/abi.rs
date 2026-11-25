@@ -472,7 +472,7 @@ fn captured_output_is_capped() {
     let engine = unsafe { sugarbun_engine_new(ptr::null(), &limits) };
     assert!(!engine.is_null());
     let (mut json, mut err) = (ptr::null_mut(), ptr::null_mut());
-    // The review's flood: the error message used to hold all of it.
+    // A stderr flood: the error message used to hold all of it.
     let flood = CString::new(r#"for(;;) console.log("x".repeat(1<<20))"#).unwrap();
     assert_eq!(
         unsafe { sugarbun_eval(engine, flood.as_ptr(), &mut json, &mut err) },
