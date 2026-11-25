@@ -62,7 +62,7 @@ fn versions() {
         unsafe { CStr::from_ptr(sugarbun_version()) }
             .to_str()
             .unwrap(),
-        "0.0.0"
+        env!("CARGO_PKG_VERSION")
     );
 }
 

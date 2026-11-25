@@ -15,15 +15,15 @@ default-members = [
 ]
 
 [workspace.package]
-version = "0.0.0"
+version = "0.1.0-rc.1"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/esconsulting-io/sugarbun"
 rust-version = "1.99"
 
 [workspace.dependencies]
-sugarbun-sys = { path = "crates/sugarbun-sys", version = "0.0.0" }
-sugarbun = { path = "crates/sugarbun", version = "0.0.0" }
+sugarbun-sys = { path = "crates/sugarbun-sys", version = "0.1.0-rc.1" }
+sugarbun = { path = "crates/sugarbun", version = "0.1.0-rc.1" }
 
 [profile.release]
 strip = true

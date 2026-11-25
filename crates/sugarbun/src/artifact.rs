@@ -204,7 +204,10 @@ mod tests {
         let s = String::from_utf8(a.to_bytes()).unwrap();
         assert_eq!(
             s,
-            r#"{"code":"x","engine_target":"javascriptcore","format":1,"source_map":{"mappings":"","sources":[],"version":3},"sugarbun":"0.0.0"}"#
+            format!(
+                r#"{{"code":"x","engine_target":"javascriptcore","format":1,"source_map":{{"mappings":"","sources":[],"version":3}},"sugarbun":"{}"}}"#,
+                env!("CARGO_PKG_VERSION")
+            )
         );
         assert_eq!(a.hash, hex(&Sha256::digest(s.as_bytes())));
         let back = parse_sugar(s.as_bytes(), "t.sugar").unwrap();

@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "sugarbun"
-version = "0.0.0"
+version = "0.1.0-rc.1"
 description = "Run one sandboxed TypeScript or JavaScript tool and get JSON back"
 license = { text = "MIT" }
 requires-python = ">=3.9"
