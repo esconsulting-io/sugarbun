@@ -7,6 +7,15 @@ on:
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
     paths-ignore: ['**/*.md', '**/*.yml', '**/*.yaml', 'docs/**', 'LICENSE']
+  workflow_dispatch:
+
+# Which jobs run where, to keep runner minutes down:
+#   pull request            -> Linux full suite + Debian 13 pin
+#   push to main (a merge)  -> macOS + Android only; Linux and Debian already
+#                              passed on the pull request
+#   workflow_dispatch       -> macOS + Android, e.g. to check a branch before
+#                              merging a platform-specific change
+# A macOS or Android breakage therefore shows up after merge, not before.
 
 # A new push to a pull request cancels that pull request's run still in
 # progress. Pushes to main never cancel each other, so every merge is checked.
@@ -19,7 +28,7 @@ jobs:
   linux:
     name: Linux (Ubuntu 24.04, full suite in a delegated cgroup)
     runs-on: ubicloud-standard-2
-    if: github.event.pull_request.draft != true
+    if: github.event_name == 'pull_request' && !github.event.pull_request.draft
     timeout-minutes: 30
     steps:
       - name: Free disk space (two target dirs, Linux and the macOS type-check)
@@ -36,14 +45,13 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: ci-linux
-          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: scripts/ci.sh
         run: scripts/ci.sh
 
   debian-13:
     name: Debian 13 pin (build + engine tests)
     runs-on: ubicloud-standard-2
-    if: github.event.pull_request.draft != true
+    if: github.event_name == 'pull_request' && !github.event.pull_request.draft
     timeout-minutes: 30
     container: debian:trixie
     steps:
@@ -63,7 +71,7 @@ jobs:
   android:
     name: Android (libsugarbun.so, aarch64 + x86_64)
     runs-on: ubicloud-standard-2
-    if: github.event.pull_request.draft != true
+    if: github.event_name != 'pull_request'
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
@@ -72,7 +80,6 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: ci-android
-          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Cross-compile and package
         run: scripts/build-android.sh
       - uses: actions/upload-artifact@v4
@@ -86,14 +93,13 @@ jobs:
   macos:
     name: macOS (Apple Silicon, no cgroup)
     runs-on: macos-15
-    if: github.event.pull_request.draft != true
+    if: github.event_name != 'pull_request'
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - uses: Swatinem/rust-cache@v2
         with:
           key: ci-macos
-          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Build
         run: cargo build -p sugarbun-cli -p sugarbun-ffi
       - name: Engine tests
