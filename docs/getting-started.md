@@ -308,6 +308,17 @@ By default, every call on a warm worker starts in a fresh JavaScript context so 
 sugarbun serve --stateful --memory-mb=512 --max-body-mb=32
 ```
 
+From Python, `stateful=True` on `Worker.spawn` (or `AsyncWorker.spawn`) does the same, `toolkit=False` on `load` or `load_source` binds a default-export bundle, and `call(None, args)` calls it:
+
+```python
+with sugarbun.Worker.spawn(memory_mb=512, max_body_mb=32, stateful=True) as w:
+    w.load("examples/pyodide/pyodide.ts", toolkit=False, allow_net=["cdn.jsdelivr.net"])
+    w.call(None, {"code": "import pandas as pd\npd.__version__"}, timeout_s=120)  # boots Pyodide
+    w.call(None, {"code": "1 + 1"}, timeout_s=30)                                  # reuses it
+```
+
+`w.stateful` reports the mode, and `w.kill()` ends the worker at once, from any thread, including during a call.
+
 - **Default-export bundles:** `load` defaults to `"toolkit": true`, which expects named tool exports and forbids npm packages. Pass `"toolkit": false` on `load` to load a regular default-export bundle (`.ts`/`.js` with `node_modules`, or a `.sugar` file bundled without `--toolkit`), then omit `"export"` on `call` (or call `WarmWorker::call_default` in Rust) to invoke the default export with `"args"` as its single JSON argument.
 - **What stays warm vs. what resets:** Module-level state and `globalThis` persist across calls. Grants (`allow_net`, `allow_env`, `allow_read`), `timeout_s`, stderr capture, and any leftover timers/fetches/host calls still reset on every call. A timeout, OOM, or crash still kills the worker process.
 - **Session scope:** Because JavaScript and WASM state persists for the worker's lifetime, use one stateful worker per user or agent session and spawn a fresh worker between untrusted callers.

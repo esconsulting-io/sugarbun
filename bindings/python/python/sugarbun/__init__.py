@@ -33,6 +33,17 @@ JavaScript context. Grants come only from you, never from the bundle:
         w.load(kit, allow_net=["api.open-meteo.com"])
         w.call("get_forecast", {"latitude": 59.9, "longitude": 10.7}, timeout_s=10,
                host_call=lambda name, payload: {"ok": True}).value
+
+A tool with heavy one-time startup (a bundled WebAssembly runtime such as
+Pyodide) can keep its module state: ``stateful=True`` keeps one JavaScript
+context alive across calls, and ``toolkit=False`` loads a default-export
+bundle, which ``call(None, args)`` invokes. Share a stateful worker only
+within one trusted session:
+
+    with sugarbun.Worker.spawn(memory_mb=512, max_body_mb=32, stateful=True) as w:
+        w.load("pyodide.ts", toolkit=False, allow_net=["cdn.jsdelivr.net"])
+        w.call(None, {"code": "1 + 1"}, timeout_s=120).value   # boots the runtime
+        w.call(None, {"code": "2 + 2"}, timeout_s=30).value    # reuses it
 """
 
 from __future__ import annotations
@@ -608,13 +619,16 @@ class CallResult:
     """From sending the call to its result, timed by the supervisor."""
 
 
-def _serve_argv(memory_mb, cpu, max_stdout_bytes, max_stderr_bytes, max_body_mb) -> list[str]:
+def _serve_argv(memory_mb, cpu, max_stdout_bytes, max_stderr_bytes, max_body_mb, stateful=False) -> list[str]:
     for name, v in (("max_stdout_bytes", max_stdout_bytes), ("max_stderr_bytes", max_stderr_bytes)):
         if int(v) < 16:
             raise ValueError(f"{name} must be at least 16")
-    return ["serve", f"--memory-mb={int(memory_mb)}", f"--cpu={int(cpu)}",
+    argv = ["serve", f"--memory-mb={int(memory_mb)}", f"--cpu={int(cpu)}",
             f"--max-stdout-bytes={int(max_stdout_bytes)}", f"--max-stderr-bytes={int(max_stderr_bytes)}",
             f"--max-body-mb={int(max_body_mb)}"]
+    if stateful:
+        argv.append("--stateful")
+    return argv
 
 
 def _grants(allow_net, allow_env, allow_read, allow_private_net, ca_certs, allow_private_hosts=None) -> dict:
@@ -632,7 +646,8 @@ def _grants(allow_net, allow_env, allow_read, allow_private_net, ca_certs, allow
     return g
 
 
-def _load_request(bundle: Union[PathLike, Artifact, bytes], grants: dict, modules: Optional[dict]) -> dict:
+def _load_request(bundle: Union[PathLike, Artifact, bytes], grants: dict, modules: Optional[dict],
+                  toolkit: bool = True) -> dict:
     if isinstance(bundle, Artifact):
         req = {"op": "load", "sugar": bundle.bytes.decode()}
     elif isinstance(bundle, (bytes, bytearray)):
@@ -641,12 +656,16 @@ def _load_request(bundle: Union[PathLike, Artifact, bytes], grants: dict, module
         req = {"op": "load", "path": os.path.abspath(os.fspath(bundle))}
     if modules:
         req["modules"] = dict(modules)
+    if not toolkit:
+        req["toolkit"] = False
     req.update(grants)
     return req
 
 
 def _call_request(export, args, grants: dict, timeout_s) -> dict:
-    req = {"op": "call", "export": export, "args": {} if args is None else args, "timeout_s": float(timeout_s)}
+    req = {"op": "call", "args": {} if args is None else args, "timeout_s": float(timeout_s)}
+    if export is not None:
+        req["export"] = export
     req.update(grants)
     return req
 
@@ -671,6 +690,8 @@ class _Answers:
         """False once the worker was killed or died."""
         self.memory_limit: str = ""
         """``cgroup`` or ``watchdog``: how the worker's memory is capped."""
+        self.stateful = False
+        """True when one JavaScript context is kept across calls."""
 
     def _check(self, line: Union[str, bytes]) -> dict:
         if not line:
@@ -716,6 +737,17 @@ class Worker(_Answers):
     memory cap kills the worker: the call raises with ``worker_alive = False``
     and :attr:`alive` turns false, so spawn a new one. One call at a time per
     worker; pooling and routing are the caller's.
+
+    ``spawn(stateful=True)`` keeps one JavaScript context and the loaded
+    module alive across calls instead, for a tool whose startup is too heavy
+    to repeat. Grants, the timeout, console capture, and leftover timers,
+    fetches, and host calls still reset on every call. Module state and
+    ``globalThis`` do not, so share a stateful worker only within one trusted
+    session. ``load(..., toolkit=False)`` binds a default-export bundle (a
+    source file with ``node_modules``, or a ``.sugar`` from ``bundle`` without
+    ``toolkit``); ``call(None, args)`` then calls the default export with
+    ``args`` as its one argument. ``kill`` ends the worker at once, from any
+    thread, including during a call.
     """
 
     def __init__(self, proc: "subprocess.Popen[bytes]", ready: dict):
@@ -724,13 +756,14 @@ class Worker(_Answers):
         self.pid = ready["worker_pid"]
         """The worker process id."""
         self.memory_limit = ready.get("memory_limit", "")
+        self.stateful = bool(ready.get("stateful", False))
         self._lock = threading.Lock()
 
     @classmethod
     def spawn(cls, *, memory_mb: int = 128, cpu: int = 1, max_stdout_bytes: int = DEFAULT_MAX_STDOUT,
               max_stderr_bytes: int = DEFAULT_MAX_STDERR, max_body_mb: int = 1,
-              cli: Optional[PathLike] = None) -> "Worker":
-        argv = _serve_argv(memory_mb, cpu, max_stdout_bytes, max_stderr_bytes, max_body_mb)
+              stateful: bool = False, cli: Optional[PathLike] = None) -> "Worker":
+        argv = _serve_argv(memory_mb, cpu, max_stdout_bytes, max_stderr_bytes, max_body_mb, stateful)
         exe = _cli(cli)
         try:
             proc = subprocess.Popen([exe, *argv], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -776,35 +809,40 @@ class Worker(_Answers):
              allow_env: Optional[Iterable[str]] = None, allow_read: Optional[Iterable[PathLike]] = None,
              allow_private_net: Optional[bool] = None, ca_certs: Optional[Iterable[PathLike]] = None,
              allow_private_hosts: Optional[Iterable[str]] = None,
-             modules: Optional[dict] = None) -> str:
+             modules: Optional[dict] = None, toolkit: bool = True) -> str:
         """Bind to a toolkit: a path (source or toolkit ``.sugar``), an
         :class:`Artifact`, or ``.sugar`` bytes, with the grants every call
         gets. ``modules`` maps virtual module names to source when bundling a
-        source path. Returns the bundle hash. Loading the bound bundle again
-        replaces the grants."""
+        source path. ``toolkit=False`` binds a default-export bundle instead,
+        which may import npm packages and has no tools. Returns the bundle
+        hash. Loading the bound bundle again replaces the grants."""
         g = _grants(allow_net, allow_env, allow_read, allow_private_net, ca_certs, allow_private_hosts)
-        return self._loaded(self._ask(_load_request(bundle, g, modules)))
+        return self._loaded(self._ask(_load_request(bundle, g, modules, toolkit)))
 
     def load_source(self, source: str, *, name: str = "toolkit.ts", allow_net: Optional[Iterable[str]] = None,
                     allow_env: Optional[Iterable[str]] = None, allow_read: Optional[Iterable[PathLike]] = None,
                     allow_private_net: Optional[bool] = None, ca_certs: Optional[Iterable[PathLike]] = None,
                     allow_private_hosts: Optional[Iterable[str]] = None,
-                    modules: Optional[dict] = None) -> str:
-        """Bundle source text as a toolkit (no ``node_modules``) and bind to it."""
+                    modules: Optional[dict] = None, toolkit: bool = True) -> str:
+        """Bundle source text (no ``node_modules``) and bind to it: a toolkit,
+        or with ``toolkit=False`` a default-export module."""
         req = {"op": "load", "source": source, "name": name}
         if modules:
             req["modules"] = dict(modules)
+        if not toolkit:
+            req["toolkit"] = False
         req.update(_grants(allow_net, allow_env, allow_read, allow_private_net, ca_certs, allow_private_hosts))
         return self._loaded(self._ask(req))
 
-    def call(self, export: str, args: Optional[dict] = None, *, allow_net: Optional[Iterable[str]] = None,
+    def call(self, export: Optional[str], args: Optional[dict] = None, *, allow_net: Optional[Iterable[str]] = None,
              allow_env: Optional[Iterable[str]] = None, allow_read: Optional[Iterable[PathLike]] = None,
              allow_private_net: Optional[bool] = None, ca_certs: Optional[Iterable[PathLike]] = None,
              allow_private_hosts: Optional[Iterable[str]] = None,
              timeout_s: float = 30, host_call: Optional[Callable[[str, Any], Any]] = None) -> CallResult:
-        """Call one export with named ``args``. ``host_call(name, payload)``
-        answers the guest's host calls; it runs while the call's timeout
-        keeps counting."""
+        """Call one export with named ``args``, or with ``export=None`` the
+        default export of a bundle loaded with ``toolkit=False``, which gets
+        ``args`` as its one argument. ``host_call(name, payload)`` answers the
+        guest's host calls; it runs while the call's timeout keeps counting."""
         g = _grants(allow_net, allow_env, allow_read, allow_private_net, ca_certs, allow_private_hosts)
         return self._called(self._ask(_call_request(export, args, g, timeout_s), host_call))
 
@@ -813,6 +851,11 @@ class Worker(_Answers):
         if self._proc.poll() is None:
             self._proc.kill()
         self._proc.wait()
+
+    def kill(self) -> None:
+        """Kill the worker now. Safe from another thread while a call is in
+        flight: that call raises :class:`SandboxError`."""
+        self._kill()
 
     def close(self) -> None:
         """Close the worker: it exits when its pipe closes."""
@@ -848,13 +891,14 @@ class AsyncWorker(_Answers):
         self._proc = proc
         self.pid = ready["worker_pid"]
         self.memory_limit = ready.get("memory_limit", "")
+        self.stateful = bool(ready.get("stateful", False))
         self._lock = asyncio.Lock()
 
     @classmethod
     async def spawn(cls, *, memory_mb: int = 128, cpu: int = 1, max_stdout_bytes: int = DEFAULT_MAX_STDOUT,
                     max_stderr_bytes: int = DEFAULT_MAX_STDERR, max_body_mb: int = 1,
-                    cli: Optional[PathLike] = None) -> "AsyncWorker":
-        argv = _serve_argv(memory_mb, cpu, max_stdout_bytes, max_stderr_bytes, max_body_mb)
+                    stateful: bool = False, cli: Optional[PathLike] = None) -> "AsyncWorker":
+        argv = _serve_argv(memory_mb, cpu, max_stdout_bytes, max_stderr_bytes, max_body_mb, stateful)
         exe = _cli(cli)
         # One answer line carries a result and its stderr, JSON-escaped; a
         # host-call line carries a payload of up to max_body_mb.
@@ -911,22 +955,24 @@ class AsyncWorker(_Answers):
                    allow_env: Optional[Iterable[str]] = None, allow_read: Optional[Iterable[PathLike]] = None,
                    allow_private_net: Optional[bool] = None, ca_certs: Optional[Iterable[PathLike]] = None,
                    allow_private_hosts: Optional[Iterable[str]] = None,
-                   modules: Optional[dict] = None) -> str:
+                   modules: Optional[dict] = None, toolkit: bool = True) -> str:
         g = _grants(allow_net, allow_env, allow_read, allow_private_net, ca_certs, allow_private_hosts)
-        return self._loaded(await self._ask(_load_request(bundle, g, modules)))
+        return self._loaded(await self._ask(_load_request(bundle, g, modules, toolkit)))
 
     async def load_source(self, source: str, *, name: str = "toolkit.ts", allow_net: Optional[Iterable[str]] = None,
                           allow_env: Optional[Iterable[str]] = None, allow_read: Optional[Iterable[PathLike]] = None,
                           allow_private_net: Optional[bool] = None, ca_certs: Optional[Iterable[PathLike]] = None,
                           allow_private_hosts: Optional[Iterable[str]] = None,
-                          modules: Optional[dict] = None) -> str:
+                          modules: Optional[dict] = None, toolkit: bool = True) -> str:
         req = {"op": "load", "source": source, "name": name}
         if modules:
             req["modules"] = dict(modules)
+        if not toolkit:
+            req["toolkit"] = False
         req.update(_grants(allow_net, allow_env, allow_read, allow_private_net, ca_certs, allow_private_hosts))
         return self._loaded(await self._ask(req))
 
-    async def call(self, export: str, args: Optional[dict] = None, *, allow_net: Optional[Iterable[str]] = None,
+    async def call(self, export: Optional[str], args: Optional[dict] = None, *, allow_net: Optional[Iterable[str]] = None,
                    allow_env: Optional[Iterable[str]] = None, allow_read: Optional[Iterable[PathLike]] = None,
                    allow_private_net: Optional[bool] = None, ca_certs: Optional[Iterable[PathLike]] = None,
                    allow_private_hosts: Optional[Iterable[str]] = None,
@@ -939,6 +985,10 @@ class AsyncWorker(_Answers):
         if self._proc.returncode is None:
             self._proc.kill()
         await self._proc.wait()
+
+    async def kill(self) -> None:
+        """Kill the worker now, including during a call from another task."""
+        await self._kill()
 
     async def close(self) -> None:
         self.alive = False

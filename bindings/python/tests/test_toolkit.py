@@ -3,6 +3,7 @@
 import asyncio
 import os
 import textwrap
+import threading
 import time
 
 import pytest
@@ -264,3 +265,62 @@ def test_private_hosts_are_a_per_host_grant_on_load_and_call(kit):
         w.load(kit, allow_private_hosts=["printer.local"])
         with pytest.raises(sugarbun.UsageError, match="IP literals"):
             w.call("count", {}, allow_private_hosts=["10.0.0.1"])
+
+
+COUNTER = "let n = 0;\nexport default function ({ step = 1 }) {\n  n += step;\n  return { n };\n}\n"
+
+
+def test_stateful_worker_keeps_module_state_across_default_export_calls():
+    with sugarbun.Worker.spawn(stateful=True) as w:
+        assert w.stateful
+        w.load_source(COUNTER, name="counter.ts", toolkit=False)
+        assert w.tools == []
+        assert [w.call(None, {"step": 2}).value for _ in range(3)] == [{"n": 2}, {"n": 4}, {"n": 6}]
+        assert w.call(None).value == {"n": 7}
+    with sugarbun.Worker.spawn() as w:
+        assert not w.stateful
+        w.load(sugarbun.bundle_source(COUNTER, name="counter.ts", toolkit=False), toolkit=False)
+        assert [w.call(None).value for _ in range(2)] == [{"n": 1}, {"n": 1}]
+        with pytest.raises(sugarbun.UsageError):
+            w.call("count")
+
+
+def test_default_export_bundle_needs_toolkit_false(tmp_path):
+    entry = tmp_path / "counter.ts"
+    entry.write_text(COUNTER)
+    with sugarbun.Worker.spawn() as w:
+        with pytest.raises(sugarbun.SugarbunError):
+            w.call(None)
+        w.load(entry, toolkit=False)
+        assert w.call(None, {"step": 5}).value == {"n": 5}
+
+
+def test_async_stateful_worker():
+    async def main():
+        async with await sugarbun.AsyncWorker.spawn(stateful=True) as w:
+            await w.load_source(COUNTER, name="counter.ts", toolkit=False)
+            return w.stateful, [(await w.call(None, {"step": i})).value for i in (1, 2, 3)]
+    assert asyncio.run(main()) == (True, [{"n": 1}, {"n": 3}, {"n": 6}])
+
+
+def test_kill_ends_a_call_in_flight():
+    w = sugarbun.Worker.spawn(stateful=True)
+    w.load_source("export default () => { for (;;) {} }", name="spin.js", toolkit=False)
+    errors = []
+
+    def call():
+        try:
+            w.call(None, timeout_s=30)
+        except sugarbun.SugarbunError as e:
+            errors.append(e)
+
+    thread = threading.Thread(target=call)
+    thread.start()
+    time.sleep(0.3)
+    t = time.monotonic()
+    w.kill()
+    thread.join(5)
+    assert not thread.is_alive() and time.monotonic() - t < 3
+    assert len(errors) == 1 and not w.alive
+    with pytest.raises(sugarbun.SandboxError):
+        w.call(None)
