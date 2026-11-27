@@ -662,6 +662,16 @@ def _load_request(bundle: Union[PathLike, Artifact, bytes], grants: dict, module
     return req
 
 
+def _load_source_request(source: str, name: str, grants: dict, modules: Optional[dict], toolkit: bool = True) -> dict:
+    req = {"op": "load", "source": source, "name": name}
+    if modules:
+        req["modules"] = dict(modules)
+    if not toolkit:
+        req["toolkit"] = False
+    req.update(grants)
+    return req
+
+
 def _call_request(export, args, grants: dict, timeout_s) -> dict:
     req = {"op": "call", "args": {} if args is None else args, "timeout_s": float(timeout_s)}
     if export is not None:
@@ -826,13 +836,8 @@ class Worker(_Answers):
                     modules: Optional[dict] = None, toolkit: bool = True) -> str:
         """Bundle source text (no ``node_modules``) and bind to it: a toolkit,
         or with ``toolkit=False`` a default-export module."""
-        req = {"op": "load", "source": source, "name": name}
-        if modules:
-            req["modules"] = dict(modules)
-        if not toolkit:
-            req["toolkit"] = False
-        req.update(_grants(allow_net, allow_env, allow_read, allow_private_net, ca_certs, allow_private_hosts))
-        return self._loaded(self._ask(req))
+        g = _grants(allow_net, allow_env, allow_read, allow_private_net, ca_certs, allow_private_hosts)
+        return self._loaded(self._ask(_load_source_request(source, name, g, modules, toolkit)))
 
     def call(self, export: Optional[str], args: Optional[dict] = None, *, allow_net: Optional[Iterable[str]] = None,
              allow_env: Optional[Iterable[str]] = None, allow_read: Optional[Iterable[PathLike]] = None,
@@ -964,13 +969,8 @@ class AsyncWorker(_Answers):
                           allow_private_net: Optional[bool] = None, ca_certs: Optional[Iterable[PathLike]] = None,
                           allow_private_hosts: Optional[Iterable[str]] = None,
                           modules: Optional[dict] = None, toolkit: bool = True) -> str:
-        req = {"op": "load", "source": source, "name": name}
-        if modules:
-            req["modules"] = dict(modules)
-        if not toolkit:
-            req["toolkit"] = False
-        req.update(_grants(allow_net, allow_env, allow_read, allow_private_net, ca_certs, allow_private_hosts))
-        return self._loaded(await self._ask(req))
+        g = _grants(allow_net, allow_env, allow_read, allow_private_net, ca_certs, allow_private_hosts)
+        return self._loaded(await self._ask(_load_source_request(source, name, g, modules, toolkit)))
 
     async def call(self, export: Optional[str], args: Optional[dict] = None, *, allow_net: Optional[Iterable[str]] = None,
                    allow_env: Optional[Iterable[str]] = None, allow_read: Optional[Iterable[PathLike]] = None,
