@@ -21,6 +21,9 @@ Kernel version alone is insufficient: container policy or disabled LSMs can
 prevent setup. Strict setup fails before guest code when a required layer is
 unavailable. `sugarbun info` probes capabilities in a disposable child and
 reports confinement alongside resource mode; it does not confine your host.
+A successful strict probe reports mode=strict, supported=true, available=true,
+and seccomp/network_namespace/landlock=true with error=null. Compatibility mode
+reports all three protection booleans false; non-Linux reports unsupported.
 
 `SUGARBUN_CONFINEMENT=compat` explicitly disables these three kernel layers.
 There is no silent downgrade. Use it only with a deliberate outer isolation
@@ -71,7 +74,9 @@ services still need admission limits across calls and their own outbound policy.
 
 ## Environment
 
-The worker environment is cleared except the internal confinement-mode setting.
+The worker environment is cleared, then sets fixed HOME=/nonexistent and the
+internal SUGARBUN_CONFINEMENT mode. HOME prevents engine discovery of the host
+user's home directory; it is not a guest grant.
 Granted environment values are delivered explicitly to `sugarbun.env.get`;
 there is no Node process.env or Deno.env. An ungranted variable is missing.
 A value once returned to stateful code may remain in its memory after a later

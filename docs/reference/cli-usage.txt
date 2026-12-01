@@ -10,7 +10,7 @@ Usage:
                                      a toolkit's tools and diagnostics as JSON, without running it
   sugarbun serve [limits] [--stateful]
                                      one warm worker, JSON lines on stdin and stdout
-  sugarbun info                      this host's memory cap (cgroup or fallback) as JSON
+  sugarbun info                      this host's resource mode and confinement as JSON
   sugarbun check <file>
   sugarbun help [COMMAND|TOPIC]      version-matched offline guides
   sugarbun help topics               list every bundled topic

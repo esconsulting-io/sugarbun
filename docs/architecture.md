@@ -192,7 +192,7 @@ fetch()                         read a frame
   job pump resolves it
 ```
 
-- **Channel.** One socketpair created before the fork. The worker inherits one end as fd 3. The worker's environment is cleared except the internal confinement mode, so the channel is a fixed inherited descriptor rather than a path passed in an environment variable.
+- **Channel.** One socketpair created before the fork. The worker inherits one end as fd 3. The worker's environment is cleared then sets HOME=/nonexistent and the internal confinement mode, so the channel is a fixed inherited descriptor rather than a path passed in an environment variable.
 - **Framing.** A 4-byte big-endian length, then a 4-byte big-endian header length, a JSON header, and the raw body. The parent refuses a frame over the body cap plus 64 KiB before reading it, and stops serving that worker.
 - **Messages.** The worker sends `fetch` and `abort`. The parent follows redirects and rechecks each one, so the worker sees only the final response, in one frame.
 - **HTTP client.** Blocking (ureq with rustls), one parent thread and one agent per request, so an abort, the deadline, or the worker exiting shuts that connection down.
