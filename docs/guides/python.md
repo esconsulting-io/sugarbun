@@ -68,3 +68,16 @@ check `.ok` before presenting tools. `inspect` can still raise for usage, I/O or
 process failures. Artifact hashes are conveniences, not authenticated claims.
 See [worker lifecycle](workers.md), [host calls](host-calls.md), and the
 [Python reference](../reference/python.md) for complete signatures.
+
+## Inspection diagnostics
+
+Inspection errors are data when the inspector can produce a report. This
+invalid toolkit uses a default export, which is not a named tool:
+
+```python
+import sugarbun
+
+preview = sugarbun.inspect_source("export default function () { return 1; }")
+assert not preview.ok
+assert any(item.severity == "error" for item in preview.diagnostics)
+```

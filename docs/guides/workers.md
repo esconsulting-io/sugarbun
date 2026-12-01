@@ -39,6 +39,18 @@ export; `call(None, args)` invokes it. Use this for expensive initialization
 only within a single trusted session. Close and respawn between users. Revoking
 a grant cannot erase secrets already stored in module state.
 
+The difference is visible without dependencies:
+
+```python
+import sugarbun
+
+source = "let count = 0; export default function () { return ++count; }"
+for stateful, expected in [(False, [1, 1]), (True, [1, 2])]:
+    with sugarbun.Worker.spawn(stateful=stateful) as worker:
+        worker.load_source(source, toolkit=False)
+        assert [worker.call(None).value, worker.call(None).value] == expected
+```
+
 ## Grants, failures and deadlines
 
 Load-time grants are defaults. Omitting a call override inherits them;
@@ -54,3 +66,33 @@ fails that call without killing the worker. Check `alive` and handle
 Host callback work runs in the host and needs its own bounds. See
 [host operations](host-calls.md), [security](../security.md), and the
 [Python API](../reference/python.md) for current scheduler/cancellation details.
+
+## Grant replacement and respawn
+
+This offline program demonstrates inheritance, an explicit empty override and
+recovery after a worker is killed. Application code must decide whether retrying
+a real operation is safe; this pure lookup has no external side effect.
+
+```python
+import os
+import sugarbun
+
+os.environ["SUGARBUN_DEMO"] = "hello"
+source = 'export function read() { return sugarbun.env.get("SUGARBUN_DEMO"); }'
+with sugarbun.Worker.spawn() as worker:
+    worker.load_source(source, allow_env=["SUGARBUN_DEMO"])
+    assert worker.call("read").value == "hello"
+    assert worker.call("read", allow_env=[]).value is None
+    assert worker.call("read").value == "hello"
+    worker.kill()
+    assert not worker.alive
+    try:
+        worker.call("read")
+    except sugarbun.SandboxError:
+        pass
+    else:
+        raise AssertionError("dead worker was reused")
+with sugarbun.Worker.spawn() as replacement:
+    replacement.load_source(source)
+    assert replacement.call("read").value is None
+```
