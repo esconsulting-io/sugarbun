@@ -544,7 +544,7 @@ pub fn execute(
 
     let (out, stdout_over) = stdout_thread.join().unwrap_or_default();
     let err_bytes = stderr_thread.join().unwrap_or_default();
-    let _ = proxy_thread.join();
+    let startup_error = proxy_thread.join().ok().flatten();
 
     #[cfg(target_os = "linux")]
     let leaf_stats = leaf.as_ref().map(|l| l.stats()).unwrap_or_default();
@@ -579,6 +579,9 @@ pub fn execute(
         return Err(Error::Limit(LimitKind::Output {
             limit: config.max_stdout_bytes,
         }));
+    }
+    if let Some(message) = startup_error {
+        return Err(Error::Sandbox(message));
     }
     let captured = || String::from_utf8_lossy(&err_bytes).trim().to_string();
     if libc::WIFSIGNALED(status) {
@@ -865,13 +868,13 @@ fn serve(
     client: net::Client,
     deadline: Instant,
     max_body: usize,
-) {
+) -> Option<String> {
     let Ok(write_half) = sock.try_clone() else {
-        return;
+        return None;
     };
     let writer = Arc::new(Mutex::new(Channel(write_half)));
     if protocol::write_frame(&mut *writer.lock().unwrap(), &init, &[]).is_err() {
-        return;
+        return None;
     }
     let read_prefixes = init
         .read_prefixes
@@ -881,10 +884,15 @@ fn serve(
     drop(init);
     let mut reader = sock;
     let mut server = FetchServer::new(writer, grants, client, deadline, max_body);
+    let mut startup_error = None;
     loop {
         let frame: std::result::Result<Option<(WorkerMsg, Vec<u8>)>, FrameError> =
             protocol::read_frame(&mut reader, protocol::max_worker_frame(max_body));
         match frame {
+            Ok(Some((WorkerMsg::StartupFailed { message }, _))) => {
+                startup_error = Some(message);
+                break;
+            }
             Ok(Some((WorkerMsg::Read { id, path }, _))) => {
                 if !serve_read(
                     server.writer.clone(),
@@ -932,6 +940,7 @@ fn serve(
         }
     }
     server.finish();
+    startup_error
 }
 
 /// The parent side of `fetch` for one run or one warm call: admits each
@@ -1063,6 +1072,12 @@ impl FetchServer {
 /// File I/O cannot be cancelled portably (a network filesystem may stall).
 /// Bound admission process-wide with no queue, keeping this work off deadline
 /// loops. At most eight tasks/byte budgets can survive a cancelled caller.
+/// Authorization uses the admission-time prefix snapshot. Warm grant changes
+/// govern subsequent admissions; they do not revoke already admitted reads or
+/// bytes already delivered. A native-compromised worker can forge an early
+/// Result and receive an earlier read's reply during a later call, up to the
+/// old deadline (a write already waiting for the channel lock can finish later).
+/// Timeout/error teardown closes the socket; call success does not drain reads.
 pub(crate) fn serve_read(
     writer: Arc<Mutex<Channel>>,
     id: u32,

@@ -186,10 +186,12 @@ pub fn inspect_source_with(source: &str, filename: &str, modules: &[String]) -> 
     }
     if process::isolated() {
         return match process::request(
-            Request::Inspect {
-                source: source.into(),
-                name: filename.into(),
-                modules: modules.to_vec(),
+            || {
+                Ok(Request::Inspect {
+                    source: source.into(),
+                    name: filename.into(),
+                    modules: modules.to_vec(),
+                })
             },
             &mut |_| {},
         ) {
