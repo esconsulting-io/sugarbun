@@ -704,6 +704,7 @@ pub fn prepare_source_as(
     report: &mut dyn FnMut(&Diagnostic),
 ) -> Result<BundleArtifact> {
     validate_options(opts)?;
+    budget::check_size(entry.as_os_str().len(), 4096)?;
     if process::isolated() {
         let process::Output::Bundle(a) = process::request(
             || {
