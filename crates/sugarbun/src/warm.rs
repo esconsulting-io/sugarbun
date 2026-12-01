@@ -140,11 +140,11 @@ enum Event {
 
 /// The embedder's side of `sugarbun.hostCall(name, payload)` in the guest.
 ///
-/// `call` runs on the thread inside [`WarmWorker::call`] and must not block
-/// for long: answer through `reply`, now or later from any thread. The
-/// call's deadline keeps running while the host works; past it the worker
-/// is killed and a late answer is dropped. A `reply` dropped unsent answers
-/// with an error.
+/// `call` is a borrowed, synchronous dispatch hook on the supervisor thread.
+/// It MUST return promptly: the supervisor cannot enforce a deadline while
+/// arbitrary borrowed code blocks it. Use [`HostExecutor`] for blocking owned
+/// work, or enqueue work yourself and return. A reply sent after the call ends
+/// is discarded. Timeout never rolls back external host side effects.
 pub trait HostHandler {
     fn call(&mut self, name: &str, payload: serde_json::Value, reply: HostReply);
 }
@@ -155,18 +155,130 @@ impl<F: FnMut(&str, serde_json::Value, HostReply)> HostHandler for F {
     }
 }
 
+/// An owned scheduler for blocking host operations. Jobs hold their own data
+/// and callback (`Send + Sync + 'static`); no borrowed handler or C context is
+/// detached. Across all executors at most eight jobs run, with no waiting queue.
+/// Saturation rejects immediately. Jobs that ignore cancellation keep a slot
+/// until they actually return, even after the guest times out.
+#[derive(Clone)]
+pub struct HostExecutor {
+    handler: Arc<OwnedHostOperation>,
+}
+type OwnedHostOperation = dyn Fn(&str, serde_json::Value, HostReply) + Send + Sync;
+static HOST_JOBS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+struct HostPermit;
+impl Drop for HostPermit {
+    fn drop(&mut self) {
+        HOST_JOBS.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+impl HostExecutor {
+    pub fn new(
+        handler: impl Fn(&str, serde_json::Value, HostReply) + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            handler: Arc::new(handler),
+        }
+    }
+}
+impl HostHandler for HostExecutor {
+    fn call(&mut self, name: &str, payload: serde_json::Value, reply: HostReply) {
+        if reply.is_cancelled() {
+            return;
+        }
+        if HOST_JOBS
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
+                (n < 8).then_some(n + 1)
+            })
+            .is_err()
+        {
+            reply.send(Err(
+                "host callback capacity exhausted (eight active jobs)".into()
+            ));
+            return;
+        }
+        let permit = HostPermit;
+        let handler = self.handler.clone();
+        let name = name.to_owned();
+        // If spawning fails the closure drops its reply (an error response)
+        // and its permit. Panic in user code likewise releases both.
+        let _ = thread::Builder::new()
+            .name("sugarbun-host".into())
+            .spawn(move || {
+                let _permit = permit;
+                if !reply.is_cancelled() {
+                    handler(&name, payload, reply);
+                }
+            });
+    }
+}
+
+struct SocketDeadline {
+    stop: mpsc::Sender<()>,
+    thread: Option<thread::JoinHandle<()>>,
+}
+impl SocketDeadline {
+    fn new(sock: &UnixStream, timeout: Duration) -> std::io::Result<Self> {
+        let sock = sock.try_clone()?;
+        let (stop, rx) = mpsc::channel();
+        let thread = thread::Builder::new()
+            .name("sugarbun-call-deadline".into())
+            .spawn(move || {
+                if rx.recv_timeout(timeout) == Err(mpsc::RecvTimeoutError::Timeout) {
+                    let _ = sock.shutdown(std::net::Shutdown::Both);
+                }
+            })?;
+        Ok(Self {
+            stop,
+            thread: Some(thread),
+        })
+    }
+}
+impl Drop for SocketDeadline {
+    fn drop(&mut self) {
+        let _ = self.stop.send(());
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+struct CallLifetime(Arc<AtomicBool>);
+impl Drop for CallLifetime {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
 /// The answer to one host call. Send it once.
 pub struct HostReply {
     id: u32,
-    tx: Option<mpsc::Sender<Event>>,
+    deadline: Instant,
+    active: Arc<AtomicBool>,
+    tx: Option<mpsc::SyncSender<Event>>,
 }
 
 impl HostReply {
+    /// Wall-clock deadline for cooperative host operations.
+    pub fn deadline(&self) -> Instant {
+        self.deadline
+    }
+    /// True after timeout or any normal/error end of the guest call. Check
+    /// before side effects, but use application-level transactions/idempotency
+    /// for races between checking this flag and committing an operation.
+    pub fn is_cancelled(&self) -> bool {
+        !self.active.load(Ordering::SeqCst) || Instant::now() >= self.deadline
+    }
+
     /// The value (any JSON) or an error message, which the guest's promise
     /// rejects with.
     pub fn send(mut self, result: std::result::Result<serde_json::Value, String>) {
+        if self.is_cancelled() {
+            self.tx.take();
+            return;
+        }
         if let Some(tx) = self.tx.take() {
-            let _ = tx.send(Event::Host {
+            let _ = tx.try_send(Event::Host {
                 id: self.id,
                 result,
             });
@@ -176,8 +288,12 @@ impl HostReply {
 
 impl Drop for HostReply {
     fn drop(&mut self) {
+        if self.is_cancelled() {
+            self.tx.take();
+            return;
+        }
         if let Some(tx) = self.tx.take() {
-            let _ = tx.send(Event::Host {
+            let _ = tx.try_send(Event::Host {
                 id: self.id,
                 result: Err("the host did not answer".into()),
             });
@@ -197,7 +313,7 @@ pub struct WarmWorker {
     sock: UnixStream,
     writer: Arc<Mutex<Channel>>,
     frames: mpsc::Receiver<Event>,
-    events: mpsc::Sender<Event>,
+    events: mpsc::SyncSender<Event>,
     exited: mpsc::Receiver<()>,
     threads: Vec<thread::JoinHandle<()>>,
     worker_stderr: Arc<Mutex<HeadTail>>,
@@ -258,6 +374,7 @@ call sugarbun_eval or sugarbun_run_export, which run in-process"
         }
         let exe = worker_exe(&options)?;
         let (parent_sock, child_sock) = channel_pair()?;
+        parent_sock.set_write_timeout(Some(Duration::from_millis(100)))?;
         let memory_limit = crate::supervisor::memory_limit();
         #[cfg(target_os = "linux")]
         let leaf = match memory_limit {
@@ -372,22 +489,28 @@ call sugarbun_eval or sugarbun_run_export, which run in-process"
         let mut reader = parent_sock
             .try_clone()
             .map_err(|e| Error::Sandbox(e.to_string()))?;
-        let (frames_tx, frames_rx) = mpsc::channel::<Event>();
+        let (frames_tx, frames_rx) = mpsc::sync_channel::<Event>(16);
         let events = frames_tx.clone();
         threads.push(thread::spawn(move || {
             loop {
                 match protocol::read_frame::<_, WorkerMsg>(&mut reader, max_frame) {
                     Ok(Some((msg, body))) => {
-                        if frames_tx.send(Event::Frame(msg, body)).is_err() {
+                        if frames_tx.try_send(Event::Frame(msg, body)).is_err() {
+                            // The reader owns this live worker until it exits;
+                            // queue saturation is a hostile protocol failure.
+                            unsafe {
+                                libc::kill(-pid, libc::SIGKILL);
+                            }
+                            let _ = reader.shutdown(std::net::Shutdown::Both);
                             return;
                         }
                     }
                     Ok(None) | Err(FrameError::Io(_)) => {
-                        let _ = frames_tx.send(Event::Closed);
+                        let _ = frames_tx.try_send(Event::Closed);
                         return;
                     }
                     Err(e) => {
-                        let _ = frames_tx.send(Event::Broken(e.to_string()));
+                        let _ = frames_tx.try_send(Event::Broken(e.to_string()));
                         return;
                     }
                 }
@@ -694,6 +817,8 @@ call sugarbun_eval or sugarbun_run_export, which run in-process"
 
         let started = Instant::now();
         let deadline = started + timeout;
+        let lifetime = CallLifetime(Arc::new(AtomicBool::new(true)));
+        let _socket_deadline = SocketDeadline::new(&self.sock, timeout).map_err(Error::Io)?;
         let sent = protocol::write_frame(&mut *self.writer.lock().unwrap(), &msg, &[]);
         if let Err(e) = sent {
             let why = self.death_reason(&format!("sending the call failed: {e}"));
@@ -703,20 +828,32 @@ call sugarbun_eval or sugarbun_run_export, which run in-process"
         let mut host_calls: std::collections::HashSet<u32> = std::collections::HashSet::new();
         let outcome = loop {
             let left = deadline.saturating_duration_since(Instant::now());
-            match self.frames.recv_timeout(left) {
+            // recv_timeout(0) can still receive queued frames. Do not let an
+            // endless stream of replies postpone the deadline.
+            let event = if left.is_zero() {
+                Err(mpsc::RecvTimeoutError::Timeout)
+            } else {
+                self.frames.recv_timeout(left)
+            };
+            match event {
                 Ok(Event::Frame(WorkerMsg::HostCall { id, name }, body)) => {
+                    if host_calls.len() >= protocol::MAX_HOST_CALLS_IN_FLIGHT
+                        || name.len() > protocol::MAX_HOST_CALL_NAME
+                    {
+                        break Err("host-call admission budget exceeded".into());
+                    }
                     if !host_calls.insert(id) {
                         break Err("it reused a live host call id".to_string());
                     }
                     match (serde_json::from_slice(&body), host.as_deref_mut()) {
                         (Err(_), _) => {
-                            let _ = self.events.send(Event::Host {
+                            let _ = self.events.try_send(Event::Host {
                                 id,
                                 result: Err("the host call payload is not JSON".into()),
                             });
                         }
                         (Ok(_), None) => {
-                            let _ = self.events.send(Event::Host {
+                            let _ = self.events.try_send(Event::Host {
                                 id,
                                 result: Err(format!("no host handler for host call {name:?}")),
                             });
@@ -726,6 +863,8 @@ call sugarbun_eval or sugarbun_run_export, which run in-process"
                             payload,
                             HostReply {
                                 id,
+                                deadline,
+                                active: lifetime.0.clone(),
                                 tx: Some(self.events.clone()),
                             },
                         ),
@@ -783,8 +922,8 @@ call sugarbun_eval or sugarbun_run_export, which run in-process"
                 Ok(Event::Frame(..)) => break Err("it sent an unexpected frame".to_string()),
                 Ok(Event::Broken(e)) => break Err(format!("it sent a broken frame: {e}")),
                 Err(mpsc::RecvTimeoutError::Timeout) => {
-                    server.finish();
                     self.kill("a call hit its wall-clock limit".into());
+                    server.finish();
                     return Err(CallError {
                         error: Error::Limit(LimitKind::Timeout),
                         stderr: vec![],
@@ -792,12 +931,25 @@ call sugarbun_eval or sugarbun_run_export, which run in-process"
                     });
                 }
                 Ok(Event::Closed) | Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    server.finish();
+                    if Instant::now() >= deadline {
+                        self.kill("a call hit its wall-clock limit".into());
+                        server.finish();
+                        return Err(CallError {
+                            error: Error::Limit(crate::LimitKind::Timeout),
+                            stderr: vec![],
+                            worker_alive: false,
+                        });
+                    }
                     let why = self.death_reason("it exited during a call");
-                    return Err(self.fail_dead(why));
+                    let error = self.fail_dead(why);
+                    server.finish();
+                    return Err(error);
                 }
             }
         };
+        if outcome.is_err() {
+            self.kill("invalid worker protocol".into());
+        }
         server.finish();
         let wall = started.elapsed();
         let (status, value_len, mut body) = match outcome {
