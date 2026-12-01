@@ -6,6 +6,9 @@ terminates it on resource/deadline failures. Preparation, network proxying,
 file brokering and application callbacks are separate trust boundaries.
 No sandbox is a guarantee against every native-engine, kernel or policy bug.
 
+[View the Linux strict boundary diagram](assets/diagrams/linux-strict.png) for a
+visual summary. The platform matrix and policy details below remain authoritative.
+
 ## Platform and mode matrix
 
 | Mode | Process boundary | Kernel filesystem/network/syscall policy | Resource enforcement |
