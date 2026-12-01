@@ -1,7 +1,8 @@
 """sugarbun: run one sandboxed TypeScript or JavaScript tool and get JSON back.
 
 Every call runs the tool in a sandboxed worker process through the sugarbun
-CLI, under the grants and caps you pass. Nothing runs in the Python process.
+CLI, under the grants and caps you pass. Guest code stays out of the Python
+process; explicitly supplied host callbacks run in the application.
 
     import sugarbun
 

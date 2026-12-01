@@ -173,3 +173,48 @@ fn parent_lifetime_channel_cancels_helper_and_removes_private_source() {
     }
     assert!(!scratch.exists());
 }
+
+#[test]
+fn preparation_watchdog_kills_memory_and_deadline_faults() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Command;
+    let python = Command::new("python3")
+        .args(["-c", "import sys; print(sys.executable)"])
+        .output()
+        .unwrap();
+    assert!(python.status.success());
+    let python = String::from_utf8(python.stdout).unwrap();
+    for (body, reason) in [
+        (
+            "blocks=[]\nwhile True:\n blocks.append(bytearray(16 << 20))\n time.sleep(0.01)\n",
+            "memory budget",
+        ),
+        ("time.sleep(60)\n", "30s deadline"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let helper = dir.path().join("fault-helper");
+        let pid_file = dir.path().join("pid");
+        let path = serde_json::to_string(pid_file.to_str().unwrap()).unwrap();
+        let code = format!(
+            "#!{}\nimport os,time\nopen({},'w').write(str(os.getpid()))\n{}",
+            python.trim(),
+            path,
+            body
+        );
+        std::fs::write(&helper, code).unwrap();
+        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let started = Instant::now();
+        let err = sugarbun::prepare::with_executable(Some(&helper), || {
+            sugarbun::prepare::check_script("1", None, &mut |_| {})
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains(reason), "{err}");
+        assert!(started.elapsed() < Duration::from_secs(35));
+        let pid: libc::pid_t = std::fs::read_to_string(pid_file).unwrap().parse().unwrap();
+        assert_eq!(
+            unsafe { libc::kill(pid, 0) },
+            -1,
+            "preparation helper survived budget failure"
+        );
+    }
+}
