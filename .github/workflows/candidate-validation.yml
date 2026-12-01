@@ -83,27 +83,30 @@ jobs:
   debian:
     name: Debian 13 engine
     runs-on: ubuntu-24.04
-    container:
-      image: debian:trixie
-      options: --security-opt seccomp=unconfined --security-opt apparmor=unconfined
     timeout-minutes: 45
     steps:
-      - name: Prerequisites
-        run: |
-          apt-get update
-          apt-get install -y --no-install-recommends ca-certificates curl git build-essential pkg-config libjavascriptcoregtk-6.0-dev
-          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ inputs.candidate }}
           persist-credentials: false
-      - name: Build and test engine
+      - name: Prepare the disposable container's explicit userns profile
+        run: scripts/setup-ci-userns.sh
+      - name: Debian engine and strict native syscall tests
         run: |
-          . "$HOME/.cargo/env"
-          cargo build --locked -p sugarbun-cli
-          SUGARBUN_CLI="$PWD/target/debug/sugarbun" cargo test --locked -p sugarbun --lib
-          ldd target/debug/sugarbun | grep javascriptcoregtk-6.0
-          scripts/test-linux-confinement.sh
+          docker run --rm \
+            --security-opt seccomp=unconfined \
+            --security-opt apparmor=sugarbun-ci-container \
+            -e CARGO_BUILD_JOBS=2 -e CARGO_PROFILE_DEV_DEBUG=0 -e CARGO_PROFILE_TEST_DEBUG=0 \
+            -v "$PWD:/src" -w /src debian:trixie bash -euo pipefail -c '
+              apt-get update
+              apt-get install -y --no-install-recommends ca-certificates curl git build-essential pkg-config libjavascriptcoregtk-6.0-dev
+              curl --proto "=https" --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
+              . "$HOME/.cargo/env"
+              cargo build --locked -p sugarbun-cli
+              SUGARBUN_CLI="$PWD/target/debug/sugarbun" cargo test --locked -p sugarbun --lib
+              ldd target/debug/sugarbun | grep javascriptcoregtk-6.0
+              scripts/test-linux-confinement.sh
+            '
 
   android:
     name: Android internal compile only
