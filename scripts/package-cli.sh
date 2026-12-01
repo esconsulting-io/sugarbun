@@ -21,7 +21,7 @@ trap 'rm -rf "$STAGE"' EXIT
 mkdir -p "$STAGE/$NAME" "$OUT"
 cp "$BIN" "$STAGE/$NAME/sugarbun"
 chmod 755 "$STAGE/$NAME/sugarbun"
-python3 "$ROOT/scripts/distribution.py" "$STAGE/$NAME" --target "$TARGET" --package sugarbun-cli --binary "$BIN"
+python3 "$ROOT/scripts/distribution.py" "$STAGE/$NAME" --target "$TARGET" --package sugarbun-cli --binary "$STAGE/$NAME/sugarbun"
 cp -R "$STAGE/$NAME/_docs/." "$STAGE/$NAME/"
 rm -rf "$STAGE/$NAME/_docs"
 

@@ -66,7 +66,12 @@ fn unavailable_layers_fail_closed_before_guest_code_and_compat_is_explicit() {
         libc::SYS_seccomp,
     ] {
         for mode in ["strict", "compat"] {
-            for arguments in [&["eval", "'GUEST_RAN'"][..], &["serve"][..]] {
+            // A tiny stderr capture cannot carry the kernel diagnostic; the
+            // structured startup frame must preserve it in both modes.
+            for arguments in [
+                &["eval", "'GUEST_RAN'", "--max-stderr-bytes=16"][..],
+                &["serve", "--max-stderr-bytes=16"][..],
+            ] {
                 let mut command = Command::new(BIN);
                 command
                     .args(arguments)
