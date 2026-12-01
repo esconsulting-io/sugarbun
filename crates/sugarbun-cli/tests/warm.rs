@@ -754,3 +754,34 @@ export async function check() {
     assert_eq!(r["ok"], true, "{r}");
     assert_eq!(r["value"], json!("the previous call ended"));
 }
+
+#[test]
+fn read_grants_can_be_replaced_revoked_and_restored_without_replacing_worker() {
+    let t = Tool::new();
+    t.file("a.txt", "A");
+    t.file("b.txt", "B");
+    t.file("read.ts", "let n=0; export default (path) => { n++; try { return [n,sugarbun.readText(path)]; } catch(e) { return [n,e.name]; } }");
+    for stateful in [false, true] {
+        let flags: &[&str] = if stateful { &["--stateful"] } else { &[] };
+        let mut s = Serve::start(&t.path(), flags);
+        let r = s.send(json!({"op":"load", "path":"read.ts", "toolkit":false, "allow_read":[t.path().join("a.txt")]}));
+        assert_eq!(r["ok"], true, "{r}");
+        for (index, (path, grant, expected)) in [
+            ("a.txt", json!([t.path().join("a.txt")]), "A"),
+            ("a.txt", json!([]), "PermissionDenied"),
+            ("b.txt", json!([t.path().join("b.txt")]), "B"),
+            ("a.txt", json!([t.path().join("a.txt")]), "A"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let r = s.send(json!({"op":"call", "args":path, "allow_read":grant}));
+            assert_eq!(r["ok"], true, "{r}");
+            assert_eq!(
+                r["value"],
+                json!([if stateful { index + 1 } else { 1 }, expected]),
+                "{r}"
+            );
+        }
+    }
+}

@@ -88,18 +88,14 @@ fn no_deno_or_node_namespaces() {
 
 #[test]
 #[cfg(target_os = "linux")]
-fn worker_environment_is_empty() {
-    // /proc/self/environ of the worker, read through the read grant.
+fn parent_pseudo_filesystems_are_not_readable_through_the_broker() {
     let t = Tool::new();
-    t.file(
-        "environ.js",
-        "export default () => sugarbun.readText('/proc/self/environ').length",
-    );
+    t.file("environ.js", "export default () => { try { return sugarbun.readText('/proc/self/environ'); } catch(e) { return e.name; } }");
     let r = t.run_env(
         &["run", "environ.js", "--allow-read=/proc"],
         &[("LEAKY", "value")],
     );
-    assert_eq!(r.ok(), "0", "the worker inherited an environment");
+    assert_eq!(r.ok(), "\"PermissionDenied\"");
 }
 
 fn notes_tool() -> Tool {

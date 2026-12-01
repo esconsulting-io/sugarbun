@@ -5,8 +5,8 @@
 //! 1. creates a socketpair and (Linux) a cgroup leaf,
 //! 2. forks; the child joins its own process group, moves itself into the
 //!    cgroup leaf (Linux) or applies rlimits (macOS), puts the channel on
-//!    descriptor 3, and execs the same binary as `--worker` with an empty
-//!    environment,
+//!    descriptor 3, and execs the same binary as `--worker` with a cleared
+//!    environment and fixed internal settings,
 //! 3. sends the script in the first frame, then serves `fetch` frames,
 //! 4. waits with the deadline and sends `SIGKILL` to the process group when
 //!    it passes, closing the channel so in-flight requests are abandoned.
@@ -265,6 +265,13 @@ pub(crate) fn worker_command(
     let mut cmd = Command::new(exe);
     cmd.arg("--worker")
         .env_clear()
+        // GLib otherwise consults /etc/passwd to discover a home directory.
+        // This fixed nonexistent home grants no filesystem access.
+        .env("HOME", "/nonexistent")
+        .env(
+            crate::confinement::ENV,
+            std::env::var(crate::confinement::ENV).unwrap_or_else(|_| "strict".into()),
+        )
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -537,7 +544,7 @@ pub fn execute(
 
     let (out, stdout_over) = stdout_thread.join().unwrap_or_default();
     let err_bytes = stderr_thread.join().unwrap_or_default();
-    let _ = proxy_thread.join();
+    let startup_error = proxy_thread.join().ok().flatten();
 
     #[cfg(target_os = "linux")]
     let leaf_stats = leaf.as_ref().map(|l| l.stats()).unwrap_or_default();
@@ -572,6 +579,9 @@ pub fn execute(
         return Err(Error::Limit(LimitKind::Output {
             limit: config.max_stdout_bytes,
         }));
+    }
+    if let Some(message) = startup_error {
+        return Err(Error::Sandbox(message));
     }
     let captured = || String::from_utf8_lossy(&err_bytes).trim().to_string();
     if libc::WIFSIGNALED(status) {
@@ -858,21 +868,44 @@ fn serve(
     client: net::Client,
     deadline: Instant,
     max_body: usize,
-) {
+) -> Option<String> {
     let Ok(write_half) = sock.try_clone() else {
-        return;
+        return None;
     };
     let writer = Arc::new(Mutex::new(Channel(write_half)));
     if protocol::write_frame(&mut *writer.lock().unwrap(), &init, &[]).is_err() {
-        return;
+        return None;
     }
+    let read_prefixes = init
+        .read_prefixes
+        .iter()
+        .map(PathBuf::from)
+        .collect::<Vec<_>>();
     drop(init);
     let mut reader = sock;
     let mut server = FetchServer::new(writer, grants, client, deadline, max_body);
+    let mut startup_error = None;
     loop {
         let frame: std::result::Result<Option<(WorkerMsg, Vec<u8>)>, FrameError> =
             protocol::read_frame(&mut reader, protocol::max_worker_frame(max_body));
         match frame {
+            Ok(Some((WorkerMsg::StartupFailed { message }, _))) => {
+                startup_error = Some(message);
+                break;
+            }
+            Ok(Some((WorkerMsg::Read { id, path }, _))) => {
+                if !serve_read(
+                    server.writer.clone(),
+                    id,
+                    path,
+                    read_prefixes.clone(),
+                    max_body,
+                    deadline,
+                ) {
+                    let _ = reader.shutdown(std::net::Shutdown::Both);
+                    break;
+                }
+            }
             Ok(Some((WorkerMsg::Abort { id }, _))) => server.abort(id),
             Ok(Some((
                 WorkerMsg::Fetch {
@@ -907,6 +940,7 @@ fn serve(
         }
     }
     server.finish();
+    startup_error
 }
 
 /// The parent side of `fetch` for one run or one warm call: admits each
@@ -1033,4 +1067,83 @@ impl FetchServer {
             let _ = t.join();
         }
     }
+}
+
+/// File I/O cannot be cancelled portably (a network filesystem may stall).
+/// Bound admission process-wide with no queue, keeping this work off deadline
+/// loops. At most eight tasks/byte budgets can survive a cancelled caller.
+/// Authorization uses the admission-time prefix snapshot. Warm grant changes
+/// govern subsequent admissions; they do not revoke already admitted reads or
+/// bytes already delivered. A native-compromised worker can forge an early
+/// Result and receive an earlier read's reply during a later call, up to the
+/// old deadline (a write already waiting for the channel lock can finish later).
+/// Timeout/error teardown closes the socket; call success does not drain reads.
+pub(crate) fn serve_read(
+    writer: Arc<Mutex<Channel>>,
+    id: u32,
+    path: String,
+    prefixes: Vec<PathBuf>,
+    max_bytes: usize,
+    deadline: Instant,
+) -> bool {
+    use std::sync::atomic::AtomicUsize;
+    static READS: AtomicUsize = AtomicUsize::new(0);
+    let answer = move |result: io::Result<Vec<u8>>| {
+        if Instant::now() >= deadline {
+            return;
+        }
+        let (error, body) = match result {
+            Ok(body) => (None, body),
+            Err(e) => {
+                let name = match e.kind() {
+                    io::ErrorKind::PermissionDenied => "PermissionDenied",
+                    io::ErrorKind::NotFound => "NotFound",
+                    io::ErrorKind::InvalidInput => "TypeError",
+                    _ => "Error",
+                };
+                (Some((name.to_string(), e.to_string())), Vec::new())
+            }
+        };
+        let _ = protocol::write_frame(
+            &mut *writer.lock().unwrap(),
+            &ParentMsg::ReadResult { id, error },
+            &body,
+        );
+    };
+    if READS
+        .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+            (n < 8).then_some(n + 1)
+        })
+        .is_err()
+    {
+        return false;
+    }
+    struct Slot;
+    impl Drop for Slot {
+        fn drop(&mut self) {
+            READS.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+    let slot = Slot;
+    // If spawning fails, dropping the closure also releases its admission slot.
+    thread::Builder::new()
+        .name("sugarbun-read".into())
+        .spawn(move || {
+            let _slot = slot;
+            let result = crate::permissions::check_read(&path, &prefixes)
+                .map_err(|error| match error {
+                    crate::permissions::ReadDenied::Denied(_) => io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "read path is outside granted prefixes",
+                    ),
+                    crate::permissions::ReadDenied::NotFound(_) => {
+                        io::Error::new(io::ErrorKind::NotFound, "no such file")
+                    }
+                })
+                .and_then(|canonical| {
+                    crate::permissions::read_bounded(&canonical, &prefixes, max_bytes)
+                });
+            answer(result);
+        })
+        .is_ok()
 }
