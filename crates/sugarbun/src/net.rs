@@ -17,7 +17,7 @@
 
 use std::io;
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
@@ -65,46 +65,92 @@ struct GuardResolver {
     allow_private: bool,
     /// Names that may resolve to private addresses (see `Grants::private_hosts`).
     private_hosts: Arc<Vec<String>>,
-    /// DNS helper threads still running for this request. `getaddrinfo`
-    /// cannot be interrupted, so the caller keeps the request's slot until
-    /// this drops to zero.
-    helpers: Arc<AtomicUsize>,
+    cancelled: Arc<AtomicBool>,
 }
 
-/// Resolve on a helper thread with a hard timeout. The helper is counted in
-/// `helpers` until it exits, even after the caller has given up on it.
-fn lookup(host: &str, port: u16, helpers: &Arc<AtomicUsize>) -> io::Result<Vec<SocketAddr>> {
+/// Process-wide admission, shared by all warm and one-shot calls. The system
+/// resolver cannot be interrupted safely. At most eight outstanding lookups
+/// may therefore outlive their caller; a saturated service fails closed without
+/// queueing more work. Capacity is returned only when getaddrinfo really exits.
+const MAX_DNS_LOOKUPS: usize = 8;
+static DNS_LOOKUPS: AtomicUsize = AtomicUsize::new(0);
+#[cfg(test)]
+static DNS_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+struct DnsPermit;
+impl Drop for DnsPermit {
+    fn drop(&mut self) {
+        DNS_LOOKUPS.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+fn resolve_bounded<T: Send + 'static>(
+    cancelled: &AtomicBool,
+    timeout: Duration,
+    resolve: impl FnOnce() -> io::Result<T> + Send + 'static,
+) -> io::Result<T> {
+    if cancelled.load(Ordering::SeqCst) {
+        return Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "DNS lookup cancelled",
+        ));
+    }
+    DNS_LOOKUPS
+        .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
+            (n < MAX_DNS_LOOKUPS).then_some(n + 1)
+        })
+        .map_err(|_| {
+            io::Error::new(io::ErrorKind::WouldBlock, "DNS resolver capacity exhausted")
+        })?;
+    let permit = DnsPermit;
+    let (tx, rx) = mpsc::sync_channel(1);
+    std::thread::Builder::new()
+        .name("sugarbun-dns".into())
+        .spawn(move || {
+            let _permit = permit;
+            let _ = tx.send(resolve());
+        })?;
+    let deadline = Instant::now() + timeout.min(CONNECT_TIMEOUT);
+    loop {
+        if cancelled.load(Ordering::SeqCst) {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "DNS lookup cancelled",
+            ));
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "DNS lookup deadline passed",
+            ));
+        }
+        match rx.recv_timeout(left.min(Duration::from_millis(10))) {
+            Ok(r) => return r,
+            Err(mpsc::RecvTimeoutError::Timeout) => (),
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                return Err(io::Error::other("DNS resolver stopped"));
+            }
+        }
+    }
+}
+
+fn lookup(
+    host: &str,
+    port: u16,
+    cancelled: &AtomicBool,
+    timeout: Duration,
+) -> io::Result<Vec<SocketAddr>> {
     let bare = host.trim_start_matches('[').trim_end_matches(']');
     if let Ok(ip) = bare.parse::<IpAddr>() {
         return Ok(vec![SocketAddr::new(ip, port)]);
     }
-    let (tx, rx) = mpsc::channel();
     let name = bare.to_string();
-    helpers.fetch_add(1, Ordering::SeqCst);
-    let h = helpers.clone();
-    let spawned = std::thread::Builder::new()
-        .name("sugarbun-dns".into())
-        .spawn(move || {
-            let r = (name.as_str(), port)
-                .to_socket_addrs()
-                .map(|a| a.collect::<Vec<_>>());
-            let _ = tx.send(r);
-            h.fetch_sub(1, Ordering::SeqCst);
-        });
-    if let Err(e) = spawned {
-        helpers.fetch_sub(1, Ordering::SeqCst);
-        return Err(e);
-    }
-    match rx.recv_timeout(CONNECT_TIMEOUT) {
-        Ok(r) => r,
-        Err(_) => Err(io::Error::new(
-            io::ErrorKind::TimedOut,
-            format!(
-                "DNS lookup of {bare} took longer than {}s",
-                CONNECT_TIMEOUT.as_secs()
-            ),
-        )),
-    }
+    resolve_bounded(cancelled, timeout, move || {
+        (name.as_str(), port)
+            .to_socket_addrs()
+            .map(|a| a.take(16).collect())
+    })
 }
 
 impl Resolver for GuardResolver {
@@ -112,11 +158,11 @@ impl Resolver for GuardResolver {
         &self,
         uri: &ureq::http::Uri,
         _config: &ureq::config::Config,
-        _timeout: NextTimeout,
+        timeout: NextTimeout,
     ) -> Result<ResolvedSocketAddrs, ureq::Error> {
         let host = uri.host().ok_or(ureq::Error::HostNotFound)?;
         let port = uri.port_u16().unwrap_or(443);
-        let addrs = lookup(host, port, &self.helpers).map_err(ureq::Error::Io)?;
+        let addrs = lookup(host, port, &self.cancelled, *timeout.after).map_err(ureq::Error::Io)?;
         let is_ip = host
             .trim_start_matches('[')
             .trim_end_matches(']')
@@ -212,10 +258,9 @@ impl Client {
         })
     }
 
-    /// A fresh agent for one request, and the count of DNS helper threads
-    /// it has running (see [`GuardResolver`]).
-    pub fn agent(&self) -> (ureq::Agent, Arc<AtomicUsize>) {
-        let helpers = Arc::new(AtomicUsize::new(0));
+    /// A fresh agent and its DNS cancellation signal. Set the signal before shutdown.
+    pub fn agent(&self) -> (ureq::Agent, Arc<AtomicBool>) {
+        let cancelled = Arc::new(AtomicBool::new(false));
         let agent = ureq::Agent::with_parts(
             self.config.clone(),
             DefaultConnector::default(),
@@ -223,10 +268,10 @@ impl Client {
                 inner: DefaultResolver::default(),
                 allow_private: self.allow_private,
                 private_hosts: self.private_hosts.clone(),
-                helpers: helpers.clone(),
+                cancelled: cancelled.clone(),
             },
         );
-        (agent, helpers)
+        (agent, cancelled)
     }
 }
 
@@ -330,7 +375,7 @@ pub fn perform(
                 body.clear();
                 headers.retain(|(k, _)| !k.eq_ignore_ascii_case("content-type"));
             }
-            if next.host_str() != current.host_str() {
+            if next.origin() != current.origin() {
                 headers.retain(|(k, _)| {
                     !k.eq_ignore_ascii_case("authorization") && !k.eq_ignore_ascii_case("cookie")
                 });
@@ -518,6 +563,7 @@ mod tests {
 
     #[test]
     fn localhost_is_blocked_without_lab_flag() {
+        let _guard = DNS_TEST_LOCK.lock().unwrap();
         let g = grants(&["localhost:1"]);
         let a = Client::new(&g).unwrap().agent().0;
         let e = perform(
@@ -532,5 +578,60 @@ mod tests {
         )
         .unwrap_err();
         assert!(e.contains("denied") && e.contains("loopback"), "{e}");
+    }
+}
+
+#[cfg(test)]
+mod cancellation_tests {
+    use super::*;
+
+    #[test]
+    fn resolver_saturates_without_queueing_and_recovers_after_cancellation() {
+        let _guard = DNS_TEST_LOCK.lock().unwrap();
+        let mut releases = Vec::new();
+        for _ in 0..8 {
+            let (tx, rx) = mpsc::channel();
+            releases.push(tx);
+            let start = Instant::now();
+            let result = resolve_bounded(
+                &AtomicBool::new(false),
+                Duration::from_millis(5),
+                move || {
+                    rx.recv().unwrap();
+                    Ok(())
+                },
+            );
+            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+            assert!(start.elapsed() < Duration::from_millis(500));
+        }
+        assert_eq!(DNS_LOOKUPS.load(Ordering::SeqCst), 8);
+        for _ in 0..100 {
+            let result =
+                resolve_bounded::<()>(&AtomicBool::new(false), Duration::from_millis(5), || {
+                    panic!("saturated resolver must not start work")
+                });
+            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        }
+        for tx in releases {
+            let _ = tx.send(());
+        }
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while DNS_LOOKUPS.load(Ordering::SeqCst) != 0 && Instant::now() < deadline {
+            std::thread::yield_now();
+        }
+        assert_eq!(DNS_LOOKUPS.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            resolve_bounded(&AtomicBool::new(false), Duration::from_secs(1), || Ok(42)).unwrap(),
+            42
+        );
+        let cancelled = AtomicBool::new(true);
+        assert_eq!(
+            resolve_bounded::<()>(&cancelled, Duration::from_secs(1), || panic!(
+                "cancelled work starts"
+            ))
+            .unwrap_err()
+            .kind(),
+            io::ErrorKind::Interrupted
+        );
     }
 }

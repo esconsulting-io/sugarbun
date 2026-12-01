@@ -290,7 +290,8 @@ pub fn check_read(path: &str, prefixes: &[PathBuf]) -> Result<PathBuf, ReadDenie
 }
 
 /// Read a regular file beneath a granted absolute prefix, without following
-/// symlinks. Every component is opened relative to its already-open parent;
+/// symlinks after resolving aliases to a permitted canonical path. Every
+/// canonical component is opened relative to its already-open parent;
 /// concurrent symlink replacement cannot redirect the final open. Files must
 /// be on a local filesystem: O_NONBLOCK does not bound remote filesystem I/O.
 /// The caller should run this in a bounded I/O executor when mounts are untrusted.
@@ -302,7 +303,17 @@ pub fn read_bounded(
     use std::io::{self, Read};
     use std::os::fd::{AsRawFd, FromRawFd};
     use std::os::unix::ffi::OsStrExt;
-    let absolute = absolute_lexical(path);
+    let lexical = absolute_lexical(path);
+    let absolute = std::fs::canonicalize(&lexical).map_err(|e| {
+        if prefixes.iter().any(|p| lexical.starts_with(p)) {
+            e
+        } else {
+            io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "read path is outside granted prefixes",
+            )
+        }
+    })?;
     if !prefixes.iter().any(|p| absolute.starts_with(p)) {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
@@ -760,6 +771,13 @@ mod bounded_read_tests {
         assert!(read_bounded(&path, &[], 100).is_err());
         let link = root.join("link");
         std::os::unix::fs::symlink(&path, &link).unwrap();
+        assert_eq!(
+            read_bounded(&link, std::slice::from_ref(&root), 100).unwrap(),
+            b"hello"
+        );
+        let outside = tempfile::NamedTempFile::new().unwrap();
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(outside.path(), &link).unwrap();
         assert!(read_bounded(&link, std::slice::from_ref(&root), 100).is_err());
         let fifo = root.join("fifo");
         use std::os::unix::ffi::OsStrExt;
