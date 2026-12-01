@@ -75,7 +75,12 @@ bounded to 64 KiB (16 KiB for toolkit source); frame allocations are capped at
 PR smoke runs use 30 seconds per target; weekly runs use 300 seconds. These are
 small regression campaigns, not exhaustive fuzz coverage or production budgets.
 
-Committed seeds are copied to a temporary mutation corpus. Failures remain under
+Committed seeds are copied to a temporary mutation corpus. The artifact seed
+retains its producer version intentionally to cover accepted older metadata; the
+startup probe generates a second artifact using the current crate version.
+Version-mismatch diagnostics during mutations are expected. Permission grant
+round trips apply to HTTPS, the supported fetch scheme; opaque hosts in custom
+URL schemes do not share DNS/IDNA normalization. Failures remain under
 `fuzz/artifacts/` and are uploaded by CI. CI also uploads complete native/fuzz
 logs on successful runs, so a clean campaign has positive execution evidence. Reproduce with `cargo +nightly-2026-11-30
 fuzz run <target> <artifact>`; minimize it, fix the parser, and commit a regression
