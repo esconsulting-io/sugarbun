@@ -29,7 +29,7 @@ use super::builtins::NODE_GLOBALS;
 ///
 /// A classic script cannot contain `import.meta`, and packages built for
 /// several runtimes do (Emscripten output reads `import.meta.url`). Each one
-/// becomes [`IMPORT_META`], defined here: an object with a null prototype and
+/// becomes `$sugar$meta`, defined here: an object with a null prototype and
 /// the bundle's URL, as in a module.
 pub const WRAP_HEAD: &str = "globalThis.__sugarbun_entry = (async function () { \"use strict\"; \
      const $sugar$meta = Object.assign(Object.create(null), { url: \"sugarbun:bundle\" });\n";
