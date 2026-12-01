@@ -1,0 +1,16 @@
+"""Run the bundled native CLI with unchanged exit and signal semantics."""
+import os
+from pathlib import Path
+import sys
+
+
+def main():
+    # Do not search PATH here: it contains this console script and would recurse.
+    executable = Path(__file__).with_name('_bin') / 'sugarbun'
+    if not executable.is_file():
+        raise SystemExit('sugarbun: bundled CLI missing; reinstall using the supported build backend')
+    os.execv(str(executable), [str(executable), *sys.argv[1:]])
+
+
+if __name__ == '__main__':
+    main()

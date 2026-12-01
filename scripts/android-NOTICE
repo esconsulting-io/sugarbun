@@ -1,21 +1,17 @@
-SugarBun is MIT. See LICENSE.
+INTERNAL COMPATIBILITY RESEARCH ARTIFACT — NOT FOR PUBLIC REDISTRIBUTION
 
-This tarball also ships two shared libraries SugarBun does not own:
+SugarBun source is MIT; see LICENSE. This does not relicense the included
+JavaScriptCore and libc++ binaries. engine-provenance.json identifies their
+inputs and records unresolved provenance and redistribution obligations.
 
-libjsc.so
-  JavaScriptCore from the Maven Central artifact
-  io.github.react-native-community:jsc-android:2026004.0.1
-  (the prebuilt published for https://github.com/jectivex/jsc-android,
-  WebKitGTK 2.26.4, built with Android NDK r27b).
-  JavaScriptCore is BSD-2-Clause. Copyright is the WebKit / Apple /
-  JavaScriptCore authors. The AAR does not carry a license file; the
-  WebKit license is https://webkit.org/licensing-webkit/
-  ICU data linked into that build is ICU's own license
-  (https://github.com/unicode-org/icu).
+libjsc.so: io.github.react-native-community:jsc-android:2026004.0.1. The
+identified jectivex recipe uses WebKitGTK 2.26.4 and Chromium ICU revision
+64e5d7d43a1ff205e3787ab6150bbc1a1837332b. The package version is not the engine
+security version. No binary-to-source attestation has been established.
+WebKit contains BSD and LGPL portions; the recipe repository's BSD declaration
+is not a complete statement of the binary's licensing.
 
-libc++_shared.so
-  LLVM libc++ from Android NDK r27b, the same NDK this libjsc was built
-  with. Apache License 2.0 with LLVM Exceptions.
-  https://android.googlesource.com/toolchain/llvm-project/
-
-Do not treat those two files as MIT.
+libc++_shared.so: Android NDK r27b (27.1.12297006). Its LLVM/Android license
+texts and corresponding distribution requirements must accompany any future
+public package. The current research artifact is deliberately excluded from
+public release packaging until that complete material is verified.

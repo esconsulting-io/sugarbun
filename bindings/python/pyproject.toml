@@ -1,23 +1,39 @@
 [build-system]
-requires = ["maturin>=1.7,<2"]
-build-backend = "maturin"
+requires = ["maturin==1.15.0", "packaging>=24", "tomli>=2; python_version < '3.11'"]
+build-backend = "sugarbun_build_backend"
+backend-path = ["."]
 
 [project]
 name = "sugarbun"
 version = "0.1.0-rc.1"
 description = "Run one sandboxed TypeScript or JavaScript tool and get JSON back"
-license = { text = "MIT" }
+license = "MIT"
+license-files = ["LICENSE"]
+readme = "README.md"
 requires-python = ">=3.9"
 classifiers = [
-    "License :: OSI Approved :: MIT License",
     "Operating System :: MacOS",
     "Operating System :: POSIX :: Linux",
 ]
+
+[project.scripts]
+sugarbun = "sugarbun.__main__:main"
+
+[project.urls]
+Homepage = "https://github.com/esconsulting-io/sugarbun"
+Documentation = "https://github.com/esconsulting-io/sugarbun/tree/main/docs"
+Source = "https://github.com/esconsulting-io/sugarbun"
+Issues = "https://github.com/esconsulting-io/sugarbun/issues"
+Changelog = "https://github.com/esconsulting-io/sugarbun/blob/main/CHANGELOG.md"
 
 [tool.maturin]
 python-source = "python"
 module-name = "sugarbun._sugarbun"
 manifest-path = "Cargo.toml"
 # scripts/build-wheel.sh copies the CLI here so run() does not depend on PATH.
-include = [{ path = "python/sugarbun/_bin/*", format = "wheel" }]
+include = [
+  { path = "python/sugarbun/_bin/*", format = "wheel" },
+  { path = "python/sugarbun/_distribution/**/*", format = "wheel" },
+]
+locked = true
 exclude = ["python/sugarbun/__pycache__/**"]
