@@ -50,8 +50,14 @@ fn main() -> ExitCode {
     if argv.first().map(String::as_str) == Some("--worker") {
         sugarbun::worker::main();
     }
-    handle_signals();
-    let result = real_main(argv);
+    if argv.first().map(String::as_str) == Some("--prepare-helper") {
+        sugarbun::prepare::helper_main();
+    }
+    if argv.first().map(String::as_str) != Some("--confinement-probe") {
+        handle_signals();
+    }
+    let executable = std::env::current_exe().ok();
+    let result = sugarbun::prepare::with_executable(executable.as_deref(), || real_main(argv));
     let sig = CANCELLED.load(Ordering::SeqCst);
     if sig != 0 {
         eprintln!("error: cancelled");
@@ -100,9 +106,12 @@ impl Parsed {
                         "--module={name} needs a file: --module={name}=FILE"
                     )));
                 }
-                std::fs::read_to_string(file)
-                    .map(|src| (name.clone(), src))
-                    .map_err(|e| Error::Usage(format!("--module={name}={file}: {e}")))
+                sugarbun::prepare::budget::text(
+                    std::path::Path::new(file),
+                    sugarbun::prepare::budget::MAX_SOURCE_BYTES,
+                )
+                .map(|src| (name.clone(), src))
+                .map_err(|e| Error::Usage(format!("--module={name}={file}: {e}")))
             })
             .collect()
     }
@@ -283,10 +292,11 @@ fn print_result(json: &str) -> Result<ExitCode, Error> {
 }
 
 fn read_stdin() -> Result<String, Error> {
-    let mut s = String::new();
-    std::io::Read::read_to_string(&mut std::io::stdin(), &mut s)
-        .map_err(|e| Error::Usage(format!("reading the source from stdin: {e}")))?;
-    Ok(s)
+    let bytes = sugarbun::prepare::budget::stream(
+        std::io::stdin(),
+        sugarbun::prepare::budget::MAX_SOURCE_BYTES,
+    )?;
+    String::from_utf8(bytes).map_err(|e| Error::Usage(e.to_string()))
 }
 
 fn real_main(argv: Vec<String>) -> Result<ExitCode, Error> {
@@ -423,11 +433,16 @@ fn real_main(argv: Vec<String>) -> Result<ExitCode, Error> {
             }
             Ok(ExitCode::SUCCESS)
         }
+        "--confinement-probe" => {
+            let report = sugarbun::confinement::install().map_err(Error::Sandbox)?;
+            print_result(&format!("{}\n", serde_json::to_string(&report).unwrap()))
+        }
         "info" => {
             let mode = sugarbun::supervisor::memory_limit();
             let info = serde_json::json!({
                 "sugarbun": sugarbun::VERSION,
                 "memory_limit": mode.as_str(),
+                "confinement": sugarbun::confinement::probe(&std::env::current_exe()?),
                 "cgroup": std::env::var(sugarbun::supervisor::CGROUP_ENV).ok(),
             });
             print_result(&format!("{info}\n"))

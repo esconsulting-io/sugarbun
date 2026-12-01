@@ -5,8 +5,8 @@
 //! 1. creates a socketpair and (Linux) a cgroup leaf,
 //! 2. forks; the child joins its own process group, moves itself into the
 //!    cgroup leaf (Linux) or applies rlimits (macOS), puts the channel on
-//!    descriptor 3, and execs the same binary as `--worker` with an empty
-//!    environment,
+//!    descriptor 3, and execs the same binary as `--worker` with a cleared
+//!    environment and fixed internal settings,
 //! 3. sends the script in the first frame, then serves `fetch` frames,
 //! 4. waits with the deadline and sends `SIGKILL` to the process group when
 //!    it passes, closing the channel so in-flight requests are abandoned.
@@ -265,6 +265,13 @@ pub(crate) fn worker_command(
     let mut cmd = Command::new(exe);
     cmd.arg("--worker")
         .env_clear()
+        // GLib otherwise consults /etc/passwd to discover a home directory.
+        // This fixed nonexistent home grants no filesystem access.
+        .env("HOME", "/nonexistent")
+        .env(
+            crate::confinement::ENV,
+            std::env::var(crate::confinement::ENV).unwrap_or_else(|_| "strict".into()),
+        )
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -746,7 +753,7 @@ pub(crate) fn watch_memory(pid: libc::pid_t, cap: u64, exceeded: &AtomicBool, do
 }
 
 #[cfg(target_os = "macos")]
-fn resident_bytes(pid: libc::pid_t) -> Option<u64> {
+pub(crate) fn resident_bytes(pid: libc::pid_t) -> Option<u64> {
     let mut info: libc::rusage_info_v2 = unsafe { std::mem::zeroed() };
     let r = unsafe {
         libc::proc_pid_rusage(
@@ -765,12 +772,12 @@ fn resident_bytes(pid: libc::pid_t) -> Option<u64> {
 /// heap limit, applied in-process. This stub exists so the watchdog
 /// function still type-checks if a caller reaches it.
 #[cfg(target_os = "android")]
-fn resident_bytes(_pid: libc::pid_t) -> Option<u64> {
+pub(crate) fn resident_bytes(_pid: libc::pid_t) -> Option<u64> {
     None
 }
 
 #[cfg(target_os = "linux")]
-fn resident_bytes(pid: libc::pid_t) -> Option<u64> {
+pub(crate) fn resident_bytes(pid: libc::pid_t) -> Option<u64> {
     let statm = std::fs::read_to_string(format!("/proc/{pid}/statm")).ok()?;
     let mut fields = statm.split_whitespace().skip(1);
     let resident: u64 = fields.next()?.parse().ok()?;
@@ -783,8 +790,7 @@ fn resident_bytes(pid: libc::pid_t) -> Option<u64> {
 /// The parent's fetch threads for one run.
 ///
 /// A slot is taken when a request's thread starts and given back only when
-/// that thread has exited (after it has written its answer and its DNS
-/// helper, if any, is gone). Aborting a request shuts its connection down
+/// that thread has exited. System DNS has a separate process-wide bound. Aborting a request shuts its connection down
 /// but does not free the slot, so fetch-and-abort churn cannot grow the
 /// parent's threads past [`MAX_IN_FLIGHT`].
 #[derive(Default)]
@@ -795,12 +801,13 @@ struct InFlight {
 
 struct Slot {
     agent: ureq::Agent,
+    dns_cancelled: Arc<AtomicBool>,
     aborted: bool,
 }
 
 /// What the parent does with a `Fetch` frame.
 enum Admit {
-    Start(ureq::Agent, Arc<std::sync::atomic::AtomicUsize>),
+    Start(ureq::Agent),
     Refuse(String),
     /// A worker reusing a live id is broken or hostile.
     Hostile,
@@ -819,21 +826,23 @@ impl InFlight {
         if self.started >= MAX_FETCHES_PER_RUN {
             return Admit::Refuse(format!("at most {MAX_FETCHES_PER_RUN} fetch calls per run"));
         }
-        let (agent, helpers) = client.agent();
+        let (agent, dns_cancelled) = client.agent();
         self.started += 1;
         self.slots.insert(
             id,
             Slot {
                 agent: agent.clone(),
+                dns_cancelled,
                 aborted: false,
             },
         );
-        Admit::Start(agent, helpers)
+        Admit::Start(agent)
     }
 
     fn abort(&mut self, id: u32) {
         if let Some(slot) = self.slots.get_mut(&id) {
             slot.aborted = true;
+            slot.dns_cancelled.store(true, Ordering::SeqCst);
             slot.agent.clone().shutdown();
         }
     }
@@ -841,6 +850,7 @@ impl InFlight {
     fn abort_all(&mut self) {
         for slot in self.slots.values_mut() {
             slot.aborted = true;
+            slot.dns_cancelled.store(true, Ordering::SeqCst);
             slot.agent.clone().shutdown();
         }
     }
@@ -863,6 +873,11 @@ fn serve(
     if protocol::write_frame(&mut *writer.lock().unwrap(), &init, &[]).is_err() {
         return;
     }
+    let read_prefixes = init
+        .read_prefixes
+        .iter()
+        .map(PathBuf::from)
+        .collect::<Vec<_>>();
     drop(init);
     let mut reader = sock;
     let mut server = FetchServer::new(writer, grants, client, deadline, max_body);
@@ -870,6 +885,19 @@ fn serve(
         let frame: std::result::Result<Option<(WorkerMsg, Vec<u8>)>, FrameError> =
             protocol::read_frame(&mut reader, protocol::max_worker_frame(max_body));
         match frame {
+            Ok(Some((WorkerMsg::Read { id, path }, _))) => {
+                if !serve_read(
+                    server.writer.clone(),
+                    id,
+                    path,
+                    read_prefixes.clone(),
+                    max_body,
+                    deadline,
+                ) {
+                    let _ = reader.shutdown(std::net::Shutdown::Both);
+                    break;
+                }
+            }
             Ok(Some((WorkerMsg::Abort { id }, _))) => server.abort(id),
             Ok(Some((
                 WorkerMsg::Fetch {
@@ -953,8 +981,8 @@ impl FetchServer {
         body: Vec<u8>,
     ) -> bool {
         let admitted = self.inflight.lock().unwrap().admit(id, &self.client);
-        let (agent, helpers) = match admitted {
-            Admit::Start(a, h) => (a, h),
+        let agent = match admitted {
+            Admit::Start(a) => a,
             Admit::Refuse(message) => {
                 let msg = ParentMsg::Error { id, message };
                 let _ = protocol::write_frame(&mut *self.writer.lock().unwrap(), &msg, &[]);
@@ -1005,11 +1033,6 @@ impl FetchServer {
                         }
                     };
                 }
-                // A DNS lookup that timed out is still running on its
-                // helper thread; the slot stays taken until it is gone.
-                while helpers.load(std::sync::atomic::Ordering::SeqCst) > 0 {
-                    thread::sleep(Duration::from_millis(10));
-                }
                 slots.lock().unwrap().slots.remove(&id);
             });
         match spawned {
@@ -1035,4 +1058,77 @@ impl FetchServer {
             let _ = t.join();
         }
     }
+}
+
+/// File I/O cannot be cancelled portably (a network filesystem may stall).
+/// Bound admission process-wide with no queue, keeping this work off deadline
+/// loops. At most eight tasks/byte budgets can survive a cancelled caller.
+pub(crate) fn serve_read(
+    writer: Arc<Mutex<Channel>>,
+    id: u32,
+    path: String,
+    prefixes: Vec<PathBuf>,
+    max_bytes: usize,
+    deadline: Instant,
+) -> bool {
+    use std::sync::atomic::AtomicUsize;
+    static READS: AtomicUsize = AtomicUsize::new(0);
+    let answer = move |result: io::Result<Vec<u8>>| {
+        if Instant::now() >= deadline {
+            return;
+        }
+        let (error, body) = match result {
+            Ok(body) => (None, body),
+            Err(e) => {
+                let name = match e.kind() {
+                    io::ErrorKind::PermissionDenied => "PermissionDenied",
+                    io::ErrorKind::NotFound => "NotFound",
+                    io::ErrorKind::InvalidInput => "TypeError",
+                    _ => "Error",
+                };
+                (Some((name.to_string(), e.to_string())), Vec::new())
+            }
+        };
+        let _ = protocol::write_frame(
+            &mut *writer.lock().unwrap(),
+            &ParentMsg::ReadResult { id, error },
+            &body,
+        );
+    };
+    if READS
+        .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+            (n < 8).then_some(n + 1)
+        })
+        .is_err()
+    {
+        return false;
+    }
+    struct Slot;
+    impl Drop for Slot {
+        fn drop(&mut self) {
+            READS.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+    let slot = Slot;
+    // If spawning fails, dropping the closure also releases its admission slot.
+    thread::Builder::new()
+        .name("sugarbun-read".into())
+        .spawn(move || {
+            let _slot = slot;
+            let result = crate::permissions::check_read(&path, &prefixes)
+                .map_err(|error| match error {
+                    crate::permissions::ReadDenied::Denied(_) => io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "read path is outside granted prefixes",
+                    ),
+                    crate::permissions::ReadDenied::NotFound(_) => {
+                        io::Error::new(io::ErrorKind::NotFound, "no such file")
+                    }
+                })
+                .and_then(|canonical| {
+                    crate::permissions::read_bounded(&canonical, &prefixes, max_bytes)
+                });
+            answer(result);
+        })
+        .is_ok()
 }

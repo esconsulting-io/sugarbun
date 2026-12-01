@@ -178,11 +178,7 @@ pub fn ecdsa_generate() -> (Vec<u8>, Vec<u8>) {
     loop {
         let bytes = random_bytes(32);
         if let Ok(sk) = SigningKey::from_slice(&bytes) {
-            let pk = sk
-                .verifying_key()
-                .to_encoded_point(false)
-                .as_bytes()
-                .to_vec();
+            let pk = sk.verifying_key().to_sec1_point(false).as_bytes().to_vec();
             return (bytes, pk);
         }
     }
@@ -191,11 +187,7 @@ pub fn ecdsa_generate() -> (Vec<u8>, Vec<u8>) {
 pub fn ecdsa_public(private: &[u8]) -> CResult<Vec<u8>> {
     let sk = SigningKey::from_slice(private)
         .map_err(|_| CryptoError::Data("invalid P-256 private key".into()))?;
-    Ok(sk
-        .verifying_key()
-        .to_encoded_point(false)
-        .as_bytes()
-        .to_vec())
+    Ok(sk.verifying_key().to_sec1_point(false).as_bytes().to_vec())
 }
 
 /// Raw `r || s`, 64 bytes, as WebCrypto returns it.
@@ -229,7 +221,7 @@ pub fn ec_public_to_spki(public: &[u8]) -> CResult<Vec<u8>> {
 pub fn ec_public_from_spki(der: &[u8]) -> CResult<Vec<u8>> {
     let vk = VerifyingKey::from_public_key_der(der)
         .map_err(|_| CryptoError::Data("invalid P-256 SPKI".into()))?;
-    Ok(vk.to_encoded_point(false).as_bytes().to_vec())
+    Ok(vk.to_sec1_point(false).as_bytes().to_vec())
 }
 
 pub fn ec_private_to_pkcs8(private: &[u8]) -> CResult<Vec<u8>> {

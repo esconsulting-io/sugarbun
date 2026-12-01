@@ -526,3 +526,25 @@ fn form_data_and_blob_bodies() {
     assert_eq!(v["blobCt"], "application/json");
     assert_eq!(v["blobBody"], r#"{"k":1}"#);
 }
+
+#[test]
+fn redirects_strip_credentials_on_port_change_but_keep_same_origin() {
+    let (t, first, second) = (tool(), tls_server(), tls_server());
+    let mut flags = first.lab();
+    flags.push(format!("--allow-net=localhost:{}", second.port));
+    flags.push(second.ca_flag());
+    for (target, keep) in [(first.url("/echo"), true), (second.url("/echo"), false)] {
+        let v = call(
+            &t,
+            serde_json::json!({
+                "url": first.url(&format!("/redirect?to={target}")),
+                "headers": {"Authorization": "Bearer secret", "Cookie": "session=secret", "x-test": "kept"}
+            }),
+            &flags,
+        );
+        let echo: serde_json::Value = serde_json::from_str(v["body"].as_str().unwrap()).unwrap();
+        assert_eq!(echo["headers"]["x-test"], "kept");
+        assert_eq!(echo["headers"]["authorization"].is_string(), keep);
+        assert_eq!(echo["headers"]["cookie"].is_string(), keep);
+    }
+}
