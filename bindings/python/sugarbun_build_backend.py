@@ -63,7 +63,7 @@ def _prepare():
     spec = importlib.util.spec_from_file_location('distribution', ROOT / 'scripts/distribution.py')
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    module.stage(package / '_distribution', target, ['sugarbun-cli', 'sugarbun-python'], binary)
+    module.stage(package / '_distribution', target, ['sugarbun-cli', 'sugarbun-python'], bin_dir / 'sugarbun')
 
 
 def build_wheel(wheel_directory, config_settings=None, metadata_directory=None):

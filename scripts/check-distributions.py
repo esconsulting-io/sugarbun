@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Inspect built archives; fail on incomplete licenses, docs, CLI or version tags."""
 import json
+import hashlib
 from pathlib import Path
 import sys
 import tarfile
@@ -30,7 +31,7 @@ def inspect(path):
             if not (any('.dist-info/licenses/' in n and n.endswith('LICENSE') for n in names)):
                 raise AssertionError("Release validation failed: any('.dist-info/licenses/' in n and n.endswith('LICENSE') for n in names)")
             sbom = json.loads(archive.read('sugarbun/_distribution/sbom.cdx.json'))
-            validate_bom(sbom)
+            validate_bom(sbom, archive.read('sugarbun/_bin/sugarbun'))
             if not (archive.getinfo('sugarbun/_bin/sugarbun').external_attr >> 16 & 0o111):
                 raise AssertionError('CLI must be executable')
     elif path.name.endswith('.tar.gz'):
@@ -55,7 +56,7 @@ def inspect(path):
                 for required in ['LICENSE', 'THIRD-PARTY-NOTICES.txt', 'sbom.cdx.json', 'README.md', 'docs/architecture.md']:
                     if not (required in relative):
                         raise AssertionError(required)
-                validate_bom(json.load(archive.extractfile(root + '/sbom.cdx.json')))
+                validate_bom(json.load(archive.extractfile(root + '/sbom.cdx.json')), archive.extractfile(root + '/sugarbun').read())
                 if not ('sugarbun' in relative or 'libsugarbun.so' in relative):
                     raise AssertionError("Release validation failed: 'sugarbun' in relative or 'libsugarbun.so' in relative")
     else:
@@ -63,12 +64,14 @@ def inspect(path):
     print('PASS', path.name)
 
 
-def validate_bom(bom):
+def validate_bom(bom, executable):
     components = {c['name'] for c in bom['components']}
     if not ({'sugarbun', 'sugarbun-cli', 'web-streams-polyfill', 'JavaScriptCore'} <= components):
         raise AssertionError(components)
     if not (bom['metadata']['component']['hashes'][0]['alg'] == 'SHA-256'):
         raise AssertionError('copied CLI digest missing')
+    if bom['metadata']['component']['hashes'][0]['content'] != hashlib.sha256(executable).hexdigest():
+        raise AssertionError('copied CLI digest does not match the archived executable')
 
 
 if __name__ == '__main__':
