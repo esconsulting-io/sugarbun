@@ -289,6 +289,79 @@ pub fn check_read(path: &str, prefixes: &[PathBuf]) -> Result<PathBuf, ReadDenie
     }
 }
 
+/// Read a regular file beneath a granted absolute prefix, without following
+/// symlinks. Every component is opened relative to its already-open parent;
+/// concurrent symlink replacement cannot redirect the final open. Files must
+/// be on a local filesystem: O_NONBLOCK does not bound remote filesystem I/O.
+/// The caller should run this in a bounded I/O executor when mounts are untrusted.
+pub fn read_bounded(
+    path: &Path,
+    prefixes: &[PathBuf],
+    max_bytes: usize,
+) -> std::io::Result<Vec<u8>> {
+    use std::io::{self, Read};
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::unix::ffi::OsStrExt;
+    let absolute = absolute_lexical(path);
+    if !prefixes.iter().any(|p| absolute.starts_with(p)) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "read path is outside granted prefixes",
+        ));
+    }
+    let mut file = std::fs::File::open("/")?;
+    let components: Vec<_> = absolute
+        .components()
+        .filter_map(|c| match c {
+            std::path::Component::Normal(n) => Some(n),
+            _ => None,
+        })
+        .collect();
+    for (i, component) in components.iter().enumerate() {
+        let name = std::ffi::CString::new(component.as_bytes())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in path"))?;
+        let flags = libc::O_RDONLY
+            | libc::O_CLOEXEC
+            | libc::O_NOFOLLOW
+            | libc::O_NONBLOCK
+            | if i + 1 < components.len() {
+                libc::O_DIRECTORY
+            } else {
+                0
+            };
+        // SAFETY: the parent fd stays owned until openat returns; the new fd
+        // is transferred exactly once to File. No raw fd escapes this loop.
+        let fd = unsafe { libc::openat(file.as_raw_fd(), name.as_ptr(), flags) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        file = unsafe { std::fs::File::from_raw_fd(fd) };
+    }
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "only regular files may be read",
+        ));
+    }
+    if metadata.len() > max_bytes as u64 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "file exceeds byte budget",
+        ));
+    }
+    let mut bytes = Vec::new();
+    file.take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "file exceeds byte budget",
+        ));
+    }
+    Ok(bytes)
+}
+
 fn absolute_lexical(p: &Path) -> PathBuf {
     let base = if p.is_absolute() {
         PathBuf::new()
@@ -654,5 +727,30 @@ mod tests {
                 "{a} should be allowed"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod bounded_read_tests {
+    use super::*;
+    #[test]
+    fn bounded_read_rejects_special_files_symlinks_and_large_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let path = root.join("file");
+        std::fs::write(&path, b"hello").unwrap();
+        assert_eq!(read_bounded(&path, std::slice::from_ref(&root), 5).unwrap(), b"hello");
+        assert!(read_bounded(&path, std::slice::from_ref(&root), 4).is_err());
+        assert!(read_bounded(&path, &[], 100).is_err());
+        let link = root.join("link");
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        assert!(read_bounded(&link, std::slice::from_ref(&root), 100).is_err());
+        let fifo = root.join("fifo");
+        use std::os::unix::ffi::OsStrExt;
+        let c = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        let start = std::time::Instant::now();
+        assert!(read_bounded(&fifo, &[root], 100).is_err());
+        assert!(start.elapsed() < std::time::Duration::from_secs(1));
     }
 }
