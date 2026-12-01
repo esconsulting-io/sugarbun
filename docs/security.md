@@ -103,6 +103,17 @@ the caller can time out, and saturation fails closed. Even a rejected remote
 path may stall during path resolution before filesystem validation. This is a
 host admission bound, not a claim that arbitrary kernel I/O can be interrupted.
 
+Warm-call read-grant replacement applies only to subsequent broker admissions.
+Already admitted reads retain their admission-time prefix snapshot; previously
+delivered bytes cannot be revoked. Successful call completion does not drain or
+cancel admitted reads. A native-compromised worker can forge an early result and
+receive an earlier read reply during a later call, after grants have changed.
+The old deadline suppresses a reply before it takes the writer lock, but a write
+already waiting for that lock can finish later. Timeout/error teardown closes
+the socket. Synchronous guest-JavaScript grant-replacement tests do not prove
+call-lifetime isolation against arbitrary native worker behavior. Close and
+respawn workers across untrusted callers instead of relying on grant revocation.
+
 Preparation reads installed JS/TS/JSON sources beneath a project root. The
 root is the nearest package.json ancestor below home/root, or the entry's
 parent. Symlinks and relative imports must remain inside it. npm installation
@@ -178,7 +189,8 @@ Use one trusted session per worker and respawn across untrusted callers.
 A worker binds to one bundle hash. Load grants are defaults; missing call
 overrides inherit, present values replace (empty lists revoke). Metadata grants
 nothing. State may retain data obtained under previous grants. Immutable kernel
-policy does not widen for new grants; broker validation handles each call.
+policy does not widen for new grants; file-broker validation uses grants at
+admission, with the in-flight read limitations described above.
 Timeout/OOM/crash/protocol failures make the worker unusable. Ordinary guest
 exceptions generally fail only that call. Always close/reap handles.
 

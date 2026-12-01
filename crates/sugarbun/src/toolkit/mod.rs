@@ -113,12 +113,20 @@ impl Inspection {
 /// Inspect a source file, or read the tools recorded in a toolkit `.sugar`.
 /// `modules` names the embedder's virtual modules the source may import.
 pub fn inspect_path(path: &Path, modules: &[String]) -> Result<Inspection> {
+    use crate::prepare::budget;
+    budget::check_size(path.as_os_str().len(), 4096)?;
+    budget::check_size(modules.len(), budget::MAX_MODULES)?;
+    for name in modules {
+        budget::check_size(name.len(), 4096)?;
+    }
     use crate::prepare::process::{self, Output, Request};
     if process::isolated() {
         let Output::Inspection(i) = process::request(
-            Request::InspectPath {
-                path: path.into(),
-                modules: modules.to_vec(),
+            || {
+                Ok(Request::InspectPath {
+                    path: path.into(),
+                    modules: modules.to_vec(),
+                })
             },
             &mut |_| {},
         )?

@@ -188,7 +188,10 @@ fn live_wikipedia() {
         &dir,
         &[],
     );
-    if r.code != 0 && r.stderr.contains("fetch failed") {
+    if r.code != 0
+        && r.stderr.contains("fetch failed")
+        && std::env::var_os("REQUIRE_NETWORK_TESTS").is_none()
+    {
         eprintln!(
             "skipping live_wikipedia: en.wikipedia.org unreachable\n{}",
             r.stderr

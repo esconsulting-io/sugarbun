@@ -177,9 +177,11 @@ pub fn check_script(
     }
     if process::isolated() {
         process::request(
-            process::Request::Check {
-                code: code.into(),
-                map: source_map.map(str::to_owned),
+            || {
+                Ok(process::Request::Check {
+                    code: code.into(),
+                    map: source_map.map(str::to_owned),
+                })
             },
             report,
         )?;
@@ -702,11 +704,14 @@ pub fn prepare_source_as(
     report: &mut dyn FnMut(&Diagnostic),
 ) -> Result<BundleArtifact> {
     validate_options(opts)?;
+    budget::check_size(entry.as_os_str().len(), 4096)?;
     if process::isolated() {
         let process::Output::Bundle(a) = process::request(
-            process::Request::Bundle {
-                path: entry.into(),
-                options: opts.clone(),
+            || {
+                Ok(process::Request::Bundle {
+                    path: entry.into(),
+                    options: opts.clone(),
+                })
             },
             report,
         )?
@@ -908,10 +913,12 @@ pub fn prepare_string(
     }
     if process::isolated() {
         let process::Output::Bundle(a) = process::request(
-            process::Request::Source {
-                source: source.into(),
-                name: filename.into(),
-                options: opts.clone(),
+            || {
+                Ok(process::Request::Source {
+                    source: source.into(),
+                    name: filename.into(),
+                    options: opts.clone(),
+                })
             },
             report,
         )?
