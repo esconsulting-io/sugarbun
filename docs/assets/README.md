@@ -9,9 +9,9 @@ require an installed font or an external font request.
 
 Use the light variants on light backgrounds and the dark variants on dark
 backgrounds. Preserve the supplied company artwork's proportions, colors, and
-built-in opacity. The README chooses a smaller-screen composition below 600 px
-and a dark hero when the reader requests a dark color scheme. The light desktop
-image is the fallback. All graphics are static.
+built-in opacity. The README always uses the dark hero, with a smaller-screen
+composition at widths up to 600 px and the dark desktop image as the fallback.
+Light hero variants remain available for other uses. All graphics are static.
 
 - Icons: [light](brand/icon-light.svg), [dark](brand/icon-dark.svg).
 - Wordmarks: [light](brand/wordmark-light.svg), [dark](brand/wordmark-dark.svg).
