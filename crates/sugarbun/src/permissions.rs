@@ -337,6 +337,19 @@ pub fn read_bounded(
         }
         file = unsafe { std::fs::File::from_raw_fd(fd) };
     }
+    #[cfg(target_os = "linux")]
+    {
+        let mut fs: libc::statfs = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstatfs(file.as_raw_fd(), &mut fs) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if [0x9fa0, 0x62656572, 0x64626720, 0x74726163, 0x73636673].contains(&fs.f_type) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "kernel pseudo-filesystems may not be read",
+            ));
+        }
+    }
     let metadata = file.metadata()?;
     if !metadata.is_file() {
         return Err(io::Error::new(
@@ -739,7 +752,10 @@ mod bounded_read_tests {
         let root = dir.path().canonicalize().unwrap();
         let path = root.join("file");
         std::fs::write(&path, b"hello").unwrap();
-        assert_eq!(read_bounded(&path, std::slice::from_ref(&root), 5).unwrap(), b"hello");
+        assert_eq!(
+            read_bounded(&path, std::slice::from_ref(&root), 5).unwrap(),
+            b"hello"
+        );
         assert!(read_bounded(&path, std::slice::from_ref(&root), 4).is_err());
         assert!(read_bounded(&path, &[], 100).is_err());
         let link = root.join("link");
