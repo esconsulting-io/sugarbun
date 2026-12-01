@@ -58,6 +58,13 @@ Load-time grants are defaults. Omitting a call override inherits them;
 category, rather than merging. Environment values are refreshed per call.
 Memory and CPU policy belongs to the worker lifetime; wall time is per call.
 
+Replacing read grants affects new broker admissions only. Already admitted reads
+keep their earlier grants; a successful call does not drain or cancel them. A
+native-compromised worker can send an early result and receive an earlier read
+reply during a later call. Grant replacement cannot revoke delivered data or
+provide isolation between untrusted callers. Close and respawn between callers;
+see the [file-broker threat model](../security.md#files-and-preparation).
+
 Timeout, memory kill, crash or malformed protocol makes the worker unusable;
 spawn and reload a new one. A guest exception or non-JSON result generally
 fails that call without killing the worker. Check `alive` and handle

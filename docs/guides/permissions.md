@@ -24,5 +24,7 @@ A token returned to the guest can be returned, logged or retained by that guest.
 
 Warm worker calls inherit load-time grants when an override is omitted. An
 explicit empty list removes that grant for the call; replacements do not merge.
-Stateful memory can retain previously read data. See [workers](workers.md) and
+Read-grant replacement affects subsequent broker admissions; already admitted
+reads retain their earlier grants and can complete later. Stateful memory can
+retain previously read data. See [workers](workers.md) and
 the [security matrix](../security.md) for kernel restrictions and residual risks.
