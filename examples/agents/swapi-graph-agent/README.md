@@ -10,7 +10,7 @@ uv run agent.py "Show me Luke Skywalker's relationships and Tatooine's"
 
 ## Setup
 
-You need [uv](https://docs.astral.sh/uv/), a Rust toolchain, and the sugarbun CLI. On Linux you also need `libjavascriptcoregtk-6.0` and a delegated cgroup; [CONTRIBUTING.md](../../../CONTRIBUTING.md) covers both.
+You need [uv](https://docs.astral.sh/uv/), a Rust toolchain, and the sugarbun CLI. On Linux you also need `libjavascriptcoregtk-6.0` and optionally a delegated cgroup for stronger resource caps; [CONTRIBUTING.md](../../../CONTRIBUTING.md) covers both.
 
 ```bash
 # from the repository root
@@ -22,7 +22,7 @@ uv sync                                     # pydantic-ai, networkx, matplotlib,
 export OPENROUTER_API_KEY=...               # your OpenRouter key (OPENROUTER_API_TOKEN works too)
 ```
 
-`uv sync` builds the `sugarbun` Python package from `../../../bindings/python` with maturin. That build does not contain the CLI, so `SUGARBUN_CLI` tells it where the CLI is. On Linux, run the commands below inside the delegated cgroup by prefixing them with `../../../scripts/setup-cgroup.sh --`.
+`uv sync` builds the `sugarbun` Python package from `../../../bindings/python` through its source-package backend, including the CLI. The explicit `SUGARBUN_CLI` selects the development CLI built above; remove it to use the packaged binary. On Linux, run the commands below inside the delegated cgroup by prefixing them with `../../../scripts/setup-cgroup.sh --`.
 
 ## Run
 

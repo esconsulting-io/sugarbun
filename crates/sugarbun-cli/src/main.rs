@@ -1,4 +1,4 @@
-//! `sugarbun`: the `deno run` stand-in and the sandbox boundary.
+//! `sugarbun`: a tool runner with JSON results and explicit permissions.
 //!
 //! stdout is the JSON return value of `run` and `eval`, and nothing else.
 //! stderr is `console.*`, diagnostics, and sugarbun's own errors.
@@ -11,55 +11,10 @@ use std::time::Duration;
 
 use sugarbun::{Error, Grants, Limits, RunConfig};
 
+mod help;
 mod serve;
 
-const USAGE: &str = "\
-sugarbun runs one sandboxed TypeScript or JavaScript tool and prints its JSON result.
-
-Usage:
-  sugarbun run <file> [flags]        .ts .js .mjs .cjs (bundled on the fly) or .sugar
-  sugarbun run <toolkit> --export NAME --args '{\"param\": ...}'
-                                     call one tool of a toolkit, named arguments
-  sugarbun eval <expression> [flags] one-off expression, same sandbox
-  sugarbun bundle <entry|-> -o <out.sugar> [--toolkit] [--name=FILE] [--module=NAME=FILE...]
-  sugarbun inspect <file|-> [--name=FILE] [--module=NAME...]
-                                     a toolkit's tools and diagnostics as JSON, without running it
-  sugarbun serve [limits] [--stateful]
-                                     one warm worker, JSON lines on stdin and stdout
-  sugarbun info                      this host's memory cap (cgroup or fallback) as JSON
-  sugarbun check <file>
-
-Grants (default deny; values are exact; flags may go before or after the file):
-  --allow-net=HOST[,HOST...]     hostnames fetch may reach (https only)
-  --allow-env=NAME[,NAME...]     names sugarbun.env.get may read
-  --allow-read=PATH[,PATH...]    path prefixes sugarbun.readText/readBytes may read
-  --allow-private-net            lab only: let fetch reach loopback/private/metadata addresses
-  --allow-private-host=NAME[,NAME...]
-                                 only these granted names may resolve to such addresses
-  --ca-cert=PATH                 extra CA certificates (PEM) for fetch, added to the Mozilla roots
-
-HOST is a hostname or an IP literal; a bare HOST means port 443, HOST:PORT that port.
-
-Limits:
-  --memory-mb=N   (default 128)   --cpu=N (default 1)   --timeout-s=SECONDS (default 30)
-  --max-stdout-bytes=N   a result larger than this fails the run (exit 4); default 1048576
-  --max-stderr-bytes=N   keep at most this much of the tool's stderr; default 1048576
-  --max-body-mb=N        cap on each fetch request and response body, 1 to 1024; default 1
-
-Other:
-  --args=JSON     the single argument passed to the default export (with --export:
-                  a JSON object of named arguments)
-  --export=NAME   call this tool export of a toolkit instead of the default export;
-                  the --allow-* flags are its only grants
-  --toolkit       bundle as a toolkit: inspect, toolkit import policy, tools in the .sugar
-  --name=FILE     the file name for source read from stdin (-); default toolkit.ts
-  --module=NAME=FILE
-                  an embedder-supplied module: an import of NAME bundles FILE
-                  (repeatable; in a toolkit these are the only bare imports allowed;
-                  inspect takes --module=NAME alone)
-  -o, --output    bundle output path (- for stdout)
-  -h, --help      -V, --version
-";
+const USAGE: &str = include_str!("../../../docs/reference/cli-usage.txt");
 
 static CANCELLED: AtomicI32 = AtomicI32::new(0);
 /// `sugarbun serve` exits on a signal even when no call is running.
@@ -95,8 +50,14 @@ fn main() -> ExitCode {
     if argv.first().map(String::as_str) == Some("--worker") {
         sugarbun::worker::main();
     }
-    handle_signals();
-    let result = real_main(argv);
+    if argv.first().map(String::as_str) == Some("--prepare-helper") {
+        sugarbun::prepare::helper_main();
+    }
+    if argv.first().map(String::as_str) != Some("--confinement-probe") {
+        handle_signals();
+    }
+    let executable = std::env::current_exe().ok();
+    let result = sugarbun::prepare::with_executable(executable.as_deref(), || real_main(argv));
     let sig = CANCELLED.load(Ordering::SeqCst);
     if sig != 0 {
         eprintln!("error: cancelled");
@@ -145,9 +106,12 @@ impl Parsed {
                         "--module={name} needs a file: --module={name}=FILE"
                     )));
                 }
-                std::fs::read_to_string(file)
-                    .map(|src| (name.clone(), src))
-                    .map_err(|e| Error::Usage(format!("--module={name}={file}: {e}")))
+                sugarbun::prepare::budget::text(
+                    std::path::Path::new(file),
+                    sugarbun::prepare::budget::MAX_SOURCE_BYTES,
+                )
+                .map(|src| (name.clone(), src))
+                .map_err(|e| Error::Usage(format!("--module={name}={file}: {e}")))
             })
             .collect()
     }
@@ -328,10 +292,11 @@ fn print_result(json: &str) -> Result<ExitCode, Error> {
 }
 
 fn read_stdin() -> Result<String, Error> {
-    let mut s = String::new();
-    std::io::Read::read_to_string(&mut std::io::stdin(), &mut s)
-        .map_err(|e| Error::Usage(format!("reading the source from stdin: {e}")))?;
-    Ok(s)
+    let bytes = sugarbun::prepare::budget::stream(
+        std::io::stdin(),
+        sugarbun::prepare::budget::MAX_SOURCE_BYTES,
+    )?;
+    String::from_utf8(bytes).map_err(|e| Error::Usage(e.to_string()))
 }
 
 fn real_main(argv: Vec<String>) -> Result<ExitCode, Error> {
@@ -340,8 +305,12 @@ fn real_main(argv: Vec<String>) -> Result<ExitCode, Error> {
         return Ok(ExitCode::from(2));
     };
     let rest = &argv[1..];
+    if help::is_command(cmd) && matches!(rest, [flag] if flag == "--help" || flag == "-h") {
+        return help::show(std::slice::from_ref(cmd));
+    }
     match cmd.as_str() {
-        "-h" | "--help" | "help" => {
+        "help" => help::show(rest),
+        "-h" | "--help" => {
             print!("{USAGE}");
             Ok(ExitCode::SUCCESS)
         }
@@ -464,11 +433,16 @@ fn real_main(argv: Vec<String>) -> Result<ExitCode, Error> {
             }
             Ok(ExitCode::SUCCESS)
         }
+        "--confinement-probe" => {
+            let report = sugarbun::confinement::install().map_err(Error::Sandbox)?;
+            print_result(&format!("{}\n", serde_json::to_string(&report).unwrap()))
+        }
         "info" => {
             let mode = sugarbun::supervisor::memory_limit();
             let info = serde_json::json!({
                 "sugarbun": sugarbun::VERSION,
                 "memory_limit": mode.as_str(),
+                "confinement": sugarbun::confinement::probe(&std::env::current_exe()?),
                 "cgroup": std::env::var(sugarbun::supervisor::CGROUP_ENV).ok(),
             });
             print_result(&format!("{info}\n"))
