@@ -116,9 +116,11 @@ pub fn inspect_path(path: &Path, modules: &[String]) -> Result<Inspection> {
     use crate::prepare::process::{self, Output, Request};
     if process::isolated() {
         let Output::Inspection(i) = process::request(
-            Request::InspectPath {
-                path: path.into(),
-                modules: modules.to_vec(),
+            || {
+                Ok(Request::InspectPath {
+                    path: path.into(),
+                    modules: modules.to_vec(),
+                })
             },
             &mut |_| {},
         )?

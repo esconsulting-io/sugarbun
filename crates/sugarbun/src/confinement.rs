@@ -61,18 +61,110 @@ pub fn install() -> Result<Report, String> {
 /// Run the actual setup in a separate executable. Never changes the caller's
 /// credentials, namespace, privileges, or syscall/filesystem policy.
 pub fn probe(exe: &std::path::Path) -> serde_json::Value {
-    match std::process::Command::new(exe)
-        .arg("--confinement-probe")
-        .output()
-    {
-        Ok(out) if out.status.success() => serde_json::from_slice(&out.stdout)
-            .unwrap_or_else(|e| serde_json::json!({"available": false, "error": e.to_string()})),
-        Ok(out) => {
-            serde_json::json!({"mode": std::env::var(ENV).unwrap_or_else(|_| "strict".into()),
-            "available": false, "seccomp": false, "network_namespace": false, "landlock": false,
-            "error": String::from_utf8_lossy(&out.stderr).trim()})
+    probe_with_timeout(exe, std::time::Duration::from_secs(5))
+}
+
+fn probe_with_timeout(exe: &std::path::Path, timeout: std::time::Duration) -> serde_json::Value {
+    let result = (|| -> std::io::Result<_> {
+        use std::io::Read;
+        use std::os::fd::AsRawFd;
+        use std::process::Stdio;
+        use std::time::{Duration, Instant};
+        let mut child = std::process::Command::new(exe)
+            .arg("--confinement-probe")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        let deadline = Instant::now() + timeout;
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                result => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(result.err().unwrap_or_else(|| {
+                        std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            "confinement probe timed out",
+                        )
+                    }));
+                }
+            }
+        };
+        // The trusted probe writes only a small report. Never block on a pipe
+        // retained by a descendant or allocate unbounded diagnostic output.
+        fn capture(pipe: impl Read + AsRawFd) -> std::io::Result<Vec<u8>> {
+            let fd = pipe.as_raw_fd();
+            let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+            if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0
+            {
+                return Err(std::io::Error::last_os_error());
+            }
+            let mut bytes = Vec::new();
+            match pipe.take(64 * 1024).read_to_end(&mut bytes) {
+                Ok(_) => Ok(bytes),
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => Ok(bytes),
+                Err(e) => Err(e),
+            }
         }
-        Err(e) => serde_json::json!({"available": false, "error": e.to_string()}),
+        Ok((
+            status,
+            capture(child.stdout.take().unwrap())?,
+            capture(child.stderr.take().unwrap())?,
+        ))
+    })();
+    match result {
+        Ok((status, stdout, _)) if status.success() => {
+            serde_json::from_slice(&stdout).unwrap_or_else(|e| probe_error(e.to_string()))
+        }
+        Ok((_, _, stderr)) => probe_error(String::from_utf8_lossy(&stderr).trim().to_string()),
+        Err(e) => probe_error(e.to_string()),
+    }
+}
+
+fn probe_error(message: String) -> serde_json::Value {
+    serde_json::json!({"mode": std::env::var(ENV).unwrap_or_else(|_| "strict".into()),
+        "available": false, "seccomp": false, "network_namespace": false, "landlock": false,
+        "error": message})
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn stalled_probe_is_killed_and_reaped() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::{Duration, Instant};
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("probe");
+        let pid_file = dir.path().join("pid");
+        std::fs::write(
+            &exe,
+            format!(
+                "#!/bin/sh\necho $$ > '{}'\nexec sleep 60\n",
+                pid_file.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let start = Instant::now();
+        let report = super::probe_with_timeout(&exe, Duration::from_secs(2));
+        assert_eq!(report["available"], false);
+        assert_eq!(report["error"], "confinement probe timed out");
+        assert!(start.elapsed() < Duration::from_secs(5));
+        let pid: libc::pid_t = std::fs::read_to_string(pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::ESRCH)
+        );
     }
 }
 
