@@ -84,6 +84,8 @@ pub struct Init {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "t", rename_all = "lowercase")]
 pub enum WorkerMsg {
+    /// Warm startup completed, including the selected kernel policy.
+    Ready {},
     /// Bounded parent-mediated file read; grants are checked by the parent.
     Read { id: u32, path: String },
     /// The guest aborted this request (`AbortSignal`). The parent stops the

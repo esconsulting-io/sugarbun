@@ -128,6 +128,10 @@ fn worker(mut chan: UnixStream) -> Result<i32, String> {
         .map_err(|e| format!("reading the init frame: {e}"))?
         .ok_or("the supervisor closed the channel before sending the script")?;
 
+    if init.mode == Mode::Warm {
+        protocol::write_frame(&mut chan, &WorkerMsg::Ready {}, &[])
+            .map_err(|e| format!("announcing confined worker readiness: {e}"))?;
+    }
     // The only reader of the channel from here on.
     let (tx, events) = mpsc::channel::<(ParentMsg, Vec<u8>)>();
     let (read_tx, reads) = mpsc::channel::<(ParentMsg, Vec<u8>)>();

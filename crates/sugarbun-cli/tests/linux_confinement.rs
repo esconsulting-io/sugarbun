@@ -66,69 +66,83 @@ fn unavailable_layers_fail_closed_before_guest_code_and_compat_is_explicit() {
         libc::SYS_seccomp,
     ] {
         for mode in ["strict", "compat"] {
-            let mut command = Command::new(BIN);
-            command
-                .args(["eval", "'GUEST_RAN'"])
-                .env_remove("SUGARBUN_CGROUP")
-                .env("SUGARBUN_CONFINEMENT", mode);
-            // Restrict only this disposable child. No sysctl, host namespace,
-            // parent filter, or privilege changes are involved in this test.
-            unsafe {
-                command.pre_exec(move || {
-                    let mut filter = [
-                        libc::sock_filter {
-                            code: 0x20,
-                            jt: 0,
-                            jf: 0,
-                            k: 0,
-                        },
-                        libc::sock_filter {
-                            code: 0x15,
-                            jt: 0,
-                            jf: 1,
-                            k: syscall as u32,
-                        },
-                        libc::sock_filter {
-                            code: 0x06,
-                            jt: 0,
-                            jf: 0,
-                            k: 0x00050000 | libc::EPERM as u32,
-                        },
-                        libc::sock_filter {
-                            code: 0x06,
-                            jt: 0,
-                            jf: 0,
-                            k: 0x7fff0000,
-                        },
-                    ];
-                    let program = libc::sock_fprog {
-                        len: filter.len() as u16,
-                        filter: filter.as_mut_ptr(),
-                    };
-                    if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0
-                        || libc::prctl(libc::PR_SET_SECCOMP, 2, &program) != 0
-                    {
-                        return Err(std::io::Error::last_os_error());
+            for arguments in [&["eval", "'GUEST_RAN'"][..], &["serve"][..]] {
+                let mut command = Command::new(BIN);
+                command
+                    .args(arguments)
+                    .env_remove("SUGARBUN_CGROUP")
+                    .env("SUGARBUN_CONFINEMENT", mode);
+                // Restrict only this disposable child. No sysctl, host namespace,
+                // parent filter, or privilege changes are involved in this test.
+                unsafe {
+                    command.pre_exec(move || {
+                        let mut filter = [
+                            libc::sock_filter {
+                                code: 0x20,
+                                jt: 0,
+                                jf: 0,
+                                k: 0,
+                            },
+                            libc::sock_filter {
+                                code: 0x15,
+                                jt: 0,
+                                jf: 1,
+                                k: syscall as u32,
+                            },
+                            libc::sock_filter {
+                                code: 0x06,
+                                jt: 0,
+                                jf: 0,
+                                k: 0x00050000 | libc::EPERM as u32,
+                            },
+                            libc::sock_filter {
+                                code: 0x06,
+                                jt: 0,
+                                jf: 0,
+                                k: 0x7fff0000,
+                            },
+                        ];
+                        let program = libc::sock_fprog {
+                            len: filter.len() as u16,
+                            filter: filter.as_mut_ptr(),
+                        };
+                        if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0
+                            || libc::prctl(libc::PR_SET_SECCOMP, 2, &program) != 0
+                        {
+                            return Err(std::io::Error::last_os_error());
+                        }
+                        Ok(())
+                    });
+                }
+                let out = command.output().unwrap();
+                if mode == "strict" {
+                    assert!(!out.status.success(), "syscall {syscall}");
+                    assert!(out.stdout.is_empty());
+                    assert!(
+                        String::from_utf8_lossy(&out.stderr).contains("strict Linux confinement"),
+                        "{}",
+                        String::from_utf8_lossy(&out.stderr)
+                    );
+                } else {
+                    assert!(
+                        out.status.success(),
+                        "{}",
+                        String::from_utf8_lossy(&out.stderr)
+                    );
+                    if arguments[0] == "eval" {
+                        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "\"GUEST_RAN\"");
+                    } else {
+                        let first = String::from_utf8_lossy(&out.stdout)
+                            .lines()
+                            .next()
+                            .unwrap()
+                            .to_string();
+                        assert_eq!(
+                            serde_json::from_str::<Value>(&first).unwrap()["ready"],
+                            true
+                        );
                     }
-                    Ok(())
-                });
-            }
-            let out = command.output().unwrap();
-            if mode == "strict" {
-                assert!(!out.status.success(), "syscall {syscall}");
-                assert!(out.stdout.is_empty());
-                assert!(
-                    String::from_utf8_lossy(&out.stderr).contains("strict Linux confinement"),
-                    "{}",
-                    String::from_utf8_lossy(&out.stderr)
-                );
-            } else {
-                assert!(
-                    out.status.success(),
-                    "{}",
-                    String::from_utf8_lossy(&out.stderr)
-                );
-                assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "\"GUEST_RAN\"");
+                }
             }
         }
     }

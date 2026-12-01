@@ -449,7 +449,15 @@ call sugarbun_eval or sugarbun_run_export, which run in-process"
             w.kill(msg.clone());
             return Err(Error::Sandbox(msg));
         }
-        Ok(w)
+        match w.frames.recv_timeout(LOAD_TIMEOUT) {
+            Ok(Event::Frame(WorkerMsg::Ready {}, body)) if body.is_empty() => Ok(w),
+            _ => {
+                w.kill("worker did not complete confinement startup".into());
+                Err(Error::Sandbox(w.death_reason(
+                    "worker did not complete confinement startup",
+                )))
+            }
+        }
     }
 
     /// The worker's process id (also its process group).
