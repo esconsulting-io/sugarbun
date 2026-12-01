@@ -32,6 +32,18 @@ class DocumentationGateTests(unittest.TestCase):
             with self.assertRaisesRegex(AssertionError, 'missing docs/no-such-file.md'):
                 check.static_checks(links_only=True)
 
+    def test_nested_wheel_docs_are_not_excluded_by_install_path(self):
+        check = module('check-docs.py')
+        with tempfile.TemporaryDirectory() as directory:
+            check.ROOT = Path(directory)/'.venv/lib/sugarbun/_distribution/_docs'
+            check.ROOT.mkdir(parents=True)
+            for name in ('README.md','CONTRIBUTING.md','SECURITY.md','CHANGELOG.md'):
+                (check.ROOT/name).write_text('# Document\n')
+            (check.ROOT/'docs').mkdir()
+            (check.ROOT/'docs/guide.md').write_text('[missing](absent.md)\n')
+            with self.assertRaisesRegex(AssertionError, 'missing absent.md'):
+                check.static_checks(links_only=True)
+
     def test_missing_canonical_snippet_has_a_diagnostic(self):
         check = module('check-docs.py')
         with tempfile.TemporaryDirectory() as directory:

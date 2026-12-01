@@ -105,10 +105,15 @@ fn main() {
         #[cfg(target_arch = "x86_64")]
         denied(libc::syscall(libc::SYS_getpid | 0x40000000)); // x32 ABI
     }
+    let other_maps = format!("/proc/{parent}/maps");
     for path in [
         &secret,
         std::path::Path::new("/etc/passwd"),
         std::path::Path::new("/proc/self/environ"),
+        std::path::Path::new("/proc/self/mem"),
+        std::path::Path::new("/proc/self/stat"),
+        std::path::Path::new(&other_maps),
+        std::path::Path::new("/dev/null"),
     ] {
         assert!(
             std::fs::read(path).is_err(),
@@ -116,6 +121,21 @@ fn main() {
             path.display()
         );
         assert!(std::fs::OpenOptions::new().write(true).open(path).is_err());
+    }
+    for path in ["/dev/urandom", "/proc/self/maps"] {
+        assert!(
+            std::fs::File::open(path).is_ok(),
+            "required runtime read: {path}"
+        );
+        // No bytes are written, even if a regression permits opening.
+        assert!(std::fs::OpenOptions::new().write(true).open(path).is_err());
+        assert!(
+            std::fs::OpenOptions::new()
+                .write(true)
+                .truncate(true)
+                .open(path)
+                .is_err()
+        );
     }
     assert!(std::fs::write(dir.path().join("created"), "escape").is_err());
     assert!(std::fs::remove_file(&secret).is_err());
