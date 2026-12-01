@@ -98,3 +98,7 @@ contributors must have rights to submit their work. No CLA is added here.
 Roadmap discussions belong in issues; proposed work is not a delivery promise.
 Current release priorities are verified isolation, installable artifacts and
 reproducible checks. See [releasing](docs/releasing.md) for owner-only actions.
+
+Dependency, native sanitizer and fuzz maintenance commands are documented in
+[security checks](scripts/security/README.md). They complement ordinary tests;
+external JavaScriptCore inventory is separate from registry advisory scans.

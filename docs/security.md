@@ -87,13 +87,18 @@ grant is removed. Do not use grant revocation as secret erasure.
 `readText` and `readBytes` are synchronous guest APIs backed by parent-mediated
 regular-file reads. Paths must stay under explicit granted prefixes. Symlink
 escapes, special files/devices/FIFOs and proc/sys/debug/trace/security filesystem
-reads are refused even with grants. Reads use the body cap (default 1 MiB).
+reads are refused even with grants. Linux accepts ext, tmpfs, ramfs, overlay,
+XFS, Btrfs, ZFS, F2FS, EROFS and SquashFS; macOS accepts APFS, HFS and tmpfs.
+Network/FUSE and unrecognized filesystems are rejected. On macOS, opening
+precedes the file-type check, so granted directories must not be writable by
+untrusted actors able to create device nodes. Reads use the body cap (default 1 MiB).
 There is no write, delete or directory listing API.
 
 At most eight file-read tasks are admitted process-wide, with no unbounded
 queue. A blocked filesystem read can retain its slot until the OS returns;
-the caller can time out, and saturation fails closed. This is a host resource
-limit, not a claim that a network filesystem can always be interrupted.
+the caller can time out, and saturation fails closed. Even a rejected remote
+path may stall during path resolution before filesystem validation. This is a
+host admission bound, not a claim that arbitrary kernel I/O can be interrupted.
 
 Preparation reads installed JS/TS/JSON sources beneath a project root. The
 root is the nearest package.json ancestor below home/root, or the entry's

@@ -12,8 +12,8 @@ metadata. The same grants apply to source files and `.sugar` files.
 | `--allow-private-net` | disable private-address restriction for granted hosts | lab/testing use; includes metadata services |
 | `--ca-cert=/path/ca.pem` | add a trusted CA to Mozilla roots | does not grant any network destination |
 
-Repeat grants or use comma-separated values. Bare grants are errors. File paths
-and environment names are exact; network redirects are checked again. Only
+Repeat grants or use comma-separated values. Bare grants are errors. File reads require a supported local filesystem; network/FUSE mounts are rejected
+even when the path is granted. File paths and environment names are exact; network redirects are checked again. Only
 HTTPS is supported. HTTP URLs fail. Fetch request/response bodies default to
 1 MiB each; responses are buffered before they reach guest code.
 
