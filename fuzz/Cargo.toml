@@ -1,0 +1,45 @@
+[package]
+name = "sugarbun-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+sugarbun = { path = "../crates/sugarbun" }
+url = "2.5.9"
+
+# Deliberately separate: fuzz instrumentation must not affect release builds.
+[workspace]
+members = ["."]
+
+[[bin]]
+name = "artifact"
+path = "fuzz_targets/artifact.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "protocol"
+path = "fuzz_targets/protocol.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "toolkit"
+path = "fuzz_targets/toolkit.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "permissions"
+path = "fuzz_targets/permissions.rs"
+test = false
+doc = false
+bench = false
