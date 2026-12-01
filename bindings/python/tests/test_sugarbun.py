@@ -104,9 +104,11 @@ def test_missing_cli(tool, monkeypatch):
 def test_no_cgroup_falls_back_to_the_watchdog(tool, monkeypatch):
     p = tool("t.js", "export default () => 1")
     hog = tool("hog.js", "export default () => { const k = []; for (;;) k.push(new Array(1 << 16).fill(7)); }")
-    assert sugarbun.info()["memory_limit"] == "cgroup"
-    monkeypatch.delenv("SUGARBUN_CGROUP")
-    assert sugarbun.info() == {"sugarbun": sugarbun.__version__, "memory_limit": "watchdog", "cgroup": None}
+    if sys.platform == "linux" and os.environ.get("SUGARBUN_CGROUP"):
+        assert sugarbun.info()["memory_limit"] == "cgroup"
+    monkeypatch.delenv("SUGARBUN_CGROUP", raising=False)
+    info = sugarbun.info()
+    assert info["memory_limit"] == "watchdog" and info["cgroup"] is None
     assert sugarbun.run(p).value == 1
     with pytest.raises(sugarbun.LimitError):
         sugarbun.run(hog, memory_mb=64, timeout_s=20)
@@ -133,6 +135,7 @@ def test_gil_is_released_during_run(tool):
 
 
 def test_keyboard_interrupt_kills_the_run(tool, tmp_path):
+    before = _workers()
     p = tool("t.js", "export default () => { for (;;) {} }")
     script = tmp_path / "interrupt.py"
     script.write_text(textwrap.dedent(f"""
@@ -149,14 +152,23 @@ def test_keyboard_interrupt_kills_the_run(tool, tmp_path):
     out, _ = proc.communicate(timeout=10)
     assert "interrupted" in out
     time.sleep(0.2)
-    leftover = subprocess.run(["pgrep", "-f", "sugarbun --worker"], capture_output=True, text=True).stdout.split()
-    mine = [pid for pid in leftover if os.path.exists(f"/proc/{pid}") and open(f"/proc/{pid}/cmdline").read().startswith(os.environ["SUGARBUN_CLI"])]
-    assert not mine, f"worker survived the cancel: {mine}"
+    assert not (_workers() - before), "worker survived the cancel"
 
 
 def _workers():
-    out = subprocess.run(["pgrep", "-f", "sugarbun --worker"], capture_output=True, text=True).stdout
-    return set(out.split())
+    # Match this installation only: other contributors/tests may use a different
+    # sugarbun binary on the same machine. ps works on Linux and macOS.
+    executable = os.path.realpath(sugarbun._cli(None))
+    out = subprocess.run(["ps", "-axo", "pid=,command="], capture_output=True,
+                         text=True, check=True).stdout
+    workers = set()
+    for line in out.splitlines():
+        fields = line.strip().split(None, 1)
+        if len(fields) == 2:
+            command, marker, _ = fields[1].partition(" --worker")
+            if marker and os.path.realpath(command) == executable:
+                workers.add(fields[0])
+    return workers
 
 
 @pytest.fixture(scope="module")
@@ -331,9 +343,12 @@ def test_stderr_flood_keeps_python_memory_bounded(tmp_path, mode):
             print(len(e.stderr), resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)
     """))
     out = subprocess.run([sys.executable, str(script)], capture_output=True, text=True, timeout=60)
-    stderr_len, maxrss_kib = map(int, out.stdout.split())
+    assert out.returncode == 0, out.stderr
+    stderr_len, maxrss = map(int, out.stdout.split())
+    # getrusage reports bytes on Darwin and KiB on Linux.
+    maxrss_bytes = maxrss if sys.platform == "darwin" else maxrss * 1024
     assert stderr_len <= _CAP + sugarbun._sugarbun.SLACK
-    assert maxrss_kib < 300 * 1024, f"Python peaked at {maxrss_kib // 1024} MiB"
+    assert maxrss_bytes < 300 * 1024 * 1024, f"Python peaked at {maxrss_bytes // (1024 * 1024)} MiB"
 
 
 def test_bundle_never_runs_npm(tool, tmp_path):
