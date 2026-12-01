@@ -1,10 +1,8 @@
 # SugarBun
 
 <picture>
-  <source media="(max-width: 600px) and (prefers-color-scheme: dark)" srcset="docs/assets/brand/hero-mobile-dark.png">
-  <source media="(max-width: 600px)" srcset="docs/assets/brand/hero-mobile-light.png">
-  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/brand/hero-dark.png">
-  <img src="docs/assets/brand/hero-light.png" alt="SugarBun by ES Consulting. A function in. JSON out. Run JavaScript and TypeScript with explicit access grants." width="1200">
+  <source media="(max-width: 600px)" srcset="docs/assets/brand/hero-mobile-dark.png">
+  <img src="docs/assets/brand/hero-dark.png" alt="SugarBun by ES Consulting. A function in. JSON out. Run JavaScript and TypeScript with explicit access grants." width="1200">
 </picture>
 
 Run a JavaScript or TypeScript function and get JSON back. SugarBun is a Rust
