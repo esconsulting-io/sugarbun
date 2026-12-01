@@ -127,7 +127,10 @@ impl Drop for ActiveHelper {
     }
 }
 
-pub(crate) fn request(request: Request, report: &mut dyn FnMut(&Diagnostic)) -> Result<Output> {
+pub(crate) fn request(
+    request: impl FnOnce() -> Result<Request>,
+    report: &mut dyn FnMut(&Diagnostic),
+) -> Result<Output> {
     ACTIVE
         .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
             (n < 2).then_some(n + 1)
@@ -139,7 +142,7 @@ pub(crate) fn request(request: Request, report: &mut dyn FnMut(&Diagnostic)) -> 
         })?;
     let _permit = Permit;
     let mut source_dir = None;
-    let request = match request {
+    let request = match request()? {
         Request::Source {
             source,
             name,
@@ -155,8 +158,7 @@ pub(crate) fn request(request: Request, report: &mut dyn FnMut(&Diagnostic)) -> 
         other => other,
     };
     let _source_dir = source_dir;
-    let input = serde_json::to_vec(&request).map_err(|e| Error::Sandbox(e.to_string()))?;
-    budget::check_size(input.len(), MAX_WIRE_BYTES)?;
+    let input = budget::encode(&request, MAX_WIRE_BYTES)?;
     let exe = EXECUTABLE
         .with(|slot| slot.borrow().clone())
         .or_else(|| std::env::var_os("SUGARBUN_CLI").map(PathBuf::from))
@@ -338,4 +340,24 @@ pub fn helper_main() -> ! {
     };
     let ok = serde_json::to_writer(std::io::stdout(), &response).is_ok();
     std::process::exit(if ok { 0 } else { 5 });
+}
+
+#[cfg(test)]
+mod admission_tests {
+    use super::*;
+    #[test]
+    fn saturated_admission_does_not_build_or_clone_the_request() {
+        // Other library tests use in-process parsing under cfg(test); this
+        // test alone exercises the process admission counter.
+        ACTIVE.store(2, Ordering::SeqCst);
+        let result = request(|| panic!("request allocated before admission"), &mut |_| {});
+        ACTIVE.store(0, Ordering::SeqCst);
+        assert!(
+            result
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("capacity exhausted")
+        );
+    }
 }
