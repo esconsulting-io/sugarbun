@@ -2,6 +2,7 @@
 
 import asyncio
 import os
+import subprocess
 import textwrap
 import threading
 import time
@@ -43,11 +44,11 @@ KIT = textwrap.dedent("""
 
 
 def alive(pid):
-    try:
-        with open(f"/proc/{pid}/stat") as f:
-            return f.read().rsplit(")", 1)[1].split()[0] != "Z"
-    except FileNotFoundError:
-        return False
+    # ps is available on both supported platforms; /proc exists only on Linux.
+    result = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)],
+                            capture_output=True, text=True, check=False)
+    state = result.stdout.strip()
+    return result.returncode == 0 and bool(state) and not state.startswith("Z")
 
 
 def gone_within(pid, seconds):

@@ -80,7 +80,7 @@ impl JsStr {
         let utf16: Vec<u16> = s.encode_utf16().collect();
         JsStr(unsafe { sys::JSStringCreateWithCharacters(utf16.as_ptr(), utf16.len()) })
     }
-    fn to_string(&self) -> String {
+    fn to_utf8_lossy(&self) -> String {
         unsafe {
             let len = sys::JSStringGetLength(self.0);
             if len == 0 {
@@ -106,7 +106,7 @@ fn value_to_string(ctx: sys::JSContextRef, v: sys::JSValueRef) -> String {
     if s.is_null() {
         return String::new();
     }
-    JsStr(s).to_string()
+    JsStr(s).to_utf8_lossy()
 }
 
 fn get_prop(ctx: sys::JSContextRef, obj: sys::JSValueRef, name: &str) -> sys::JSValueRef {
@@ -411,7 +411,7 @@ pub fn to_json(v: &RawValue) -> Option<String> {
         }
         return None;
     }
-    Some(JsStr(s).to_string())
+    Some(JsStr(s).to_utf8_lossy())
 }
 
 pub fn uint8_bytes(v: &RawValue) -> Option<Vec<u8>> {
