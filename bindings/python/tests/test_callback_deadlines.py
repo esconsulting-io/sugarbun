@@ -183,6 +183,19 @@ def test_sync_kill_releases_concurrent_reader_and_closes_pipes():
                    (worker._proc.stdin, worker._proc.stdout, worker._proc.stderr))
 
 
+def test_sync_worker_finalizer_during_interpreter_shutdown():
+    import subprocess
+    import sys
+
+    result = subprocess.run(
+        [sys.executable, '-W', 'always', '-c',
+         'import sugarbun; worker = sugarbun.Worker.spawn()'],
+        capture_output=True, text=True, timeout=10,
+    )
+    assert result.returncode == 0, result.stderr
+    assert not result.stderr
+
+
 @pytest.mark.parametrize('suppress_cancellation', [False, True])
 def test_async_permits_follow_actual_task_completion(monkeypatch, suppress_cancellation):
     """Control task ordering without replacing the real scheduler lifecycle."""
