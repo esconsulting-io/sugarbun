@@ -34,6 +34,9 @@ profile sugarbun-ci-installed "$RUNNER_TEMP/**/sugarbun" flags=(unconfined) {
 profile sugarbun-ci-native "$GITHUB_WORKSPACE/target/**/native_confinement*" flags=(unconfined) {
   userns,
 }
+profile sugarbun-ci-container flags=(unconfined) {
+  userns,
+}
 POLICY
 sudo apparmor_parser -r "$policy"
 echo 'Scoped userns profiles loaded; strict native tests must still prove the kernel boundary.'

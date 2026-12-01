@@ -224,11 +224,9 @@ jobs:
 
   smoke:
     name: Smoke ${{ matrix.arch }} on ${{ matrix.os }}
+    timeout-minutes: 15
     needs: [plan, linux]
     runs-on: ${{ matrix.runner }}
-    container:
-      image: ${{ matrix.container }}
-      options: ${{ matrix.container != '' && '--security-opt seccomp=unconfined --security-opt apparmor=unconfined' || '' }}
     strategy:
       fail-fast: false
       matrix:
@@ -241,61 +239,38 @@ jobs:
       VERSION: ${{ needs.plan.outputs.version }}
       TARGET: ${{ matrix.arch }}-unknown-linux-gnu
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          sparse-checkout: scripts
+          persist-credentials: false
+
       - name: Install the runtime library only (no -dev package, no Rust)
+        if: matrix.container == ''
         run: |
           sudo=""; [[ "$(id -u)" == 0 ]] || sudo=sudo
           $sudo apt-get update
           $sudo apt-get install -y --no-install-recommends libjavascriptcoregtk-6.0-1 python3 python3-venv
         shell: bash
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: linux-${{ matrix.arch }}
           path: dist
-      - name: Verify checksums
-        working-directory: dist
-        shell: bash
-        run: sha256sum -c ./*.sha256
-      - name: Prepare strict Linux namespace support
+      - name: Prepare scoped Linux user namespaces
         run: scripts/setup-ci-userns.sh
-      - name: CLI from the tarball
-        shell: bash
-        run: |
-          mkdir -p "$RUNNER_TEMP/cli" "$RUNNER_TEMP/tool"
-          tar -C "$RUNNER_TEMP/cli" -xzf "dist/sugarbun-$VERSION-$TARGET.tar.gz"
-          cli="$RUNNER_TEMP/cli/sugarbun-$VERSION-$TARGET/sugarbun"
-          printf 'export default function () {\n  return "hello from sugarbun";\n}\n' > "$RUNNER_TEMP/tool/hello.ts"
-          "$cli" --version
-          "$cli" info
-          out=$("$cli" run "$RUNNER_TEMP/tool/hello.ts")
-          echo "run (no cgroup): $out"
-          [[ "$out" == '"hello from sugarbun"' ]]
-          echo "CLI=$cli" >> "$GITHUB_ENV"
-      - name: CLI in a delegated cgroup
+      - name: Ubuntu CLI, delegated cgroup and installed wheel
         if: matrix.container == ''
+        run: scripts/smoke-linux-artifacts.sh --cgroup
+      - name: Debian CLI and installed wheel with runtime dependencies only
+        if: matrix.container != ''
         run: |
-          scripts/setup-cgroup.sh -- "$CLI" info | tee "$RUNNER_TEMP/info.json"
-          grep -q '"memory_limit":"cgroup"' "$RUNNER_TEMP/info.json"
-          out=$(scripts/setup-cgroup.sh -- "$CLI" run "$RUNNER_TEMP/tool/hello.ts")
-          echo "run (cgroup): $out"
-          [[ "$out" == '"hello from sugarbun"' ]]
-      - name: Wheel installs and runs hello world
-        shell: bash
-        run: |
-          python3 -m venv "$RUNNER_TEMP/wheel-venv"
-          "$RUNNER_TEMP/wheel-venv/bin/pip" install dist/*.whl
-          cd "$RUNNER_TEMP/tool"
-          "$RUNNER_TEMP/wheel-venv/bin/python" - <<'EOF'
-          import pathlib, sugarbun
-          bundled = pathlib.Path(sugarbun.__file__).with_name("_bin") / "sugarbun"
-          assert bundled.is_file(), bundled
-          print("info:", sugarbun.info())
-          result = sugarbun.run("hello.ts")
-          print("run:", result.value)
-          assert result.value == "hello from sugarbun", result
-          EOF
+          docker run --rm \
+            --security-opt seccomp=unconfined \
+            --security-opt apparmor=sugarbun-ci-container \
+            -e VERSION -e TARGET -e RUNNER_TEMP=/tmp/sugarbun-smoke \
+            -v "$PWD:/src:ro" -w /src debian:trixie bash -euo pipefail -c '
+              apt-get update
+              apt-get install -y --no-install-recommends ca-certificates libjavascriptcoregtk-6.0-1 python3 python3-venv
+              scripts/smoke-linux-artifacts.sh
+            '
 
   macos:
     name: macOS CLI (aarch64 + x86_64)
