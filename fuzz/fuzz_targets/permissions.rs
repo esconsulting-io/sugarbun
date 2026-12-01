@@ -17,7 +17,9 @@ fuzz_target!(|data: &str| {
             );
             let port = url.port_or_known_default().unwrap_or(443);
             let mut exact = Grants::default();
-            if exact.add_net_host(&format!("{host}:{port}")).is_ok() {
+            // Fetch accepts HTTPS only. Non-special URL schemes have opaque
+            // host rules, unlike the IDNA/DNS normalization of net grants.
+            if url.scheme() == "https" && exact.add_net_host(&format!("{host}:{port}")).is_ok() {
                 assert!(exact.net_allowed(&host, port));
                 assert!(!exact.net_allowed(&host, port.wrapping_add(1)));
             }
