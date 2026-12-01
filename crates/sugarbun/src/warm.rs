@@ -449,7 +449,19 @@ call sugarbun_eval or sugarbun_run_export, which run in-process"
             w.kill(msg.clone());
             return Err(Error::Sandbox(msg));
         }
-        Ok(w)
+        match w.frames.recv_timeout(LOAD_TIMEOUT) {
+            Ok(Event::Frame(WorkerMsg::Ready {}, body)) if body.is_empty() => Ok(w),
+            Ok(Event::Frame(WorkerMsg::StartupFailed { message }, _)) => {
+                w.kill(message.clone());
+                Err(Error::Sandbox(message))
+            }
+            _ => {
+                w.kill("worker did not complete confinement startup".into());
+                Err(Error::Sandbox(w.death_reason(
+                    "worker did not complete confinement startup",
+                )))
+            }
+        }
     }
 
     /// The worker's process id (also its process group).
@@ -489,7 +501,10 @@ call sugarbun_eval or sugarbun_run_export, which run in-process"
     /// Bind the worker to a bundle (toolkit or default-export module), with
     /// the grants every call gets unless it overrides them. Nothing in the
     /// bundle grants anything. Loading the bundle it is already bound to again
-    /// only replaces the grants; any other bundle is refused.
+    /// only replaces the grants; any other bundle is refused. Replacement
+    /// affects new broker admissions, not reads already authorized by an earlier
+    /// call or bytes the worker already holds. Even after a forged early result,
+    /// a native-compromised worker may receive such an in-flight read's reply.
     pub fn load(&mut self, artifact: &BundleArtifact, grants: &Grants) -> Result<()> {
         if let Some(e) = self.gone() {
             return Err(e);
@@ -693,6 +708,18 @@ call sugarbun_eval or sugarbun_run_export, which run in-process"
         let outcome = loop {
             let left = deadline.saturating_duration_since(Instant::now());
             match self.frames.recv_timeout(left) {
+                Ok(Event::Frame(WorkerMsg::Read { id, path }, _)) => {
+                    if !crate::supervisor::serve_read(
+                        self.writer.clone(),
+                        id,
+                        path,
+                        prefixes.clone(),
+                        max_body,
+                        deadline,
+                    ) {
+                        break Err("file read capacity exhausted".to_string());
+                    }
+                }
                 Ok(Event::Frame(WorkerMsg::HostCall { id, name }, body)) => {
                     if !host_calls.insert(id) {
                         break Err("it reused a live host call id".to_string());

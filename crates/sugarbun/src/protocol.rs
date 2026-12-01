@@ -84,6 +84,12 @@ pub struct Init {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "t", rename_all = "lowercase")]
 pub enum WorkerMsg {
+    /// Warm startup completed, including the selected kernel policy.
+    Ready {},
+    /// Startup failed before a guest context was created.
+    StartupFailed { message: String },
+    /// Bounded parent-mediated file read; grants are checked by the parent.
+    Read { id: u32, path: String },
     /// The guest aborted this request (`AbortSignal`). The parent stops the
     /// HTTP call and sends no answer for it.
     Abort { id: u32 },
@@ -122,6 +128,10 @@ pub enum CallStatus {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "t", rename_all = "lowercase")]
 pub enum ParentMsg {
+    ReadResult {
+        id: u32,
+        error: Option<(String, String)>,
+    },
     Response {
         id: u32,
         status: u16,

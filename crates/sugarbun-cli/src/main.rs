@@ -95,7 +95,9 @@ fn main() -> ExitCode {
     if argv.first().map(String::as_str) == Some("--worker") {
         sugarbun::worker::main();
     }
-    handle_signals();
+    if argv.first().map(String::as_str) != Some("--confinement-probe") {
+        handle_signals();
+    }
     let result = real_main(argv);
     let sig = CANCELLED.load(Ordering::SeqCst);
     if sig != 0 {
@@ -464,11 +466,16 @@ fn real_main(argv: Vec<String>) -> Result<ExitCode, Error> {
             }
             Ok(ExitCode::SUCCESS)
         }
+        "--confinement-probe" => {
+            let report = sugarbun::confinement::install().map_err(Error::Sandbox)?;
+            print_result(&format!("{}\n", serde_json::to_string(&report).unwrap()))
+        }
         "info" => {
             let mode = sugarbun::supervisor::memory_limit();
             let info = serde_json::json!({
                 "sugarbun": sugarbun::VERSION,
                 "memory_limit": mode.as_str(),
+                "confinement": sugarbun::confinement::probe(&std::env::current_exe()?),
                 "cgroup": std::env::var(sugarbun::supervisor::CGROUP_ENV).ok(),
             });
             print_result(&format!("{info}\n"))
