@@ -23,6 +23,13 @@ use crate::{Error, Result};
 
 pub use inspect::{inspect_source, inspect_source_with};
 
+/// Instrumentation-only entry point. The caller must bound hostile input and
+/// enforce memory/time limits. Ordinary builds do not expose this API.
+#[cfg(fuzzing)]
+pub fn inspect_source_for_fuzzing(source: &str, filename: &str) -> Inspection {
+    inspect_source(source, filename)
+}
+
 /// One exported function, as `sugarbun inspect` reports it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ToolPreview {
