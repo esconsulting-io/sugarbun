@@ -117,7 +117,7 @@ jobs:
           SUGARBUN_ANDROID_INTERNAL: '1'
         run: |
           rustup target add aarch64-linux-android x86_64-linux-android
-          scripts/build-android.sh
+          env -u ANDROID_NDK_HOME scripts/build-android.sh
 
   required:
     name: Candidate validated
