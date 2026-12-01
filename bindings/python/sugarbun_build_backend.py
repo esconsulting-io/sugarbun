@@ -1,6 +1,8 @@
 """PEP 517 backend: every wheel includes the real CLI, including sdist builds."""
 from email.message import EmailMessage
 import importlib.util
+import json
+import struct
 import os
 from pathlib import Path
 import shutil
@@ -9,6 +11,7 @@ import tarfile
 import tempfile
 
 import maturin
+import tomli_w
 from packaging.version import Version
 
 HERE = Path(__file__).resolve().parent
@@ -28,14 +31,35 @@ def _prepare():
             raise RuntimeError('Published macOS wheels require deployment target 15.0 or newer')
     env = os.environ.copy()
     env.setdefault('CARGO_BUILD_JOBS', '2')
-    subprocess.run(['cargo', 'build', '--locked', '--release', '-p', 'sugarbun-cli'], cwd=ROOT, env=env, check=True)
-    cargo_target = Path(env.get('CARGO_TARGET_DIR', ROOT / 'target'))
-    if not cargo_target.is_absolute():
-        cargo_target = ROOT / cargo_target
-    binary = cargo_target / (target if env.get('CARGO_BUILD_TARGET') else '') / 'release/sugarbun'
     package = HERE / 'python/sugarbun'
-    (package / '_bin').mkdir(exist_ok=True)
-    shutil.copy2(binary, package / '_bin/sugarbun')
+    bin_dir = package / '_bin'
+    shutil.rmtree(bin_dir, ignore_errors=True)
+    build = subprocess.run(['cargo', 'build', '--locked', '--release', '-p', 'sugarbun-cli',
+                            '--message-format=json-render-diagnostics'],
+                           cwd=ROOT, env=env, check=True, stdout=subprocess.PIPE, text=True)
+    artifacts = [json.loads(line) for line in build.stdout.splitlines() if line.startswith('{')]
+    executables = [Path(item['executable']) for item in artifacts
+                   if item.get('reason') == 'compiler-artifact' and item.get('executable')
+                   and item['target']['name'] == 'sugarbun' and 'bin' in item['target']['kind']]
+    if len(executables) != 1 or not executables[0].is_file():
+        raise RuntimeError('Cargo did not report exactly one built sugarbun executable')
+    binary = executables[0]
+    # Cargo config may specify a target even without CARGO_BUILD_TARGET.
+    # Validate the actual executable header before bundling it into a native wheel.
+    with binary.open('rb') as stream:
+        header = stream.read(64)
+    if header.startswith(b'\x7fELF'):
+        machine = struct.unpack('<H' if header[5] == 1 else '>H', header[18:20])[0]
+        expected = 183 if host.startswith('aarch64-') else 62 if host.startswith('x86_64-') else None
+    elif header[:4] == b'\xcf\xfa\xed\xfe':
+        machine = struct.unpack('<I', header[4:8])[0]
+        expected = 0x100000c if host.startswith('aarch64-') else 0x1000007 if host.startswith('x86_64-') else None
+    else:
+        raise RuntimeError('Unsupported executable format for the native wheel')
+    if expected is None or machine != expected:
+        raise RuntimeError('Cargo built a non-native CLI; remove the cross target from Cargo config')
+    bin_dir.mkdir(parents=True)
+    shutil.copy2(binary, bin_dir / 'sugarbun')
     spec = importlib.util.spec_from_file_location('distribution', ROOT / 'scripts/distribution.py')
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
@@ -48,14 +72,9 @@ def build_wheel(wheel_directory, config_settings=None, metadata_directory=None):
         raise RuntimeError('Custom maturin arguments are unsupported: CLI and extension must share the native build contract')
     _prepare()
     # Linux has an external JSC dependency; never make a manylinux claim.
-    linux = os.uname().sysname == 'Linux'
-    if linux:
-        os.environ['MATURIN_PEP517_ARGS'] = '--compatibility linux'
-    try:
-        return maturin.build_wheel(wheel_directory, settings, metadata_directory)
-    finally:
-        if linux:
-            os.environ.pop('MATURIN_PEP517_ARGS', None)
+    if os.uname().sysname == 'Linux':
+        settings['maturin.build-args'] = ['--compatibility', 'linux']
+    return maturin.build_wheel(wheel_directory, settings, metadata_directory)
 
 
 def build_sdist(sdist_directory, config_settings=None):
@@ -76,12 +95,16 @@ def build_sdist(sdist_directory, config_settings=None):
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
         module.copy_sources(stage)
-        config = (HERE / 'pyproject.toml').read_text().replace('backend-path = ["."]', 'backend-path = ["bindings/python"]')
-        config = config.replace('readme = "README.md"', 'readme = "bindings/python/README.md"')
-        config = config.replace('python-source = "python"', 'python-source = "bindings/python/python"')
-        config = config.replace('manifest-path = "Cargo.toml"', 'manifest-path = "bindings/python/Cargo.toml"')
-        config = config.replace('path = "python/', 'path = "bindings/python/python/')
-        (stage / 'pyproject.toml').write_text(config)
+        config = tomllib.loads((HERE / 'pyproject.toml').read_text())
+        config['build-system']['backend-path'] = ['bindings/python']
+        config['project']['readme'] = 'bindings/python/README.md'
+        native = config['tool']['maturin']
+        for key in ('python-source', 'manifest-path'):
+            native[key] = 'bindings/python/' + native[key]
+        for entry in native.get('include', []):
+            entry['path'] = 'bindings/python/' + entry['path']
+        native['exclude'] = ['bindings/python/' + path for path in native.get('exclude', [])]
+        (stage / 'pyproject.toml').write_text(tomli_w.dumps(config))
         metadata = EmailMessage()
         for key, value in [('Metadata-Version', '2.4'), ('Name', project['name']),
                            ('Version', version), ('Summary', project['description']),

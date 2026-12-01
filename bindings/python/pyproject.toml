@@ -1,5 +1,5 @@
 [build-system]
-requires = ["maturin==1.15.0", "packaging>=24", "tomli>=2; python_version < '3.11'"]
+requires = ["maturin==1.15.0", "packaging>=24", "tomli-w>=1,<2", "tomli>=2; python_version < '3.11'"]
 build-backend = "sugarbun_build_backend"
 backend-path = ["."]
 

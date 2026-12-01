@@ -5,6 +5,8 @@ import sys
 
 
 def main():
+    if os.name != 'posix':
+        raise SystemExit('sugarbun CLI supports Linux and macOS only')
     # Do not search PATH here: it contains this console script and would recurse.
     executable = Path(__file__).with_name('_bin') / 'sugarbun'
     if not executable.is_file():

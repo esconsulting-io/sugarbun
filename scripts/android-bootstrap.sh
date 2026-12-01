@@ -21,6 +21,27 @@ if digest.hexdigest() != sys.argv[2]:
 PY
 }
 
+# An interrupted download never poisons the reusable cache path.
+download_verified() {
+  local url="$1" destination="$2" digest="$3"
+  if [[ -f "$destination" ]]; then
+    if verify_sha256 "$destination" "$digest"; then return 0; fi
+    log "discarding invalid cached download $destination"
+    rm -f "$destination"
+  fi
+  local partial
+  partial="$(mktemp "$destination.part.XXXXXX")"
+  if ! curl -fL --retry 3 -o "$partial" "$url"; then
+    rm -f "$partial"
+    return 1
+  fi
+  if ! verify_sha256 "$partial" "$digest"; then
+    rm -f "$partial"
+    return 1
+  fi
+  mv "$partial" "$destination"
+}
+
 resolve_ndk() {
   local cache="${SUGARBUN_ANDROID_CACHE:-$HOME/android-ndk}"
   local candidate="${SUGARBUN_ANDROID_NDK:-${ANDROID_NDK_HOME:-$cache/android-ndk-${NDK_VERSION}}}"
@@ -32,8 +53,7 @@ resolve_ndk() {
     log "downloading Android NDK $NDK_VERSION"
     mkdir -p "$cache"
     local zip="$cache/android-ndk-${NDK_VERSION}-linux.zip"
-    curl -fL --retry 3 -o "$zip" "$NDK_URL"
-    verify_sha256 "$zip" "$NDK_SHA256" || return 1
+    download_verified "$NDK_URL" "$zip" "$NDK_SHA256" || return 1
     unzip -q -o "$zip" -d "$cache"
     rm -f "$zip"
   fi

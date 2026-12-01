@@ -107,7 +107,7 @@ def stage(destination, target, packages, binary=None):
             missing.append(ident)
         copied = []
         for path in files:
-            relative = path.relative_to(source) if path.is_relative_to(source) else (Path(path.name) if package['source'] else Path('LICENSE'))
+            relative = path.relative_to(source) if path.is_relative_to(source) else (Path('supplements') / path.relative_to(ROOT / 'licenses') if package['source'] else Path('LICENSE'))
             dest = licenses / ident / relative
             dest.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(path, dest)
@@ -137,7 +137,7 @@ def stage(destination, target, packages, binary=None):
                        'hashes': [{'alg': 'SHA-256', 'content': hashlib.sha256((ROOT / 'crates/sugarbun/src/worker/web-streams-polyfill.js').read_bytes()).hexdigest()}]})
     notices += ['web-streams-polyfill 4.3.0: MIT', 'Text: licenses/web-streams-polyfill-LICENSE', '']
     engine = {'type': 'library', 'bom-ref': 'external:javascriptcore', 'name': 'JavaScriptCore',
-              'scope': 'excluded', 'properties': [{'name': 'sugarbun:provision', 'value': 'OS-managed external runtime; not bundled'}]}
+              'scope': 'required', 'properties': [{'name': 'sugarbun:provision', 'value': 'OS-managed external runtime; not bundled'}]}
     if 'linux' in target and 'android' not in target:
         engine['version'] = output('pkg-config', '--modversion', 'javascriptcoregtk-6.0')
         engine['properties'].append({'name': 'sugarbun:soname', 'value': 'libjavascriptcoregtk-6.0.so.1'})
@@ -154,7 +154,8 @@ def stage(destination, target, packages, binary=None):
     components.append(engine)
     version = next(p['version'] for p in metadata['packages'] if p['name'] == 'sugarbun')
     root = {'type': 'application', 'bom-ref': 'sugarbun-distribution', 'name': 'sugarbun', 'version': version,
-            'properties': [{'name': 'sugarbun:target', 'value': target}]}
+            'properties': [{'name': 'sugarbun:target', 'value': target}],
+            'licenses': [{'expression': 'MIT'}]}
     if binary:
         root['hashes'] = [{'alg': 'SHA-256', 'content': hashlib.sha256(Path(binary).read_bytes()).hexdigest()}]
     (destination / 'THIRD-PARTY-NOTICES.txt').write_text('\n'.join(notices))

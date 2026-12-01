@@ -38,9 +38,9 @@ crates/sugarbun-cli/tests/fixtures/ai-sdk/node_modules/
 .package-lock.json
 
 # Local distributions and secret files
-dist/
-.wheels/
-*.whl
+/dist/
+/.wheels/
+/*.whl
 bindings/python/python/sugarbun/_distribution/
 .env
 .env.*

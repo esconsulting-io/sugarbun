@@ -17,6 +17,14 @@ if [[ "${SUGARBUN_ANDROID_INTERNAL:-}" != 1 || ! -f "$STAGE_IN/INTERNAL-ONLY" ]]
   echo 'Android public redistribution is blocked: exact source/license and security maintenance review required (scripts/android-engine.json)' >&2
   exit 2
 fi
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+python3 - "$STAGE_IN/engine-provenance.json" "$ROOT/scripts/android-engine.json" <<'PYTHON'
+import json, sys
+with open(sys.argv[1]) as staged, open(sys.argv[2]) as pinned:
+    evidence, expected = json.load(staged), json.load(pinned)
+if evidence != expected or evidence.get('public_redistribution') is not False:
+    raise SystemExit('Android stage does not match the pinned internal-only provenance')
+PYTHON
 NAME="sugarbun-internal-$VERSION-$TARGET"
 
 STAGE="$(mktemp -d)"

@@ -88,12 +88,9 @@ export PATH="$PRE/bin:$PATH"
 BUILD_DIR="${CARGO_TARGET_DIR:-$ROOT/target}"
 JSC_DIR="$BUILD_DIR/jsc-android"
 AAR="$JSC_DIR/jsc-android-${JSC_VERSION}.aar"
-if [[ ! -f "$AAR" ]]; then
-  log "downloading jsc-android $JSC_VERSION"
-  mkdir -p "$JSC_DIR"
-  curl -fL --retry 3 -o "$AAR" "$JSC_AAR_URL"
-fi
-verify_sha256 "$AAR" "$JSC_AAR_SHA256"
+mkdir -p "$JSC_DIR"
+log "checking jsc-android $JSC_VERSION"
+download_verified "$JSC_AAR_URL" "$AAR" "$JSC_AAR_SHA256"
 # Always extract from the verified archive; never trust stale extracted libraries.
 unzip -q -o "$AAR" -d "$JSC_DIR"
 

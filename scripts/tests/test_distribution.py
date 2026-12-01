@@ -4,6 +4,8 @@ import importlib.util
 import os
 from pathlib import Path
 import subprocess
+import sys
+import zipfile
 import tempfile
 import unittest
 
@@ -83,6 +85,28 @@ resolve_ndk
                     module.copy_sources(repacked)
                     self.assertTrue((Path(repacked) / 'bindings/python/src/lib.rs').is_file())
                     self.assertFalse((Path(repacked) / Path(secret.name).relative_to(ROOT)).exists())
+
+    def test_failed_download_does_not_poison_cache(self):
+        with tempfile.TemporaryDirectory() as base:
+            digest = hashlib.sha256(b'mock pinned zip').hexdigest()
+            shell = 'source "$1/scripts/android-bootstrap.sh"; curl() { printf partial > "$5"; return 22; }; download_verified url "$2/input.zip" "$3"'
+            failed = subprocess.run(['bash', '-c', shell, 'test', str(ROOT), base, digest], capture_output=True)
+            self.assertNotEqual(failed.returncode, 0)
+            self.assertFalse((Path(base) / 'input.zip').exists())
+            self.assertEqual(list(Path(base).iterdir()), [])
+            shell = 'source "$1/scripts/android-bootstrap.sh"; curl() { printf "mock pinned zip" > "$5"; }; download_verified url "$2/input.zip" "$3"'
+            retry = subprocess.run(['bash', '-c', shell, 'test', str(ROOT), base, digest], capture_output=True)
+            self.assertEqual(retry.returncode, 0, retry.stderr)
+            self.assertEqual((Path(base) / 'input.zip').read_bytes(), b'mock pinned zip')
+
+    def test_optimized_python_cannot_skip_archive_gate(self):
+        with tempfile.TemporaryDirectory() as base:
+            wheel = Path(base) / 'sugarbun-0.1.0rc1-cp39-abi3-macosx_15_0_arm64.whl'
+            with zipfile.ZipFile(wheel, 'w'):
+                pass
+            result = subprocess.run([sys.executable, '-O', str(ROOT / 'scripts/check-distributions.py'), str(wheel)], capture_output=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn(b'sugarbun/_bin/sugarbun', result.stderr)
 
     def test_pep440_rc_and_stable(self):
         from packaging.version import Version
