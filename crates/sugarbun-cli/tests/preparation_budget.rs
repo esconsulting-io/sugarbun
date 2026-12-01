@@ -39,6 +39,18 @@ fn filenames_are_validated_before_any_host_write() {
 fn source_artifact_modules_and_deep_parser_input_are_bounded() {
     let _fixture = PREPARATION_TEST.lock().unwrap_or_else(|e| e.into_inner());
     let dir = tempfile::tempdir().unwrap();
+    // Reject oversized metadata before trying to spawn any helper or read a file.
+    let huge_path = "x".repeat(4097);
+    let huge_modules = vec![String::new(); 1025];
+    for result in [
+        sugarbun::toolkit::inspect_path(Path::new("missing.ts"), &huge_modules).map(|_| ()),
+        sugarbun::toolkit::inspect_path(Path::new("missing.ts"), &["m".repeat(4097)]).map(|_| ()),
+        sugarbun::toolkit::inspect_path(Path::new(&huge_path), &[]).map(|_| ()),
+        sugarbun::artifact::read_sugar(Path::new(&huge_path)).map(|_| ()),
+        sugarbun::prepare::prepare_source(Path::new(&huge_path), &mut |_| {}).map(|_| ()),
+    ] {
+        assert!(result.unwrap_err().to_string().contains("budget"));
+    }
     for (name, cap) in [
         ("huge.ts", sugarbun::prepare::budget::MAX_SOURCE_BYTES),
         ("huge.sugar", sugarbun::prepare::budget::MAX_ARTIFACT_BYTES),
