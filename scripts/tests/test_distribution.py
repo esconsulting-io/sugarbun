@@ -22,6 +22,7 @@ unzip() {
  mkdir -p "$5/android-ndk-r27b/toolchains/llvm/prebuilt/linux-x86_64/bin"
  touch "$5/android-ndk-r27b/toolchains/llvm/prebuilt/linux-x86_64/bin/clang"
  chmod +x "$5/android-ndk-r27b/toolchains/llvm/prebuilt/linux-x86_64/bin/clang"
+ printf "Pkg.Revision = 27.1.12297006\\n" > "$5/android-ndk-r27b/source.properties"
 }
 resolve_ndk
 '''
@@ -48,6 +49,15 @@ resolve_ndk
             self.assertEqual(result.stdout, '')
             self.assertIn('SHA-256 mismatch', result.stderr)
             self.assertFalse((Path(base) / 'android-ndk-r27b').exists())
+
+    def test_cached_ndk_revision_must_match_provenance(self):
+        with tempfile.TemporaryDirectory() as base:
+            self.assertEqual(self.run_resolver(base).returncode, 0)
+            (Path(base) / 'android-ndk-r27b/source.properties').write_text('Pkg.Revision = 28.0.0\n')
+            result = self.run_resolver(base)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(result.stdout, '')
+            self.assertIn('expected NDK 27.1.12297006', result.stderr)
 
     def test_android_public_packaging_fails(self):
         with tempfile.TemporaryDirectory() as base:

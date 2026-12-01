@@ -41,5 +41,16 @@ resolve_ndk() {
     echo "build-android: NDK unpack did not produce $candidate" >&2
     return 1
   fi
+  python3 - "$candidate/source.properties" <<'PYTHON'
+from pathlib import Path
+import sys
+properties = Path(sys.argv[1])
+if not properties.is_file():
+    raise SystemExit('build-android: NDK source.properties is missing')
+revision = next((line.split('=', 1)[1].strip() for line in properties.read_text().splitlines()
+                 if line.split('=', 1)[0].strip() == 'Pkg.Revision'), None)
+if revision != '27.1.12297006':
+    raise SystemExit('build-android: expected NDK 27.1.12297006 (r27b), got ' + str(revision))
+PYTHON
   printf '%s\n' "$candidate"
 }

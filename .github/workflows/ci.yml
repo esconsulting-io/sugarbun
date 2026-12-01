@@ -81,7 +81,7 @@ jobs:
         with:
           key: ci-android
       - name: Cross-compile and package
-        run: SUGARBUN_ANDROID_INTERNAL=1 scripts/build-android.sh
+        run: env -u ANDROID_NDK_HOME SUGARBUN_ANDROID_INTERNAL=1 scripts/build-android.sh
 
   macos:
     name: macOS (Apple Silicon, no cgroup)
