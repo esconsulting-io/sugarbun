@@ -1,5 +1,6 @@
 """Regression tests for publication selection and candidate ancestry (no remote writes)."""
 import importlib.util
+import os
 from pathlib import Path
 import subprocess
 import tempfile
@@ -37,6 +38,20 @@ class Distributions(unittest.TestCase):
 
 
 class Candidate(unittest.TestCase):
+    def test_failed_source_check_stops_before_build_or_tests(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cargo = Path(tmp) / 'cargo'
+            calls = Path(tmp) / 'calls'
+            cargo.write_text('#!/bin/sh\nprintf "%s\\n" "$1" >> "$GATE_TEST_CALLS"\n'
+                             'test "$1" != clippy || exit 19\n')
+            cargo.chmod(0o755)
+            env = dict(os.environ, PATH=tmp + os.pathsep + os.environ['PATH'],
+                       GATE_TEST_CALLS=str(calls))
+            result = subprocess.run([str(ROOT / 'scripts/validate-candidate.sh')],
+                                    env=env, capture_output=True)
+            self.assertEqual(result.returncode, 19, result.stderr.decode())
+            self.assertEqual(calls.read_text().splitlines(), ['fmt', 'clippy'])
+
     def test_tag_version_candidate_and_main_ancestry_are_all_required(self):
         with tempfile.TemporaryDirectory() as tmp:
             def git(*args):
