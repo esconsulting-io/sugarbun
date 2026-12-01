@@ -8,7 +8,7 @@ cd "$(dirname "$0")/.."
 cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo build
-scripts/setup-cgroup.sh -- cargo test
+SUGARBUN_CLI="$PWD/target/debug/sugarbun" scripts/setup-cgroup.sh -- cargo test
 
 VENV="${VENV:-$(mktemp -d)/venv}"
 python3 -m venv "$VENV"

@@ -102,4 +102,4 @@ jobs:
       - name: Engine tests
         run: cargo test -p sugarbun --lib
       - name: CLI and C ABI tests (setrlimit + process-group kill + memory watchdog, no cgroup)
-        run: cargo test -p sugarbun-cli -p sugarbun-ffi --no-fail-fast
+        run: SUGARBUN_CLI="$PWD/target/debug/sugarbun" cargo test -p sugarbun-cli -p sugarbun-ffi --no-fail-fast

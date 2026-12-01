@@ -22,7 +22,7 @@ pub fn read(path: &Path, cap: usize) -> io::Result<Vec<u8>> {
     // Bind the check to the opened descriptor. No FIFO, device or symlink
     // substituted after canonicalization is accepted.
     let path = std::fs::canonicalize(path)?;
-    crate::permissions::read_bounded(&path, &[path.clone()], cap)
+    crate::permissions::read_bounded(&path, std::slice::from_ref(&path), cap)
 }
 
 pub fn text(path: &Path, cap: usize) -> io::Result<String> {

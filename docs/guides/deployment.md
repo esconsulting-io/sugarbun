@@ -11,6 +11,54 @@ an explicit reduction in isolation; it must not be selected silently by a
 service launcher. macOS has a process boundary and watchdog, not the Linux
 kernel policy. Android is for trusted in-process embedding.
 
+## Linux user-namespace policy
+
+A supported Linux host needs kernel 6.2+ with Landlock ABI >=3 enabled, seccomp
+BPF, and permitted user/network namespaces. Ubuntu 24.04 can restrict user
+namespace creation through AppArmor even when all kernel features exist.
+Install prerequisites alone do not authorize the executable. Configure the
+actual binary path and verify `info` before the first evaluation.
+
+For an Ubuntu host whose administrator chooses `/usr/local/bin/sugarbun` as the
+managed CLI, the following is a concrete per-executable AppArmor policy. Run
+from the repository root after the release build. It changes system policy, so
+an administrator should review the fixed path and manage updates to that binary.
+Do not substitute a wildcard covering arbitrary user-writable executables.
+
+```sh
+sudo install -m 755 target/release/sugarbun /usr/local/bin/sugarbun
+sudo tee /etc/apparmor.d/sugarbun-local >/dev/null <<'EOF'
+abi <abi/4.0>,
+include <tunables/global>
+profile sugarbun-local /usr/local/bin/sugarbun flags=(unconfined) {
+  userns,
+}
+EOF
+sudo apparmor_parser -r /etc/apparmor.d/sugarbun-local
+export PATH="/usr/local/bin:$PATH"
+export SUGARBUN_CLI=/usr/local/bin/sugarbun
+/usr/local/bin/sugarbun info
+```
+
+Require the confinement object to report `mode: "strict"`, `available: true`
+and all three protection fields true before running:
+
+```sh
+/usr/local/bin/sugarbun eval '1 + 1'
+# stdout: 2
+```
+
+This AppArmor profile authorizes namespace creation for that path; it is not
+itself the worker filesystem/network restriction. SugarBun installs seccomp,
+Landlock and its empty network namespace inside the worker. The trusted parent
+stays outside those restrictions. A different install path, copied binary or
+new deployment needs a corresponding policy decision; a wheel's internal binary
+has a different path. Set `SUGARBUN_CLI` to the authorized matching CLI when
+embedding. Do not disable a host-wide sysctl or pretend to be a GitHub runner
+to invoke the CI-only helper. If `info` still reports unavailable, diagnose its
+error and configure the host/container or choose a suitable VM; this quickstart
+does not silently select compatibility mode.
+
 ## Resource and process ownership
 
 A delegated cgroup v2 provides kernel memory accounting and CPU bandwidth caps
