@@ -523,6 +523,7 @@ jobs:
           rm -f dist/*.sha256
           python3 -m pip install packaging
           python3 scripts/check-distributions.py dist/*.whl dist/*.tar.gz
+          python3 scripts/check-artifact-docs.py dist/*.whl dist/*.tar.gz
           cd dist
           sha256sum -- * > SHA256SUMS
           while read -r sum file; do
