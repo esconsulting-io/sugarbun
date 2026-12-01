@@ -7,9 +7,11 @@ from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapProp
 
 propagator = TraceContextTextMapPropagator()
 valid = "00-12345678901234567890123456789012-1234567890123456-01"
-assert get_current_span(propagator.extract({"traceparent": valid})).get_span_context().is_valid
+if not get_current_span(propagator.extract({"traceparent": valid})).get_span_context().is_valid:
+    raise SystemExit("valid traceparent was rejected")
 # The advisory's whitespace/newline shape; fixed releases reject it before regex work.
 malformed = valid + " " * 100_000 + "\nx"
 context = get_current_span(propagator.extract({"traceparent": malformed})).get_span_context()
-assert context == INVALID_SPAN_CONTEXT
+if context != INVALID_SPAN_CONTEXT:
+    raise SystemExit("oversized malformed traceparent was accepted")
 print(f"opentelemetry-api {version('opentelemetry-api')}: valid and oversized malformed carriers checked")
