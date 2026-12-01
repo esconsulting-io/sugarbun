@@ -72,7 +72,9 @@ threads, with no queue. Synchronous handlers must be thread-safe. Async awaitabl
 run on the caller event loop and must cooperate with cancellation. Permits stay
 held until work actually finishes. A saturated scheduler fails
 closed instead of creating unbounded threads. A timed-out synchronous callback
-may still finish later. In Rust/C, the low-level dispatch callback must return
+may still finish later. On a GIL-enabled Python interpreter, a blocking native
+extension that holds the GIL can also stall Python timeout/result-handling
+threads. Callback threads provide neither host process nor host memory isolation. In Rust/C, the low-level dispatch callback must return
 promptly: copy borrowed data before dispatching to your bounded executor and
 send each reply exactly once. Rust HostExecutor provides an owned bounded scheduler; HostReply.deadline()
 and is_cancelled() let work cooperate. The borrowed HostHandler and C dispatch

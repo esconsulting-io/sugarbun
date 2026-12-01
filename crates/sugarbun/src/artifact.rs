@@ -129,10 +129,13 @@ fn canonical(v: &Value, out: &mut String) {
 /// Parse a `.sugar` file. An unknown `format` is refused. A different
 /// sugarbun version or engine target is logged, not refused.
 pub fn read_sugar(path: &Path) -> Result<BundleArtifact> {
+    crate::prepare::budget::check_size(path.as_os_str().len(), 4096)?;
     use crate::prepare::process::{self, Output, Request};
     if process::isolated() {
-        let Output::Bundle(a) =
-            process::request(Request::ArtifactPath { path: path.into() }, &mut |_| {})?
+        let Output::Bundle(a) = process::request(
+            || Ok(Request::ArtifactPath { path: path.into() }),
+            &mut |_| {},
+        )?
         else {
             unreachable!()
         };
@@ -149,10 +152,12 @@ pub fn parse_sugar(bytes: &[u8], name: &str) -> Result<BundleArtifact> {
     use crate::prepare::process::{self, Output, Request};
     if process::isolated() {
         let Output::Bundle(a) = process::request(
-            Request::Artifact {
-                bytes: String::from_utf8(bytes.to_vec())
-                    .map_err(|e| Error::Usage(e.to_string()))?,
-                name: name.into(),
+            || {
+                Ok(Request::Artifact {
+                    bytes: String::from_utf8(bytes.to_vec())
+                        .map_err(|e| Error::Usage(e.to_string()))?,
+                    name: name.into(),
+                })
             },
             &mut |_| {},
         )?

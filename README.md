@@ -1,5 +1,12 @@
 # SugarBun
 
+<picture>
+  <source media="(max-width: 600px) and (prefers-color-scheme: dark)" srcset="docs/assets/brand/hero-mobile-dark.png">
+  <source media="(max-width: 600px)" srcset="docs/assets/brand/hero-mobile-light.png">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/brand/hero-dark.png">
+  <img src="docs/assets/brand/hero-light.png" alt="SugarBun by ES Consulting. A function in. JSON out. Run JavaScript and TypeScript with explicit access grants." width="1200">
+</picture>
+
 Run a JavaScript or TypeScript function and get JSON back. SugarBun is a Rust
 host around JavaScriptCore, the JavaScript engine used by WebKit. It prepares
 one module, calls its default export in a worker process on Linux/macOS, and
@@ -56,6 +63,11 @@ before running hostile code. Host callbacks are trusted application code and
 must authorize operations. Android embedding runs in-process and is a weaker
 boundary; see [Android](docs/android.md).
 
+<picture>
+  <source media="(max-width: 600px)" srcset="docs/assets/diagrams/overview-mobile.png">
+  <img src="docs/assets/diagrams/overview.png" alt="Python, CLI, or C calls SugarBun. A bounded helper prepares JS/TS source; JavaScriptCore runs the function in a separate worker; JSON returns and logs stay on stderr. The parent brokers granted network access and file reads. Linux strict adds kernel confinement; macOS has a different isolation model." width="1200">
+</picture>
+
 ## Support and license
 
 Report reproducible bugs or propose changes in
@@ -65,3 +77,6 @@ No response time or long-term support period is promised for this prerelease.
 SugarBun is a project of [ES Consulting](https://github.com/esconsulting-io),
 licensed under [MIT](LICENSE). Linked and bundled dependencies retain their
 own licenses; see [licensing](docs/design.md#licensing).
+
+See [visual assets and provenance](docs/assets/README.md) for the project identity
+and diagram sources.
