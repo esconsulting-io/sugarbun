@@ -164,6 +164,54 @@ pub fn inspect_source(source: &str, filename: &str) -> Inspection {
 /// [`inspect_source`], also allowing imports of the embedder's virtual
 /// modules named in `modules`.
 pub fn inspect_source_with(source: &str, filename: &str, modules: &[String]) -> Inspection {
+    use crate::prepare::{
+        budget,
+        process::{self, Output, Request},
+    };
+    let failure = |message: String| Inspection {
+        tools: vec![],
+        diagnostics: vec![InspectDiagnostic {
+            severity: Severity::Error,
+            message,
+            line: 0,
+            column: 0,
+        }],
+    };
+    if source.len() > budget::MAX_SOURCE_BYTES
+        || filename.len() > 4096
+        || modules.len() > budget::MAX_MODULES
+        || modules.iter().any(|n| n.len() > 4096)
+    {
+        return failure("inspection exceeds preparation input budget".into());
+    }
+    if process::isolated() {
+        return match process::request(
+            || {
+                Ok(Request::Inspect {
+                    source: source.into(),
+                    name: filename.into(),
+                    modules: modules.to_vec(),
+                })
+            },
+            &mut |_| {},
+        ) {
+            Ok(Output::Inspection(i)) => i,
+            Ok(_) => unreachable!(),
+            Err(e) => failure(e.to_string()),
+        };
+    }
+    inspect_source_impl(source, filename, modules)
+}
+
+/// Instrumentation-only parser. The fuzz harness supplies its own resource
+/// and process limits; normal builds do not expose this bypass.
+#[cfg(fuzzing)]
+#[doc(hidden)]
+pub fn inspect_source_for_fuzzing(source: &str, filename: &str) -> Inspection {
+    inspect_source_impl(source, filename, &[])
+}
+
+fn inspect_source_impl(source: &str, filename: &str, modules: &[String]) -> Inspection {
     let source_type = SourceType::from_path(filename)
         .unwrap_or_else(|_| SourceType::ts())
         .with_module(true);
