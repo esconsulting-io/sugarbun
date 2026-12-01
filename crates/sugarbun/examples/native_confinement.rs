@@ -137,6 +137,18 @@ fn main() {
                 .is_err()
         );
     }
+    // Existence/permission checks are metadata, like stat: glibc's access(3)
+    // uses faccessat/faccessat2 on aarch64, so both architectures must allow
+    // them. They answer the query only; Landlock above still denies contents.
+    let secret_c = std::ffi::CString::new(secret.as_os_str().as_encoded_bytes()).unwrap();
+    for nr in [libc::SYS_faccessat, libc::SYS_faccessat2] {
+        let result = unsafe { libc::syscall(nr, libc::AT_FDCWD, secret_c.as_ptr(), libc::F_OK, 0) };
+        let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+        assert!(
+            result == 0 || errno == libc::ENOSYS,
+            "metadata query {nr} was denied: errno {errno}"
+        );
+    }
     assert!(std::fs::write(dir.path().join("created"), "escape").is_err());
     assert!(std::fs::remove_file(&secret).is_err());
     assert!(std::process::Command::new("/bin/true").status().is_err());

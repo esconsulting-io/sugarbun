@@ -453,6 +453,10 @@ mod linux {
             // Opens are still denied by Landlock; metadata queries do not
             // disclose file contents. JSC probes host configuration this way.
             libc::SYS_openat,
+            // access(3) is faccessat/faccessat2 on aarch64 (x86_64 also has
+            // SYS_access, below). Existence/permission answers only.
+            libc::SYS_faccessat,
+            libc::SYS_faccessat2,
             libc::SYS_newfstatat,
             libc::SYS_statx,
             libc::SYS_readlinkat,
