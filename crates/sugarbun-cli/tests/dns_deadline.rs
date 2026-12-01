@@ -57,6 +57,10 @@ fn stuck_system_dns_does_not_delay_cli_timeout_cleanup() {
             ])
             .output()
             .unwrap();
+        assert!(
+            marker.exists(),
+            "fault injection did not reach system resolver"
+        );
         assert_eq!(
             out.status.code(),
             Some(4),

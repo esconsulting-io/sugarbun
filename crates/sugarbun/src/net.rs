@@ -563,7 +563,7 @@ mod tests {
 
     #[test]
     fn localhost_is_blocked_without_lab_flag() {
-        let _guard = DNS_TEST_LOCK.lock().unwrap();
+        let _guard = DNS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let g = grants(&["localhost:1"]);
         let a = Client::new(&g).unwrap().agent().0;
         let e = perform(
@@ -587,7 +587,7 @@ mod cancellation_tests {
 
     #[test]
     fn resolver_saturates_without_queueing_and_recovers_after_cancellation() {
-        let _guard = DNS_TEST_LOCK.lock().unwrap();
+        let _guard = DNS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut releases = Vec::new();
         for _ in 0..8 {
             let (tx, rx) = mpsc::channel();

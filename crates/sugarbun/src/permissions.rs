@@ -294,7 +294,13 @@ pub fn check_read(path: &str, prefixes: &[PathBuf]) -> Result<PathBuf, ReadDenie
 /// canonical component is opened relative to its already-open parent;
 /// concurrent symlink replacement cannot redirect the final open. Files must
 /// be on a local filesystem: O_NONBLOCK does not bound remote filesystem I/O.
-/// The caller should run this in a bounded I/O executor when mounts are untrusted.
+/// `prefixes` must be canonical paths captured during trusted grant setup (as
+/// returned by `Grants::canonical_read_prefixes`); noncanonical grants fail
+/// closed. Linux/macOS accept only listed local data filesystem types. Even
+/// local kernel I/O can stall, so callers still need bounded I/O admission.
+/// Linux validates an O_PATH descriptor before opening for read. macOS lacks
+/// that mechanism: grant directories must not be writable by actors able to
+/// create device nodes, since opening precedes the regular-file check there.
 pub fn read_bounded(
     path: &Path,
     prefixes: &[PathBuf],
@@ -331,7 +337,15 @@ pub fn read_bounded(
     for (i, component) in components.iter().enumerate() {
         let name = std::ffi::CString::new(component.as_bytes())
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in path"))?;
-        let flags = libc::O_RDONLY
+        #[cfg(target_os = "linux")]
+        let access = if i + 1 == components.len() {
+            libc::O_PATH
+        } else {
+            libc::O_RDONLY
+        };
+        #[cfg(not(target_os = "linux"))]
+        let access = libc::O_RDONLY;
+        let flags = access
             | libc::O_CLOEXEC
             | libc::O_NOFOLLOW
             | libc::O_NONBLOCK
@@ -354,10 +368,40 @@ pub fn read_bounded(
         if unsafe { libc::fstatfs(file.as_raw_fd(), &mut fs) } != 0 {
             return Err(io::Error::last_os_error());
         }
-        if [0x9fa0, 0x62656572, 0x64626720, 0x74726163, 0x73636673].contains(&fs.f_type) {
+        // linux/magic.h: ordinary local data filesystems only. In particular
+        // no proc/sys/cgroup/debug/security/bpf kernel views, NFS, or FUSE.
+        const EXT: u64 = 0xef53;
+        const TMPFS: u64 = 0x01021994;
+        const RAMFS: u64 = 0x858458f6;
+        const OVERLAY: u64 = 0x794c7630;
+        const XFS: u64 = 0x58465342;
+        const BTRFS: u64 = 0x9123683e;
+        const ZFS: u64 = 0x2fc12fc1;
+        const F2FS: u64 = 0xf2f52010;
+        const EROFS: u64 = 0xe0f5e1e2;
+        const SQUASHFS: u64 = 0x73717368;
+        if ![
+            EXT, TMPFS, RAMFS, OVERLAY, XFS, BTRFS, ZFS, F2FS, EROFS, SQUASHFS,
+        ]
+        .contains(&(fs.f_type as u64))
+        {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
-                "kernel pseudo-filesystems may not be read",
+                "filesystem is not an approved local data filesystem",
+            ));
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let mut fs: libc::statfs = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstatfs(file.as_raw_fd(), &mut fs) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let name = unsafe { std::ffi::CStr::from_ptr(fs.f_fstypename.as_ptr()) }.to_bytes();
+        if ![b"apfs".as_slice(), b"hfs".as_slice(), b"tmpfs".as_slice()].contains(&name) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "filesystem is not an approved local data filesystem",
             ));
         }
     }
@@ -374,6 +418,17 @@ pub fn read_bounded(
             "file exceeds byte budget",
         ));
     }
+    // Linux O_PATH above checks the pinned inode without executing a device
+    // open handler. Reopen that owned descriptor only after it passed type,
+    // filesystem and size validation; path replacement cannot change it.
+    #[cfg(target_os = "linux")]
+    let file = {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
+            .open(format!("/proc/self/fd/{}", file.as_raw_fd()))?
+    };
     let mut bytes = Vec::new();
     file.take((max_bytes as u64).saturating_add(1))
         .read_to_end(&mut bytes)?;
@@ -757,6 +812,37 @@ mod tests {
 #[cfg(test)]
 mod bounded_read_tests {
     use super::*;
+    #[test]
+    fn aliases_and_concurrent_symlink_replacement_keep_grant_boundary() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let path = root.join("file");
+        std::fs::write(&path, b"inside").unwrap();
+        assert_eq!(
+            read_bounded(&dir.path().join("file"), std::slice::from_ref(&root), 100).unwrap(),
+            b"inside"
+        );
+        let outside = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(outside.path(), b"outside").unwrap();
+        let path2 = path.clone();
+        let outside_path = outside.path().to_owned();
+        let racing = std::thread::spawn(move || {
+            for _ in 0..500 {
+                let link = path2.with_extension("swap");
+                std::os::unix::fs::symlink(&outside_path, &link).unwrap();
+                std::fs::rename(&link, &path2).unwrap();
+                std::fs::write(&link, b"inside").unwrap();
+                std::fs::rename(&link, &path2).unwrap();
+            }
+        });
+        for _ in 0..1000 {
+            if let Ok(bytes) = read_bounded(&path, std::slice::from_ref(&root), 100) {
+                assert_eq!(bytes, b"inside");
+            }
+        }
+        racing.join().unwrap();
+    }
+
     #[test]
     fn bounded_read_rejects_special_files_symlinks_and_large_files() {
         let dir = tempfile::tempdir().unwrap();
