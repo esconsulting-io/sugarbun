@@ -190,7 +190,7 @@ jobs:
           done
           wheel=$(ls dist/*.whl)
           [[ "$wheel" == *"-cp39-abi3-linux_${{ matrix.arch }}.whl" ]] || { echo "::error::unexpected wheel name $wheel"; exit 1; }
-          unzip -l "$wheel" | grep -q 'sugarbun/_bin/sugarbun$' || { echo "::error::$wheel does not carry the CLI"; exit 1; }
+          unzip -l "$wheel" | grep 'sugarbun/_bin/sugarbun$' > /dev/null || { echo "::error::$wheel does not carry the CLI"; exit 1; }
       - name: Package the CLI tarball
         run: |
           scripts/package-cli.sh target/release/sugarbun "$VERSION" "$TARGET" dist
