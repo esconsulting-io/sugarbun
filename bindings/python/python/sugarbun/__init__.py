@@ -57,6 +57,7 @@ import inspect as inspect_module
 import shutil
 import signal
 import subprocess
+import sys
 import tempfile
 import threading
 from dataclasses import dataclass, field
@@ -972,9 +973,11 @@ class Worker(_Answers):
                     pass
             if self._drain is None:
                 self._proc.stderr.close()
-            else:
+            elif not sys.is_finalizing():
                 # The drainer closes stderr itself. Keep teardown bounded if
                 # an unexpected descendant has inherited the write end.
+                # At interpreter shutdown Python forbids joining a daemon;
+                # do not close its BufferedReader from this thread either.
                 self._drain.join(timeout=1)
 
     def kill(self) -> None:
