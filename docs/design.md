@@ -32,12 +32,12 @@ What sugarbun is for, what it deliberately leaves out, and the rules it follows.
 sugarbun run <file> [--allow-*] [--args JSON]
         |
         +-- .ts .js .mjs .cjs
-        |     parent: lockfile check, bundle from the installed
+        |     helper: lockfile check, bundle from the installed
         |             node_modules (confined to the project root),
         |             both Node checks
         |
         +-- .sugar
-        |     parent: parse the file, refuse an unknown format,
+        |     helper: parse bounded bytes, refuse an unknown format,
         |             SWC pass on the code field
         |
         +-- then the same worker, under the same grants and caps

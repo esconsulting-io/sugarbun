@@ -14,6 +14,8 @@ How a sugarbun run is put together. The short introduction is the [README](../RE
 
 ```
 sugarbun run <file>
+  parent: admission, bounded input/wire sizes, helper deadline
+  bounded preparation helper:
   .ts .js .mjs .cjs          .sugar
   lockfile check             parse JSON
   resolve hook + SWC pass    refuse an unknown format
@@ -25,7 +27,7 @@ sugarbun run <file>
          same grants, same caps
 ```
 
-Untrusted evaluation uses two processes for either file. The parent applies the cgroup or the rlimits and kills the process group on the deadline. The parent never creates a JavaScriptCore context. When the path is source, a separately bounded preparation process bundles it before the execution worker starts. When the path is a `.sugar` file, the parent parses it and skips the bundle. The worker only evaluates. A bug in the guest takes the worker down, and the parent reports the exit.
+Untrusted evaluation uses two processes for either file. The parent applies the cgroup or the rlimits and kills the process group on the deadline. The parent never creates a JavaScriptCore context. When the path is source, a separately bounded preparation process bundles it before the execution worker starts. When the path is a `.sugar` file, the parent bounds the artifact bytes, then the preparation helper parses them, checks the format and runs SWC without bundling. The worker only evaluates. A bug in the guest takes the worker down, and the parent reports the exit.
 
 Bundling is not inside the guest. It needs the source tree, which is the opposite of what the worker should see. `sugarbun bundle` is that prepare step with no worker afterwards.
 
@@ -55,7 +57,7 @@ sugarbun run tools.sugar --export get_forecast --allow-net=api.open-meteo.com --
   worker: prelude calls mod[export](...args)
 
 sugarbun serve        one warm worker
-  parent                               worker (same leaf or watchdog, group, empty env, fd 3)
+  parent                               worker (same leaf or watchdog, group, minimal env, fd 3)
   Init {mode: warm}             ->
   Load {hash} + code            ->     bind to hash (refuse any other); load-time grants stay in the parent
                                 <-     Loaded
@@ -108,14 +110,14 @@ The public API is synchronous. The main entry points are in `crates/sugarbun/src
 
 `bundle` prepares a `.sugar` artifact without evaluating guest code; preparation has a separate host-side trust boundary. `run` looks at the extension. `.ts`, `.js`, `.mjs`, and `.cjs` bundle on the fly and then evaluate. `.sugar` parses the artifact and evaluates `code`. Anything else is an error.
 
-Preparing a source file (`prepare/`):
+Preparing a source file (`prepare/`, in the bounded helper):
 
 1. Check the lockfile (`https` registry tarballs with integrity only) and that `node_modules` exists when `package.json` declares dependencies. Run no package manager.
 2. Bundle with rolldown to one script and a source map. The resolve hook confines reads to the project root and rejects Node core imports. rolldown's async API runs on a current-thread runtime confined to this step.
 3. Run the SWC pass for Node globals, and wrap the ESM output as a classic script. Errors produce no script and, for `bundle`, no file.
 4. Return the artifact and the metadata: hash, sugarbun version, engine target, source map. `bundle` stops here. `run` continues into the worker with that script.
 
-Running a `.sugar` file:
+Validating a `.sugar` file (native parsing/checking in the bounded helper):
 
 1. Parse the JSON. Refuse a `format` this sugarbun does not know.
 2. Run the SWC pass on `code`. Reject on error. Do not re-bundle, do not install, and do not compare a hash.
@@ -148,7 +150,7 @@ Startup sequence for `run`:
 
 1. Parse flags. Reject bare `--allow-*` flags. Dispatch on the extension.
 2. Source: lockfile check, confined bundle, both Node checks. Stop on failure. Do not fork.
-3. `.sugar`: parse, refuse an unknown format, run the SWC pass on `code`.
+3. `.sugar`: bound input bytes in the parent; the preparation helper parses, refuses an unknown format and runs the SWC pass on `code`.
 4. Create the supervisor channel: a socketpair. The worker inherits one end as fd 3. It is not stdout or stderr.
 5. Fork. The child and the parent both call `setpgid`, so the worker is in its own process group before either side proceeds. On Linux the child joins its cgroup v2 leaf (`memory.max`, `memory.swap.max=0`, `cpu.max`) under `SUGARBUN_CGROUP` before exec. It sets `RLIMIT_CORE=0` and, on Linux, `PR_SET_PDEATHSIG`, then execs the same binary as `--worker` with an environment cleared except fixed HOME=/nonexistent and the internal confinement setting. With no `SUGARBUN_CGROUP`, the parent watches the worker's memory instead and sets `RLIMIT_CPU` on one-shot runs.
 6. The parent waits with the timeout and, at the same time, serves `fetch` frames. For each one it enforces the allowlist, redirects, address checks, and body caps, then performs the HTTP and writes the response. Both output pipes are drained continuously under their caps.
