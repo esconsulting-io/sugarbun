@@ -1,6 +1,6 @@
 //! sugarbun: run one sandboxed TypeScript or JavaScript tool and get JSON back.
 //!
-//! * [`bundle`] prepares a `.sugar` artifact from a source entry. No sandbox.
+//! * [`bundle`] prepares a `.sugar` artifact in a resource-limited helper.
 //! * [`run`] takes a source path or a `.sugar` path and evaluates it in a
 //!   worker process under [`Grants`] and [`Limits`].
 //! * [`check`] runs the install and both Node built-in checks without
@@ -135,7 +135,8 @@ pub fn file_kind(path: &Path) -> Result<FileKind> {
 }
 
 /// Lockfile and install checks, confined bundle, both Node checks.
-/// Warnings are returned in the artifact's diagnostics. No sandbox.
+/// Warnings are returned in the artifact's diagnostics. Desktop preparation
+/// requires a matching CLI via `SUGARBUN_CLI` or [`prepare::with_executable`].
 pub fn bundle(entry: &Path) -> Result<BundleArtifact> {
     match file_kind(entry)? {
         FileKind::Source => prepare::prepare_source(entry, &mut |_| {}),
@@ -296,13 +297,16 @@ pub fn run_with(
     args_json: Option<&str>,
     config: &RunConfig,
 ) -> Result<RunOutput> {
-    let script = prepare::load(path, &mut |d| (config.on_diagnostic)(d))?;
+    let script = prepare::with_executable(config.worker_exe.as_deref(), || {
+        prepare::load(path, &mut |d| (config.on_diagnostic)(d))
+    })?;
     supervisor::execute(script, grants, limits, args_json, config)
 }
 
 /// `sugarbun eval`: evaluate one expression in a worker under the same
 /// grants and caps. The expression's value is the result.
 pub fn eval(code: &str, grants: &Grants, limits: &Limits, config: &RunConfig) -> Result<RunOutput> {
+    prepare::budget::check_size(code.len(), prepare::budget::MAX_SOURCE_BYTES)?;
     let script = supervisor::Script {
         mode: protocol::Mode::Eval,
         code: code.to_string(),

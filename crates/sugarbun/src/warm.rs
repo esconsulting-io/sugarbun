@@ -507,7 +507,9 @@ call sugarbun_eval or sugarbun_run_export, which run in-process"
                 b.hash, artifact.hash
             )));
         }
-        crate::prepare::check_script(&artifact.code, artifact.source_map.as_deref(), &mut |_| {})?;
+        self.prepare(|| {
+            crate::prepare::check_script(&artifact.code, artifact.source_map.as_deref(), &mut |_| {})
+        })?;
         let msg = ParentMsg::Load {
             hash: artifact.hash.clone(),
             source_url: crate::prepare::BUNDLE_URL.into(),
@@ -563,6 +565,11 @@ call sugarbun_eval or sugarbun_run_export, which run in-process"
         }
     }
 
+    /// Run preparation with this worker's explicitly configured CLI executable.
+    pub fn prepare<T>(&self, operation: impl FnOnce() -> T) -> T {
+        crate::prepare::with_executable(self.options.worker_exe.as_deref(), operation)
+    }
+
     /// [`crate::load_toolkit`] (with the embedder's virtual `modules` when
     /// `path` is source) then [`load`](Self::load).
     pub fn load_path(
@@ -571,7 +578,7 @@ call sugarbun_eval or sugarbun_run_export, which run in-process"
         grants: &Grants,
         modules: &[(String, String)],
     ) -> Result<BundleArtifact> {
-        let a = crate::load_toolkit(path, modules, &mut |_| {})?;
+        let a = self.prepare(|| crate::load_toolkit(path, modules, &mut |_| {}))?;
         self.load(&a, grants)?;
         Ok(a)
     }

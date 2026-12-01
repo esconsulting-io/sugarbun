@@ -21,14 +21,10 @@ use serde_json::Value;
 
 use crate::{Error, Result};
 
-pub use inspect::{inspect_source, inspect_source_with};
-
-/// Instrumentation-only entry point. The caller must bound hostile input and
-/// enforce memory/time limits. Ordinary builds do not expose this API.
 #[cfg(fuzzing)]
-pub fn inspect_source_for_fuzzing(source: &str, filename: &str) -> Inspection {
-    inspect_source(source, filename)
-}
+#[doc(hidden)]
+pub use inspect::inspect_source_for_fuzzing;
+pub use inspect::{inspect_source, inspect_source_with};
 
 /// One exported function, as `sugarbun inspect` reports it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -117,9 +113,23 @@ impl Inspection {
 /// Inspect a source file, or read the tools recorded in a toolkit `.sugar`.
 /// `modules` names the embedder's virtual modules the source may import.
 pub fn inspect_path(path: &Path, modules: &[String]) -> Result<Inspection> {
+    use crate::prepare::process::{self, Output, Request};
+    if process::isolated() {
+        let Output::Inspection(i) = process::request(
+            Request::InspectPath {
+                path: path.into(),
+                modules: modules.to_vec(),
+            },
+            &mut |_| {},
+        )?
+        else {
+            unreachable!()
+        };
+        return Ok(i);
+    }
     match crate::file_kind(path)? {
         crate::FileKind::Source => {
-            let text = std::fs::read_to_string(path)
+            let text = crate::prepare::budget::text(path, crate::prepare::budget::MAX_SOURCE_BYTES)
                 .map_err(|e| Error::Usage(format!("{}: {e}", path.display())))?;
             let name = path
                 .file_name()

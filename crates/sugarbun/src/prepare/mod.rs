@@ -1,13 +1,14 @@
-//! Preparing a script for the worker. This all runs in the parent, before
-//! the worker exists. Nothing here is sandboxed, so the bundler treats the
-//! project as hostile input.
-//!
-//! Source entry: confine the bundler to the project root, bundle from the
-//! developer's existing `node_modules` (sugarbun never runs a package
-//! manager), run the layer 1 resolve hook and layer 2, and wrap the result.
-//! `.sugar` file: parse, refuse an unknown format, layer 2 on `code`.
+//! Preparing source for a worker. On Linux/macOS the public entry points
+//! re-exec a matching CLI in a disposable helper under fixed time, memory and
+//! input budgets. See [`budget`] and [`with_executable`]. No guest JS or package
+//! manager runs during preparation. Low-level [`swc`] functions are trusted
+//! in-process primitives; their caller must supply an isolation boundary.
+//! Android remains a trusted, in-process embedding target.
 
+pub mod budget;
 pub mod builtins;
+pub(crate) mod process;
+pub use process::{helper_main, with_executable};
 pub mod swc;
 
 use std::any::Any;
@@ -36,14 +37,14 @@ use crate::{Error, FileKind, Result, file_kind};
 
 pub const BUNDLE_URL: &str = "sugarbun:bundle";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Severity {
     Error,
     Warning,
 }
 
 /// One finding from the install, the bundler, or a Node built-in check.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Diagnostic {
     pub severity: Severity,
     pub file: String,
@@ -170,6 +171,20 @@ pub fn check_script(
     source_map: Option<&str>,
     report: &mut dyn FnMut(&Diagnostic),
 ) -> Result<()> {
+    budget::check_size(code.len(), budget::MAX_ARTIFACT_BYTES)?;
+    if let Some(map) = source_map {
+        budget::check_size(map.len(), budget::MAX_ARTIFACT_BYTES)?;
+    }
+    if process::isolated() {
+        process::request(
+            process::Request::Check {
+                code: code.into(),
+                map: source_map.map(str::to_owned),
+            },
+            report,
+        )?;
+        return Ok(());
+    }
     finish(swc::check_script(code, source_map, BUNDLE_URL), report)
 }
 
@@ -206,8 +221,10 @@ fn declares_dependencies(pkg: &serde_json::Value) -> bool {
 /// `node_modules` that is already there.
 fn check_installed(root: &Path) -> Result<()> {
     let pkg_path = root.join("package.json");
-    let Ok(text) = std::fs::read_to_string(&pkg_path) else {
-        return Ok(());
+    let text = match budget::text(&pkg_path, budget::MAX_SOURCE_BYTES) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(prep_err(&pkg_path.display().to_string(), e.to_string())),
     };
     let shown = pkg_path.display().to_string();
     let pkg: serde_json::Value = serde_json::from_str(&text)
@@ -237,7 +254,8 @@ fn check_lockfile(root: &Path) -> Result<()> {
         return Ok(());
     };
     let shown = path.display().to_string();
-    let text = std::fs::read_to_string(&path).map_err(|e| prep_err(&shown, e.to_string()))?;
+    let text = budget::text(&path, budget::MAX_SOURCE_BYTES)
+        .map_err(|e| prep_err(&shown, e.to_string()))?;
     let lock: serde_json::Value = serde_json::from_str(&text)
         .map_err(|e| prep_err(&shown, format!("lockfile is not valid JSON: {e}")))?;
     let mut problems = Vec::new();
@@ -352,6 +370,7 @@ struct NodeBuiltinHook {
     toolkit: bool,
     /// Embedder-supplied modules: bare specifier -> TypeScript source.
     modules: Arc<Vec<(String, String)>>,
+    budget: Mutex<(usize, usize)>,
 }
 
 /// The resolved id of an embedder-supplied module.
@@ -362,7 +381,7 @@ const VIRTUAL_PREFIX: &str = "\0sugarbun-module:";
 const UNAVAILABLE_PREFIX: &str = "\0sugarbun-unavailable:";
 
 /// How to bundle.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct PrepareOptions {
     /// Inspect the entry first (its errors fail the bundle), apply the
     /// toolkit import policy, and record the tools in the artifact.
@@ -398,7 +417,7 @@ impl NodeBuiltinHook {
     fn package_of(&self, importer: &str) -> String {
         let mut dir = Path::new(importer).parent();
         while let Some(d) = dir.filter(|d| d.starts_with(&self.root)) {
-            if let Ok(text) = std::fs::read_to_string(d.join("package.json")) {
+            if let Ok(text) = budget::text(&d.join("package.json"), budget::MAX_SOURCE_BYTES) {
                 if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text)
                     && let Some(n) = v.get("name").and_then(|n| n.as_str())
                 {
@@ -416,7 +435,7 @@ impl NodeBuiltinHook {
 
     /// The first line in the importer that quotes the specifier.
     fn locate(importer: &str, specifier: &str) -> (u32, Option<String>) {
-        let Ok(text) = std::fs::read_to_string(importer) else {
+        let Ok(text) = budget::text(Path::new(importer), budget::MAX_SOURCE_BYTES) else {
             return (0, None);
         };
         for (i, line) in text.lines().enumerate() {
@@ -626,7 +645,26 @@ impl Plugin for NodeBuiltinHook {
             ));
             anyhow::bail!(message);
         }
-        Ok(None)
+        let code = budget::text(Path::new(clean), budget::MAX_SOURCE_BYTES).map_err(|e| {
+            self.found.lock().unwrap().push(Diagnostic::error(
+                &self.display(id),
+                0,
+                0,
+                e.to_string(),
+                None,
+            ));
+            e
+        })?;
+        let mut used = self.budget.lock().unwrap();
+        used.0 += 1;
+        used.1 += code.len();
+        if used.0 > budget::MAX_MODULES || used.1 > budget::MAX_TOTAL_SOURCE_BYTES {
+            anyhow::bail!("preparation exceeds module count or aggregate source byte budget");
+        }
+        Ok(Some(rolldown::plugin::HookLoadOutput {
+            code: code.into(),
+            ..Default::default()
+        }))
     }
 }
 
@@ -664,6 +702,20 @@ pub fn prepare_source_as(
     opts: &PrepareOptions,
     report: &mut dyn FnMut(&Diagnostic),
 ) -> Result<BundleArtifact> {
+    validate_options(opts)?;
+    if process::isolated() {
+        let process::Output::Bundle(a) = process::request(
+            process::Request::Bundle {
+                path: entry.into(),
+                options: opts.clone(),
+            },
+            report,
+        )?
+        else {
+            unreachable!()
+        };
+        return Ok(a);
+    }
     let toolkit = opts.toolkit;
     for (name, _) in &opts.modules {
         if name.is_empty() || name.starts_with('.') || name.starts_with('/') || name.contains('\0')
@@ -713,6 +765,10 @@ pub fn prepare_source_as(
         found: found.clone(),
         toolkit,
         modules: Arc::new(opts.modules.clone()),
+        budget: Mutex::new((
+            opts.modules.len(),
+            opts.modules.iter().map(|(_, s)| s.len()).sum(),
+        )),
     };
     let options = BundlerOptions {
         input: Some(vec![InputItem {
@@ -839,6 +895,9 @@ pub fn prepare_string(
     opts: &PrepareOptions,
     report: &mut dyn FnMut(&Diagnostic),
 ) -> Result<BundleArtifact> {
+    budget::check_size(source.len(), budget::MAX_SOURCE_BYTES)?;
+    budget::check_size(filename.len(), 4096)?;
+    validate_options(opts)?;
     if filename.is_empty()
         || filename.contains('/')
         || filename.starts_with('.')
@@ -848,6 +907,20 @@ pub fn prepare_string(
             "{filename:?}: the source name must be a plain file name ending in .ts, .js, .mjs, or .cjs"
         )));
     }
+    if process::isolated() {
+        let process::Output::Bundle(a) = process::request(
+            process::Request::Source {
+                source: source.into(),
+                name: filename.into(),
+                options: opts.clone(),
+            },
+            report,
+        )?
+        else {
+            unreachable!()
+        };
+        return Ok(a);
+    }
     let dir = private_dir()?;
     let result = (|| {
         std::fs::write(dir.join("package.json"), "{}\n")?;
@@ -856,6 +929,18 @@ pub fn prepare_string(
     })();
     let _ = std::fs::remove_dir_all(&dir);
     result
+}
+
+fn validate_options(opts: &PrepareOptions) -> Result<()> {
+    budget::check_size(opts.modules.len(), budget::MAX_MODULES)?;
+    let mut total = 0usize;
+    for (name, source) in &opts.modules {
+        budget::check_size(name.len(), 4096)?;
+        budget::check_size(source.len(), budget::MAX_SOURCE_BYTES)?;
+        total = total.saturating_add(source.len());
+    }
+    budget::check_size(total, budget::MAX_TOTAL_SOURCE_BYTES)?;
+    Ok(())
 }
 
 fn private_dir() -> Result<PathBuf> {

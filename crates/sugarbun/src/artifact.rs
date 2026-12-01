@@ -20,7 +20,7 @@ use crate::{Error, Result};
 pub const FORMAT: u32 = 1;
 pub const ENGINE_TARGET: &str = "javascriptcore";
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct BundleArtifact {
     pub format: u32,
     pub sugarbun_version: String,
@@ -129,12 +129,50 @@ fn canonical(v: &Value, out: &mut String) {
 /// Parse a `.sugar` file. An unknown `format` is refused. A different
 /// sugarbun version or engine target is logged, not refused.
 pub fn read_sugar(path: &Path) -> Result<BundleArtifact> {
-    let bytes =
-        std::fs::read(path).map_err(|e| Error::Usage(format!("{}: {e}", path.display())))?;
+    use crate::prepare::process::{self, Output, Request};
+    if process::isolated() {
+        let Output::Bundle(a) =
+            process::request(Request::ArtifactPath { path: path.into() }, &mut |_| {})?
+        else {
+            unreachable!()
+        };
+        return Ok(a);
+    }
+    let bytes = crate::prepare::budget::read(path, crate::prepare::budget::MAX_ARTIFACT_BYTES)
+        .map_err(|e| Error::Usage(format!("{}: {e}", path.display())))?;
     parse_sugar(&bytes, &path.display().to_string())
 }
 
 pub fn parse_sugar(bytes: &[u8], name: &str) -> Result<BundleArtifact> {
+    crate::prepare::budget::check_size(bytes.len(), crate::prepare::budget::MAX_ARTIFACT_BYTES)?;
+    crate::prepare::budget::check_size(name.len(), 4096)?;
+    use crate::prepare::process::{self, Output, Request};
+    if process::isolated() {
+        let Output::Bundle(a) = process::request(
+            Request::Artifact {
+                bytes: String::from_utf8(bytes.to_vec())
+                    .map_err(|e| Error::Usage(e.to_string()))?,
+                name: name.into(),
+            },
+            &mut |_| {},
+        )?
+        else {
+            unreachable!()
+        };
+        return Ok(a);
+    }
+    parse_sugar_impl(bytes, name)
+}
+
+/// Instrumentation-only access to the actual parser. The fuzz harness owns
+/// process isolation, memory/input budgets and per-input deadlines.
+#[cfg(fuzzing)]
+#[doc(hidden)]
+pub fn parse_sugar_for_fuzzing(bytes: &[u8], name: &str) -> Result<BundleArtifact> {
+    parse_sugar_impl(bytes, name)
+}
+
+fn parse_sugar_impl(bytes: &[u8], name: &str) -> Result<BundleArtifact> {
     let bad = |m: String| Error::Prepare(vec![Diagnostic::error(name, 0, 0, m, None)]);
     let v: Value =
         serde_json::from_slice(bytes).map_err(|e| bad(format!("not a .sugar file: {e}")))?;
@@ -188,13 +226,6 @@ pub fn parse_sugar(bytes: &[u8], name: &str) -> Result<BundleArtifact> {
     a.engine_target = engine;
     a.hash = hex(&Sha256::digest(bytes));
     Ok(a)
-}
-
-/// Instrumentation-only entry point. The caller must bound hostile input and
-/// enforce memory/time limits. Ordinary builds do not expose this API.
-#[cfg(fuzzing)]
-pub fn parse_sugar_for_fuzzing(bytes: &[u8], name: &str) -> Result<BundleArtifact> {
-    parse_sugar(bytes, name)
 }
 
 #[cfg(test)]

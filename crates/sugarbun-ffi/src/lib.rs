@@ -911,8 +911,10 @@ fn load_with(
         unsafe { *hash_out = ptr::null_mut() };
     }
     let g = unsafe { grants_from(grants) }?;
-    let a = artifact().map_err(|e| (e.exit_code(), e.to_string()))?;
     let mut inner = w.inner.lock().unwrap_or_else(|p| p.into_inner());
+    let a = inner
+        .prepare(artifact)
+        .map_err(|e| (e.exit_code(), e.to_string()))?;
     inner
         .load(&a, &g)
         .map_err(|e| (e.exit_code(), e.to_string()))?;
