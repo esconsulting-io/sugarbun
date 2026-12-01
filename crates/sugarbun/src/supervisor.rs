@@ -753,7 +753,7 @@ pub(crate) fn watch_memory(pid: libc::pid_t, cap: u64, exceeded: &AtomicBool, do
 }
 
 #[cfg(target_os = "macos")]
-fn resident_bytes(pid: libc::pid_t) -> Option<u64> {
+pub(crate) fn resident_bytes(pid: libc::pid_t) -> Option<u64> {
     let mut info: libc::rusage_info_v2 = unsafe { std::mem::zeroed() };
     let r = unsafe {
         libc::proc_pid_rusage(
@@ -772,12 +772,12 @@ fn resident_bytes(pid: libc::pid_t) -> Option<u64> {
 /// heap limit, applied in-process. This stub exists so the watchdog
 /// function still type-checks if a caller reaches it.
 #[cfg(target_os = "android")]
-fn resident_bytes(_pid: libc::pid_t) -> Option<u64> {
+pub(crate) fn resident_bytes(_pid: libc::pid_t) -> Option<u64> {
     None
 }
 
 #[cfg(target_os = "linux")]
-fn resident_bytes(pid: libc::pid_t) -> Option<u64> {
+pub(crate) fn resident_bytes(pid: libc::pid_t) -> Option<u64> {
     let statm = std::fs::read_to_string(format!("/proc/{pid}/statm")).ok()?;
     let mut fields = statm.split_whitespace().skip(1);
     let resident: u64 = fields.next()?.parse().ok()?;
@@ -790,8 +790,7 @@ fn resident_bytes(pid: libc::pid_t) -> Option<u64> {
 /// The parent's fetch threads for one run.
 ///
 /// A slot is taken when a request's thread starts and given back only when
-/// that thread has exited (after it has written its answer and its DNS
-/// helper, if any, is gone). Aborting a request shuts its connection down
+/// that thread has exited. System DNS has a separate process-wide bound. Aborting a request shuts its connection down
 /// but does not free the slot, so fetch-and-abort churn cannot grow the
 /// parent's threads past [`MAX_IN_FLIGHT`].
 #[derive(Default)]
@@ -802,12 +801,13 @@ struct InFlight {
 
 struct Slot {
     agent: ureq::Agent,
+    dns_cancelled: Arc<AtomicBool>,
     aborted: bool,
 }
 
 /// What the parent does with a `Fetch` frame.
 enum Admit {
-    Start(ureq::Agent, Arc<std::sync::atomic::AtomicUsize>),
+    Start(ureq::Agent),
     Refuse(String),
     /// A worker reusing a live id is broken or hostile.
     Hostile,
@@ -826,21 +826,23 @@ impl InFlight {
         if self.started >= MAX_FETCHES_PER_RUN {
             return Admit::Refuse(format!("at most {MAX_FETCHES_PER_RUN} fetch calls per run"));
         }
-        let (agent, helpers) = client.agent();
+        let (agent, dns_cancelled) = client.agent();
         self.started += 1;
         self.slots.insert(
             id,
             Slot {
                 agent: agent.clone(),
+                dns_cancelled,
                 aborted: false,
             },
         );
-        Admit::Start(agent, helpers)
+        Admit::Start(agent)
     }
 
     fn abort(&mut self, id: u32) {
         if let Some(slot) = self.slots.get_mut(&id) {
             slot.aborted = true;
+            slot.dns_cancelled.store(true, Ordering::SeqCst);
             slot.agent.clone().shutdown();
         }
     }
@@ -848,6 +850,7 @@ impl InFlight {
     fn abort_all(&mut self) {
         for slot in self.slots.values_mut() {
             slot.aborted = true;
+            slot.dns_cancelled.store(true, Ordering::SeqCst);
             slot.agent.clone().shutdown();
         }
     }
@@ -978,8 +981,8 @@ impl FetchServer {
         body: Vec<u8>,
     ) -> bool {
         let admitted = self.inflight.lock().unwrap().admit(id, &self.client);
-        let (agent, helpers) = match admitted {
-            Admit::Start(a, h) => (a, h),
+        let agent = match admitted {
+            Admit::Start(a) => a,
             Admit::Refuse(message) => {
                 let msg = ParentMsg::Error { id, message };
                 let _ = protocol::write_frame(&mut *self.writer.lock().unwrap(), &msg, &[]);
@@ -1029,11 +1032,6 @@ impl FetchServer {
                             protocol::write_frame(&mut *w, &ParentMsg::Error { id, message }, &[])
                         }
                     };
-                }
-                // A DNS lookup that timed out is still running on its
-                // helper thread; the slot stays taken until it is gone.
-                while helpers.load(std::sync::atomic::Ordering::SeqCst) > 0 {
-                    thread::sleep(Duration::from_millis(10));
                 }
                 slots.lock().unwrap().slots.remove(&id);
             });

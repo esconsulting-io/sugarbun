@@ -2,9 +2,9 @@
 //!
 //! Two backends, both hand-trimmed and checked in:
 //!
-//! * [`glib`] on Linux: the public GLib API (`jsc/jsc.h`) from the distro
+//! * `glib` on Linux: the public GLib API (`jsc/jsc.h`) from the distro
 //!   `libjavascriptcoregtk-6.0`. `JSEvaluateScript` is never bound here.
-//! * [`apple`] on macOS and Android: the C API (`JavaScriptCore/JavaScript.h`).
+//! * `apple` on macOS and Android: the C API (`JavaScriptCore/JavaScript.h`).
 //!   macOS links the system framework. Android links `libjsc.so` from the
 //!   jsc-android prebuild (see `docs/android.md`). GLib is never linked here.
 //!

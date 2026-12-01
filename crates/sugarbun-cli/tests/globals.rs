@@ -399,3 +399,18 @@ fn import_meta_is_an_object_with_the_bundle_url() {
         serde_json::json!({"url": "sugarbun:bundle", "proto": true, "same": true})
     );
 }
+
+// RUSTSEC-2026-0592: URL.origin must not recursively descend through blob URLs.
+#[test]
+fn nested_blob_origin_is_opaque_without_recursing() {
+    let v = value(
+        r#"export default () => ({
+  nested: new URL('blob:'.repeat(10000) + 'https://example.com/').origin,
+  normal: new URL('blob:https://example.com/id').origin,
+  websocket: new URL('blob:ws://example.com/id').origin,
+})"#,
+    );
+    assert_eq!(v["nested"], "null");
+    assert_eq!(v["normal"], "https://example.com");
+    assert_eq!(v["websocket"], "null");
+}

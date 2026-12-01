@@ -266,10 +266,22 @@ fn call(w: &mut WarmWorker, req: &Value, pending: &Pending, next_id: &mut u64) -
 /// Read stdin on a thread: `host_result` lines answer pending host calls
 /// at once (a call is running then), everything else goes to the main loop.
 fn read_requests(pending: Pending) -> mpsc::Receiver<String> {
-    let (tx, rx) = mpsc::channel();
+    let (tx, rx) = mpsc::sync_channel(1);
     std::thread::spawn(move || {
-        for req in std::io::stdin().lock().lines() {
-            let Ok(req) = req else { break };
+        let mut input = std::io::stdin().lock();
+        loop {
+            let mut bytes = Vec::new();
+            use std::io::Read;
+            let cap = 64 * 1024 * 1024;
+            let Ok(n) = (&mut input).take(cap + 1).read_until(b'\n', &mut bytes) else {
+                break;
+            };
+            if n == 0 || n as u64 > cap {
+                break;
+            }
+            let Ok(req) = String::from_utf8(bytes) else {
+                break;
+            };
             if let Ok(v) = serde_json::from_str::<Value>(&req)
                 && v.get("op").and_then(Value::as_str) == Some("host_result")
             {
@@ -288,7 +300,7 @@ fn read_requests(pending: Pending) -> mpsc::Receiver<String> {
                 }
                 continue;
             }
-            if tx.send(req).is_err() {
+            if tx.try_send(req).is_err() {
                 break;
             }
         }

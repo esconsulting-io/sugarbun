@@ -1,0 +1,2 @@
+/** @description Seed tool */
+export function tool(name: string, count: number = 1): string { return name; }
