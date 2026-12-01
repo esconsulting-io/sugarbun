@@ -48,9 +48,14 @@ def build_wheel(wheel_directory, config_settings=None, metadata_directory=None):
         raise RuntimeError('Custom maturin arguments are unsupported: CLI and extension must share the native build contract')
     _prepare()
     # Linux has an external JSC dependency; never make a manylinux claim.
-    if os.uname().sysname == 'Linux':
+    linux = os.uname().sysname == 'Linux'
+    if linux:
         os.environ['MATURIN_PEP517_ARGS'] = '--compatibility linux'
-    return maturin.build_wheel(wheel_directory, settings, metadata_directory)
+    try:
+        return maturin.build_wheel(wheel_directory, settings, metadata_directory)
+    finally:
+        if linux:
+            os.environ.pop('MATURIN_PEP517_ARGS', None)
 
 
 def build_sdist(sdist_directory, config_settings=None):
