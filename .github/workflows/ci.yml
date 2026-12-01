@@ -81,14 +81,7 @@ jobs:
         with:
           key: ci-android
       - name: Cross-compile and package
-        run: scripts/build-android.sh
-      - uses: actions/upload-artifact@v4
-        with:
-          name: android-libsugarbun
-          path: |
-            dist/sugarbun-*-linux-android.tar.gz
-            dist/sugarbun-*-linux-android.tar.gz.sha256
-          if-no-files-found: error
+        run: SUGARBUN_ANDROID_INTERNAL=1 scripts/build-android.sh
 
   macos:
     name: macOS (Apple Silicon, no cgroup)

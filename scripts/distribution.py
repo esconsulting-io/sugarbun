@@ -6,6 +6,7 @@ resolved target graph (not a claim that every crate survives the linker).
 import argparse
 import hashlib
 import json
+import plistlib
 import re
 import shutil
 import subprocess
@@ -141,8 +142,15 @@ def stage(destination, target, packages, binary=None):
         engine['version'] = output('pkg-config', '--modversion', 'javascriptcoregtk-6.0')
         engine['properties'].append({'name': 'sugarbun:soname', 'value': 'libjavascriptcoregtk-6.0.so.1'})
     elif 'apple' in target:
-        engine['version'] = output('sw_vers', '-productVersion')
-        engine['properties'].append({'name': 'sugarbun:version-kind', 'value': 'build host macOS version; framework updated by Apple'})
+        os_version = output('sw_vers', '-productVersion')
+        info = Path('/System/Library/Frameworks/JavaScriptCore.framework/Resources/Info.plist')
+        if info.is_file():
+            engine['version'] = str(plistlib.loads(info.read_bytes())['CFBundleVersion'])
+            engine['properties'].append({'name': 'sugarbun:version-kind', 'value': 'Apple JavaScriptCore framework CFBundleVersion'})
+        else:
+            engine['version'] = os_version
+            engine['properties'].append({'name': 'sugarbun:version-kind', 'value': 'macOS version fallback; framework plist unavailable'})
+        engine['properties'].append({'name': 'sugarbun:build-host-macos', 'value': os_version})
     components.append(engine)
     version = next(p['version'] for p in metadata['packages'] if p['name'] == 'sugarbun')
     root = {'type': 'application', 'bom-ref': 'sugarbun-distribution', 'name': 'sugarbun', 'version': version,

@@ -1,7 +1,7 @@
 name: release
 
-# Builds the Linux wheels, the sdist, the Linux CLI tarballs, and the Android
-# libsugarbun.so tarballs, smoke-tests the Linux artifacts, and on a version
+# Builds Linux wheels, the sdist, desktop CLI tarballs and internal Android
+# compatibility checks, smoke-tests the Linux artifacts, and on a version
 # tag publishes them to a GitHub Release (and to PyPI once vars.PYPI_PUBLISH
 # is 'true'). docs/releasing.md is the runbook. Android is cross-compiled;
 # the device check is docs/android.md, not this workflow.
@@ -41,9 +41,10 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   # The CLI links the distro libjavascriptcoregtk-6.0 and is built on Ubuntu
-  # 24.04 (glibc 2.39), so that is the honest manylinux floor. The build fails
-  # if either the CLI or the extension needs a newer glibc symbol.
-  MANYLINUX: manylinux_2_39
+  # 24.04 (glibc 2.39). External JSC requires a platform-specific Linux tag;
+  # the glibc ceiling is an additional tested-host contract, not manylinux.
+  LINUX_COMPATIBILITY: linux
+  CARGO_BUILD_JOBS: '2'
   GLIBC_CEILING: '2.39'
   MATURIN_VERSION: '1.15.0'
 
@@ -157,10 +158,10 @@ jobs:
       - name: Install maturin
         run: |
           python3 -m venv "$RUNNER_TEMP/venv"
-          "$RUNNER_TEMP/venv/bin/pip" install -q "maturin==$MATURIN_VERSION"
+          "$RUNNER_TEMP/venv/bin/pip" install -q "maturin==$MATURIN_VERSION" "build==1.3.0" "packaging>=24"
           echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
       - name: Build the wheel with the CLI inside (scripts/build-wheel.sh)
-        run: scripts/build-wheel.sh --compatibility "$MANYLINUX" --out "$GITHUB_WORKSPACE/dist"
+        run: scripts/build-wheel.sh --compatibility "$LINUX_COMPATIBILITY" --out "$GITHUB_WORKSPACE/dist"
       - name: Check the glibc ceiling and the JavaScriptCore link
         run: |
           cli=target/release/sugarbun
@@ -170,12 +171,12 @@ jobs:
             max=$(objdump -T "$f" | grep -o 'GLIBC_[0-9][0-9.]*' | sed 's/GLIBC_//' | sort -uV | tail -1)
             echo "$f needs glibc $max"
             if [[ "$(printf '%s\n%s\n' "$max" "$GLIBC_CEILING" | sort -V | tail -1)" != "$GLIBC_CEILING" ]]; then
-              echo "::error::$f needs glibc $max, above the $MANYLINUX tag"
+              echo "::error::$f needs glibc $max, above the declared $GLIBC_CEILING ceiling"
               exit 1
             fi
           done
           wheel=$(ls dist/*.whl)
-          [[ "$wheel" == *"-cp39-abi3-${MANYLINUX}_${{ matrix.arch }}.whl" ]] || { echo "::error::unexpected wheel name $wheel"; exit 1; }
+          [[ "$wheel" == *"-cp39-abi3-${LINUX_COMPATIBILITY}_${{ matrix.arch }}.whl" ]] || { echo "::error::unexpected wheel name $wheel"; exit 1; }
           unzip -l "$wheel" | grep -q 'sugarbun/_bin/sugarbun$' || { echo "::error::$wheel does not carry the CLI"; exit 1; }
       - name: Package the CLI tarball
         run: |
@@ -194,18 +195,23 @@ jobs:
     runs-on: ubicloud-standard-2
     steps:
       - uses: actions/checkout@v4
+      - name: Install native source-build prerequisites
+        run: sudo apt-get update && sudo apt-get install -y libjavascriptcoregtk-6.0-dev python3-venv
       - name: Toolchain
         run: rustup show
       - name: Build the sdist
         run: |
           python3 -m venv "$RUNNER_TEMP/venv"
-          "$RUNNER_TEMP/venv/bin/pip" install -q "maturin==$MATURIN_VERSION"
-          (cd bindings/python && "$RUNNER_TEMP/venv/bin/maturin" sdist --out "$GITHUB_WORKSPACE/dist")
+          "$RUNNER_TEMP/venv/bin/pip" install -q "maturin==$MATURIN_VERSION" "build==1.3.0" "packaging>=24"
+          PATH="$RUNNER_TEMP/venv/bin:$PATH" scripts/build-sdist.sh "$GITHUB_WORKSPACE/dist"
       - name: Build a wheel from the sdist (outside the repo, pinned toolchain)
         run: |
           toolchain=$(python3 -c 'import tomllib; print(tomllib.load(open("rust-toolchain.toml","rb"))["toolchain"]["channel"])')
           cd "$RUNNER_TEMP"
           RUSTUP_TOOLCHAIN="$toolchain" "$RUNNER_TEMP/venv/bin/pip" wheel -q --no-deps -w from-sdist "$GITHUB_WORKSPACE"/dist/*.tar.gz
+          "$RUNNER_TEMP/venv/bin/pip" install --no-deps from-sdist/*.whl
+          "$RUNNER_TEMP/venv/bin/python" "$GITHUB_WORKSPACE/scripts/smoke-installed.py"
+          "$RUNNER_TEMP/venv/bin/python" "$GITHUB_WORKSPACE/scripts/check-distributions.py" "$GITHUB_WORKSPACE"/dist/*.tar.gz from-sdist/*.whl
           ls -l from-sdist
           (cd "$GITHUB_WORKSPACE/dist" && for s in *.tar.gz; do sha256sum "$s" > "$s.sha256"; done)
       - uses: actions/upload-artifact@v4
@@ -422,14 +428,7 @@ jobs:
         with:
           key: release-android
       - name: Cross-compile and package
-        run: scripts/build-android.sh
-      - uses: actions/upload-artifact@v4
-        with:
-          name: android
-          path: |
-            dist/sugarbun-*-linux-android.tar.gz
-            dist/sugarbun-*-linux-android.tar.gz.sha256
-          if-no-files-found: error
+        run: SUGARBUN_ANDROID_INTERNAL=1 scripts/build-android.sh
 
   assemble:
     name: Assemble release assets
@@ -446,7 +445,7 @@ jobs:
       - name: Collect and write SHA256SUMS
         run: |
           mkdir dist
-          for d in parts/linux-* parts/sdist parts/macos parts/android; do
+          for d in parts/linux-* parts/sdist parts/macos; do
             if [[ -d "$d" ]]; then cp "$d"/* dist/; fi
           done
           rm -f dist/*.sha256
@@ -518,9 +517,14 @@ jobs:
           VERSION: ${{ needs.plan.outputs.version }}
         run: |
           mkdir dist
-          cp assets/*.whl dist/
-          if [[ "$INCLUDE_SDIST" == "true" ]]; then
-            cp "assets/sugarbun-$VERSION.tar.gz" dist/
+          # linux_* wheels have external distro dependencies and are not PyPI assets.
+          if [[ "$INCLUDE_SDIST" != "true" ]]; then
+            echo '::error::Set PYPI_INCLUDE_SDIST=true for the verified source route; this transitional workflow has no PyPI-compatible binary wheels.'
+            exit 1
           fi
+          python3 -m venv "$RUNNER_TEMP/version-venv"
+          "$RUNNER_TEMP/version-venv/bin/pip" install -q "packaging>=24"
+          py_version=$("$RUNNER_TEMP/version-venv/bin/python" -c 'import os; from packaging.version import Version; print(Version(os.environ["VERSION"]))')
+          cp "assets/sugarbun-$py_version.tar.gz" dist/
           ls -l dist
       - uses: pypa/gh-action-pypi-publish@release/v1
