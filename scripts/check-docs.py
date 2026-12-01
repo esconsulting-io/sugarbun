@@ -43,7 +43,7 @@ def static_checks(links_only=False):
     # Also works in an extracted source distribution without .git.
     files = [ROOT / 'README.md', ROOT / 'CONTRIBUTING.md', ROOT / 'SECURITY.md', ROOT / 'CHANGELOG.md']
     for directory in ('docs', 'examples', 'bindings', 'bench', '.github', 'scripts', 'crates'):
-        files.extend(p for p in (ROOT/directory).rglob('*.md') if not any(x in p.parts for x in ('node_modules', '.venv', 'target', '_distribution')))
+        files.extend(p for p in (ROOT/directory).rglob('*.md') if not any(x in p.relative_to(ROOT).parts for x in ('node_modules', '.venv', 'target', '_distribution')))
     failures, links = [], 0
     for path in files:
         text = path.read_text()
