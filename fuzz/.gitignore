@@ -1,0 +1,3 @@
+/artifacts/
+/target/
+# Generated mutations go to an ephemeral copy; committed seeds stay reviewable.

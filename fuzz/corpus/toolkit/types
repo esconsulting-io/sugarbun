@@ -1,0 +1,5 @@
+/** A tool with nested schema and tags.
+ * @param opts - options
+ * @allowNet example.com
+ */
+export async function collect(opts: { names: string[]; mode?: 'one' | 'all' }, n = 3) { return opts; }

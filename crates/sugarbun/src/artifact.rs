@@ -190,6 +190,13 @@ pub fn parse_sugar(bytes: &[u8], name: &str) -> Result<BundleArtifact> {
     Ok(a)
 }
 
+/// Instrumentation-only entry point. The caller must bound hostile input and
+/// enforce memory/time limits. Ordinary builds do not expose this API.
+#[cfg(fuzzing)]
+pub fn parse_sugar_for_fuzzing(bytes: &[u8], name: &str) -> Result<BundleArtifact> {
+    parse_sugar(bytes, name)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
