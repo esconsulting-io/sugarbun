@@ -51,7 +51,7 @@ env:
 jobs:
   plan:
     name: Plan (version, mode, optional jobs)
-    runs-on: ubicloud-standard-2
+    runs-on: ubuntu-24.04
     outputs:
       version: ${{ steps.plan.outputs.version }}
       tag: ${{ steps.plan.outputs.tag }}
@@ -140,9 +140,9 @@ jobs:
       matrix:
         include:
           - arch: x86_64
-            runner: ubicloud-standard-2
+            runner: ubuntu-24.04
           - arch: aarch64
-            runner: ubicloud-standard-2-arm
+            runner: ubuntu-24.04-arm
     env:
       VERSION: ${{ needs.plan.outputs.version }}
       TARGET: ${{ matrix.arch }}-unknown-linux-gnu
@@ -192,13 +192,15 @@ jobs:
   sdist:
     name: sdist
     needs: plan
-    runs-on: ubicloud-standard-2
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - name: Install native source-build prerequisites
         run: sudo apt-get update && sudo apt-get install -y libjavascriptcoregtk-6.0-dev python3-venv
       - name: Toolchain
         run: rustup show
+      - name: Prepare strict Linux namespace support
+        run: scripts/setup-ci-userns.sh
       - name: Build the sdist
         run: |
           python3 -m venv "$RUNNER_TEMP/venv"
@@ -224,15 +226,17 @@ jobs:
     name: Smoke ${{ matrix.arch }} on ${{ matrix.os }}
     needs: [plan, linux]
     runs-on: ${{ matrix.runner }}
-    container: ${{ matrix.container }}
+    container:
+      image: ${{ matrix.container }}
+      options: ${{ matrix.container != '' && '--security-opt seccomp=unconfined --security-opt apparmor=unconfined' || '' }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - { arch: x86_64, runner: ubicloud-standard-2, os: Ubuntu 24.04, container: '' }
-          - { arch: aarch64, runner: ubicloud-standard-2-arm, os: Ubuntu 24.04, container: '' }
-          - { arch: x86_64, runner: ubicloud-standard-2, os: Debian 13, container: 'debian:trixie' }
-          - { arch: aarch64, runner: ubicloud-standard-2-arm, os: Debian 13, container: 'debian:trixie' }
+          - { arch: x86_64, runner: ubuntu-24.04, os: Ubuntu 24.04, container: '' }
+          - { arch: aarch64, runner: ubuntu-24.04-arm, os: Ubuntu 24.04, container: '' }
+          - { arch: x86_64, runner: ubuntu-24.04, os: Debian 13, container: 'debian:trixie' }
+          - { arch: aarch64, runner: ubuntu-24.04-arm, os: Debian 13, container: 'debian:trixie' }
     env:
       VERSION: ${{ needs.plan.outputs.version }}
       TARGET: ${{ matrix.arch }}-unknown-linux-gnu
@@ -254,6 +258,8 @@ jobs:
         working-directory: dist
         shell: bash
         run: sha256sum -c ./*.sha256
+      - name: Prepare strict Linux namespace support
+        run: scripts/setup-ci-userns.sh
       - name: CLI from the tarball
         shell: bash
         run: |
@@ -418,7 +424,7 @@ jobs:
   android:
     name: Android libsugarbun.so (aarch64 + x86_64)
     needs: plan
-    runs-on: ubicloud-standard-2
+    runs-on: ubuntu-24.04
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
@@ -437,7 +443,7 @@ jobs:
       !cancelled() &&
       needs.linux.result == 'success' && needs.sdist.result == 'success' && needs.smoke.result == 'success' &&
       needs.android.result == 'success' && needs.macos.result == 'success'
-    runs-on: ubicloud-standard-2
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/download-artifact@v4
         with:
@@ -472,7 +478,7 @@ jobs:
     name: GitHub Release
     needs: [plan, assemble]
     if: needs.plan.outputs.dry_run == 'false' && needs.assemble.result == 'success'
-    runs-on: ubicloud-standard-2
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
       contents: write
@@ -500,7 +506,7 @@ jobs:
     name: PyPI (Trusted Publishing)
     needs: [plan, github-release]
     if: needs.plan.outputs.dry_run == 'false' && vars.PYPI_PUBLISH == 'true'
-    runs-on: ubicloud-standard-2
+    runs-on: ubuntu-24.04
     environment:
       name: pypi
       url: https://pypi.org/project/sugarbun/${{ needs.plan.outputs.version }}/

@@ -27,7 +27,7 @@ concurrency:
 jobs:
   linux:
     name: Linux (Ubuntu 24.04, full suite in a delegated cgroup)
-    runs-on: ubicloud-standard-2
+    runs-on: ubuntu-24.04
     if: github.event_name == 'pull_request' && !github.event.pull_request.draft
     timeout-minutes: 30
     steps:
@@ -45,15 +45,19 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: ci-linux
+      - name: Prepare strict Linux namespace support
+        run: scripts/setup-ci-userns.sh
       - name: scripts/ci.sh
         run: scripts/ci.sh
 
   debian-13:
     name: Debian 13 pin (build + engine tests)
-    runs-on: ubicloud-standard-2
+    runs-on: ubuntu-24.04
     if: github.event_name == 'pull_request' && !github.event.pull_request.draft
     timeout-minutes: 30
-    container: debian:trixie
+    container:
+      image: debian:trixie
+      options: --security-opt seccomp=unconfined --security-opt apparmor=unconfined
     steps:
       - name: Install build dependencies
         run: |
@@ -70,7 +74,7 @@ jobs:
 
   android:
     name: Android (libsugarbun.so, aarch64 + x86_64)
-    runs-on: ubicloud-standard-2
+    runs-on: ubuntu-24.04
     if: github.event_name != 'pull_request'
     timeout-minutes: 30
     steps:
