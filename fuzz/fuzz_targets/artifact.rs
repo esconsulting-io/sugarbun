@@ -1,7 +1,15 @@
 #![no_main]
 use libfuzzer_sys::fuzz_target;
-use sugarbun::artifact::parse_sugar;
+use sugarbun::artifact::parse_sugar_for_fuzzing as parse_sugar;
+static PARSER_REACHED: std::sync::Once = std::sync::Once::new();
 fuzz_target!(|data: &[u8]| {
+    PARSER_REACHED.call_once(|| {
+        let seed = sugarbun::artifact::BundleArtifact::new("42".into(), None, vec![]);
+        assert_eq!(
+            parse_sugar(&seed.to_bytes(), "seed.sugar").unwrap().code,
+            "42"
+        );
+    });
     if data.len() > 65536 {
         return;
     }

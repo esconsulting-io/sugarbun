@@ -58,6 +58,7 @@ jobs:
           key: security-${{ matrix.check }}
           workspaces: |
             . -> target/security-asan
+            . -> target/security-helper
             fuzz -> ../target/security-fuzz
           save-if: ${{ github.event_name == 'push' }}
       - name: Native ownership and JavaScriptCore boundary under ASan

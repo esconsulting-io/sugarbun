@@ -92,8 +92,12 @@ This rebuilds Rust code and the Rust standard library with AddressSanitizer and
 runs the in-process JavaScriptCore binding tests plus the C ABI allocation/error
 ownership regressions. These repeatedly allocate, read and free returned
 strings and artifact buffers through the exported C interface, including rejected
-null inputs. No
-worker or delegated cgroup is needed. It complements the ordinary C harness and
+null inputs. No delegated cgroup is needed. A matching ordinary CLI is built in
+`target/security-helper` and selected with `SUGARBUN_CLI` for preparation
+subprocesses. Those helpers keep their production resource budgets and are not
+ASan-instrumented; the calling C ABI allocation/ownership boundary is. Direct
+parser fuzz targets provide instrumented parser coverage. These complement the
+ordinary C harness and
 subprocess integration suite; it does not replace them.
 
 The system JavaScriptCore library is **not rebuilt with instrumentation**, so this
