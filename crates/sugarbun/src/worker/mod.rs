@@ -123,11 +123,22 @@ impl std::ops::Deref for Inbox {
 }
 
 fn worker(mut chan: UnixStream) -> Result<i32, String> {
-    crate::confinement::install()?;
     let (init, _): (Init, Vec<u8>) = protocol::read_frame(&mut chan, usize::MAX)
         .map_err(|e| format!("reading the init frame: {e}"))?
         .ok_or("the supervisor closed the channel before sending the script")?;
 
+    if let Err(message) = crate::confinement::install() {
+        if init.mode == Mode::Warm {
+            let _ = protocol::write_frame(
+                &mut chan,
+                &WorkerMsg::StartupFailed {
+                    message: message.clone(),
+                },
+                &[],
+            );
+        }
+        return Err(message);
+    }
     if init.mode == Mode::Warm {
         protocol::write_frame(&mut chan, &WorkerMsg::Ready {}, &[])
             .map_err(|e| format!("announcing confined worker readiness: {e}"))?;
