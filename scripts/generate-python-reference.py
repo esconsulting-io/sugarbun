@@ -10,8 +10,16 @@ OUTPUT = ROOT / 'docs/reference/python.md'
 
 def generate():
     module = ast.parse(SOURCE.read_text())
-    names = next(ast.literal_eval(n.value) for n in module.body
-                 if isinstance(n, ast.Assign) and any(isinstance(t, ast.Name) and t.id == '__all__' for t in n.targets))
+    public_lists = [n.value for n in module.body
+                    if isinstance(n, ast.Assign) and any(isinstance(t, ast.Name) and t.id == '__all__' for t in n.targets)]
+    if len(public_lists) != 1:
+        raise SystemExit(f'{SOURCE}: expected exactly one top-level literal __all__ list')
+    try:
+        names = ast.literal_eval(public_lists[0])
+    except (ValueError, TypeError) as error:
+        raise SystemExit(f'{SOURCE}: __all__ must be a literal list of public names') from error
+    if not isinstance(names, list) or not all(isinstance(name, str) for name in names):
+        raise SystemExit(f'{SOURCE}: __all__ must be a list of strings')
     nodes = {n.name: n for n in module.body if isinstance(n, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef))}
     lines = ['# Python API reference', '',
              'Generated from the public Python module by `scripts/generate-python-reference.py`.',
