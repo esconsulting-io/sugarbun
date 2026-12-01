@@ -53,6 +53,20 @@ cargo build --locked --release -p sugarbun-cli
 export PATH="$PWD/target/release:$PATH"
 sugarbun --version
 sugarbun info
+```
+
+Before the first Linux evaluation, the host must provide Linux 6.2+ with
+Landlock ABI >=3 enabled, seccomp, and permitted user/network namespaces.
+Ubuntu 24.04 may additionally require per-executable AppArmor authorization.
+Follow the [scoped Linux deployment setup](guides/deployment.md#linux-user-namespace-policy),
+which installs the binary at `/usr/local/bin/sugarbun`, authorizes only that path
+and checks `info`. The strict confinement probe must report available with all
+three layers active. No compatibility fallback is selected for this tutorial.
+macOS uses its documented process/watchdog boundary and can continue directly.
+
+After that host setup:
+
+```sh
 sugarbun eval '1 + 1'
 # stdout: 2
 ```
@@ -72,12 +86,14 @@ python3 -m venv .venv
 . .venv/bin/activate
 python -m pip install maturin
 (cd bindings/python && maturin develop --release)
-export SUGARBUN_CLI="$PWD/target/release/sugarbun"
+export SUGARBUN_CLI="${SUGARBUN_CLI:-$PWD/target/release/sugarbun}"
 python -c 'import sugarbun; print(sugarbun.Context().eval("1 + 1"))'
 # 2
 ```
 
-The source binding uses the CLI you just built. CLI discovery in Python is:
+The source binding uses the CLI you just built. Keep the authorized
+`/usr/local/bin/sugarbun` override when following the Ubuntu AppArmor setup;
+pointing back at an unauthorized build path would fail strict startup. CLI discovery in Python is:
 explicit `cli=`, then `SUGARBUN_CLI`, then a packaged `sugarbun/_bin/sugarbun`,
 then PATH. A missing CLI raises `CliNotFoundError`. Match binding and CLI versions.
 Use [the Python tutorial](guides/python.md) next.
