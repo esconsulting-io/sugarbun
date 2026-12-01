@@ -34,7 +34,8 @@ jobs:
           python-version: '3.12'
       - name: Validate workflow syntax and security topology
         run: |
-          go install github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
+          # v1.7.12, pinned commit; Go checksum database verification stays enabled.
+          go install github.com/rhysd/actionlint/cmd/actionlint@914e7df21a07ef503a81201c76d2b11c789d3fca
           "$(go env GOPATH)/bin/actionlint"
           python3 -m pip install packaging PyYAML
           python3 -m unittest discover -s scripts/tests -v

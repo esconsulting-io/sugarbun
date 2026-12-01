@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Run the public API suite against a wheel installed in the supplied Python.
-# Copy only tests and their HTTPS fixture, then leave the source checkout.
+# Mirror the tests/../../../bench fixture layout in a fresh directory,
+# copying only tests and their HTTPS server, then leave the source checkout.
 set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 python=$(command -v "${1:-python3}")

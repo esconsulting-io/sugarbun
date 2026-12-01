@@ -33,6 +33,7 @@ env:
 jobs:
   plan:
     name: Plan (version, mode, optional jobs)
+    timeout-minutes: 5
     runs-on: ubuntu-24.04
     outputs:
       version: ${{ steps.plan.outputs.version }}
@@ -244,6 +245,7 @@ jobs:
 
   smoke:
     name: Smoke ${{ matrix.arch }} on ${{ matrix.os }}
+    timeout-minutes: 15
     needs: [plan, linux]
     runs-on: ${{ matrix.runner }}
     container:
@@ -321,7 +323,7 @@ jobs:
 
   wheel-api:
     name: Installed wheel (${{ matrix.platform.artifact }}, Python ${{ matrix.python }})
-    needs: [plan, linux, macos]
+    needs: [plan, validate, assurance, linux, macos]
     runs-on: ${{ matrix.platform.runner }}
     timeout-minutes: 15
     strategy:
@@ -365,6 +367,8 @@ jobs:
 
   macos:
     name: macOS native (${{ matrix.target }})
+    # Dry runs need no approval/secrets; the signing step is disabled below.
+    # Real releases always select the protected, tag-only release environment.
     environment: ${{ needs.plan.outputs.dry_run == 'false' && 'release' || 'release-dry-run' }}
     needs: [plan, validate, assurance]
     runs-on: ${{ matrix.runner }}
@@ -504,6 +508,7 @@ jobs:
 
   assemble:
     name: Assemble release assets
+    timeout-minutes: 15
     needs: [plan, validate, assurance, linux, sdist, smoke, wheel-api, macos]
     runs-on: ubuntu-24.04
     steps:
@@ -603,6 +608,7 @@ jobs:
 
   pypi:
     name: PyPI (Trusted Publishing)
+    timeout-minutes: 15
     needs: [plan, validate, assurance, github-release]
     if: needs.plan.outputs.dry_run == 'false' && vars.PYPI_PUBLISH == 'true'
     runs-on: ubuntu-24.04
