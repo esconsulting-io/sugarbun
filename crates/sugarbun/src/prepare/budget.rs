@@ -35,3 +35,52 @@ pub fn stream(reader: impl Read, cap: usize) -> io::Result<Vec<u8>> {
     check_size(bytes.len(), cap)?;
     Ok(bytes)
 }
+
+/// Bound the wire allocation while serializing, including JSON escape
+/// expansion. Never build an oversized intermediate Vec just to measure it.
+pub(crate) fn encode(value: &impl serde::Serialize, cap: usize) -> io::Result<Vec<u8>> {
+    struct Bounded {
+        bytes: Vec<u8>,
+        cap: usize,
+    }
+    impl io::Write for Bounded {
+        fn write(&mut self, input: &[u8]) -> io::Result<usize> {
+            let needed = self.bytes.len().saturating_add(input.len());
+            check_size(needed, self.cap)?;
+            if needed > self.bytes.capacity() {
+                let capacity = needed
+                    .max(self.bytes.capacity().saturating_mul(2))
+                    .min(self.cap);
+                self.bytes
+                    .try_reserve_exact(capacity - self.bytes.len())
+                    .map_err(io::Error::other)?;
+            }
+            self.bytes.extend_from_slice(input);
+            Ok(input.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut out = Bounded {
+        bytes: Vec::new(),
+        cap,
+    };
+    serde_json::to_writer(&mut out, value).map_err(io::Error::other)?;
+    Ok(out.bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn escape_expansion_is_stopped_at_the_wire_budget() {
+        assert!(
+            encode(&"\0".repeat(1024), 1024)
+                .unwrap_err()
+                .to_string()
+                .contains("budget")
+        );
+        assert_eq!(encode(&"ok", 4).unwrap(), b"\"ok\"");
+    }
+}

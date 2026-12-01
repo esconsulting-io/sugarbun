@@ -3,12 +3,17 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 use sugarbun::{BundleOptions, Grants};
 
+// These independent cases share the host's intentional two-helper admission
+// budget. Serialize fixtures, not the production implementation or whole suite.
+static PREPARATION_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn prepare<T>(f: impl FnOnce() -> T) -> T {
     sugarbun::prepare::with_executable(Some(Path::new(env!("CARGO_BIN_EXE_sugarbun"))), f)
 }
 
 #[test]
 fn filenames_are_validated_before_any_host_write() {
+    let _fixture = PREPARATION_TEST.lock().unwrap_or_else(|e| e.into_inner());
     let dir = tempfile::tempdir().unwrap();
     let sentinel = dir.path().join("sentinel.ts");
     std::fs::write(&sentinel, "unchanged").unwrap();
@@ -32,6 +37,7 @@ fn filenames_are_validated_before_any_host_write() {
 
 #[test]
 fn source_artifact_modules_and_deep_parser_input_are_bounded() {
+    let _fixture = PREPARATION_TEST.lock().unwrap_or_else(|e| e.into_inner());
     let dir = tempfile::tempdir().unwrap();
     for (name, cap) in [
         ("huge.ts", sugarbun::prepare::budget::MAX_SOURCE_BYTES),
@@ -87,6 +93,7 @@ fn source_artifact_modules_and_deep_parser_input_are_bounded() {
 
 #[test]
 fn explicit_worker_executable_also_drives_warm_preparation() {
+    let _fixture = PREPARATION_TEST.lock().unwrap_or_else(|e| e.into_inner());
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("tool.ts");
     std::fs::write(&path, "export function answer() { return 42 }").unwrap();
@@ -110,6 +117,7 @@ fn explicit_worker_executable_also_drives_warm_preparation() {
 
 #[test]
 fn source_name_and_temp_files_survive_only_for_the_helper_lifetime() {
+    let _fixture = PREPARATION_TEST.lock().unwrap_or_else(|e| e.into_inner());
     let result = prepare(|| {
         sugarbun::bundle_source(
             "export default () => 7",
@@ -124,6 +132,7 @@ fn source_name_and_temp_files_survive_only_for_the_helper_lifetime() {
 
 #[test]
 fn parent_lifetime_channel_cancels_helper_and_removes_private_source() {
+    let _fixture = PREPARATION_TEST.lock().unwrap_or_else(|e| e.into_inner());
     use std::os::fd::AsRawFd;
     use std::os::unix::process::CommandExt;
     use std::process::{Command, Stdio};
@@ -176,6 +185,7 @@ fn parent_lifetime_channel_cancels_helper_and_removes_private_source() {
 
 #[test]
 fn preparation_watchdog_kills_memory_and_deadline_faults() {
+    let _fixture = PREPARATION_TEST.lock().unwrap_or_else(|e| e.into_inner());
     use std::os::unix::fs::PermissionsExt;
     use std::process::Command;
     let python = Command::new("python3")
