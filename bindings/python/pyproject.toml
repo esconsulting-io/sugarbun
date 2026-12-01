@@ -5,7 +5,7 @@ backend-path = ["."]
 
 [project]
 name = "sugarbun"
-version = "0.1.0-rc.1"
+version = "0.1.0-rc.2"
 description = "Run one sandboxed TypeScript or JavaScript tool and get JSON back"
 license = "MIT"
 license-files = ["LICENSE"]
