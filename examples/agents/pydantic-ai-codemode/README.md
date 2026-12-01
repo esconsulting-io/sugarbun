@@ -20,7 +20,7 @@ uv sync                                     # pydantic-ai, and sugarbun built fr
 export OPENROUTER_API_TOKEN=...             # your OpenRouter key
 ```
 
-`uv sync` installs the `sugarbun` Python package from this repository: `[tool.uv.sources]` points it at `../../../bindings/python`, and uv builds it with maturin. That build is the Python binding only. It does not contain the CLI, so `SUGARBUN_CLI` tells it where the CLI is. A wheel from `scripts/build-wheel.sh` carries the CLI inside, and then `SUGARBUN_CLI` is not needed.
+`uv sync` installs the `sugarbun` Python package from this repository: `[tool.uv.sources]` points it at `../../../bindings/python`, and uv invokes its build backend. The source package builds the extension and bundled CLI. The explicit `SUGARBUN_CLI` above selects your development CLI so the example tests the binary you just built; remove that override to use the packaged binary. Direct `maturin develop` remains an extension-only developer path.
 
 On Linux, run the commands below inside the delegated cgroup: prefix them with `../../../scripts/setup-cgroup.sh --`.
 

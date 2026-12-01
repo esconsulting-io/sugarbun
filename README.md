@@ -62,6 +62,6 @@ Report reproducible bugs or propose changes in
 [GitHub issues](https://github.com/esconsulting-io/sugarbun/issues). For
 vulnerabilities, follow [SECURITY.md](SECURITY.md) instead of posting publicly.
 No response time or long-term support period is promised for this prerelease.
-SugarBun is a project of [esconsulting-io](https://github.com/esconsulting-io),
+SugarBun is a project of [ES Consulting](https://github.com/esconsulting-io),
 licensed under [MIT](LICENSE). Linked and bundled dependencies retain their
 own licenses; see [licensing](docs/design.md#licensing).

@@ -22,7 +22,7 @@ uv sync                                     # pydantic-ai, networkx, matplotlib,
 export OPENROUTER_API_KEY=...               # your OpenRouter key (OPENROUTER_API_TOKEN works too)
 ```
 
-`uv sync` builds the `sugarbun` Python package from `../../../bindings/python` with maturin. That build does not contain the CLI, so `SUGARBUN_CLI` tells it where the CLI is. On Linux, run the commands below inside the delegated cgroup by prefixing them with `../../../scripts/setup-cgroup.sh --`.
+`uv sync` builds the `sugarbun` Python package from `../../../bindings/python` through its source-package backend, including the CLI. The explicit `SUGARBUN_CLI` selects the development CLI built above; remove it to use the packaged binary. On Linux, run the commands below inside the delegated cgroup by prefixing them with `../../../scripts/setup-cgroup.sh --`.
 
 ## Run
 
