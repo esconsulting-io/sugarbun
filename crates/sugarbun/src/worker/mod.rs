@@ -1,8 +1,8 @@
 //! The worker process: one context, one script, then exit. Or, as a warm
 //! worker, one bundle and a brand-new context for every call.
 //!
-//! The supervisor re-execs the sugarbun binary with `--worker`, an empty
-//! environment, and the channel on descriptor [`WORKER_FD`]. The worker has
+//! The supervisor re-execs the sugarbun binary with `--worker`, a cleared
+//! environment with fixed internal settings, and the channel on descriptor [`WORKER_FD`]. The worker has
 //! no HTTP client. `fetch` writes a frame to the parent and the job pump
 //! settles the promise when the response frame arrives.
 //!
@@ -19,10 +19,9 @@ pub mod crypto;
 use std::cell::{Cell, RefCell};
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet};
-use std::io::{Read, Write};
+use std::io::Write;
 use std::os::fd::FromRawFd;
 use std::os::unix::net::UnixStream;
-use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -30,7 +29,6 @@ use std::time::{Duration, Instant};
 use base64::Engine as _;
 
 use crate::engine::{Context, HostResult, Throw, Value};
-use crate::permissions::{ReadDenied, check_read};
 use crate::protocol::{
     self, CallStatus, Init, MAX_IN_FLIGHT, Mode, ParentMsg, WORKER_FD, WorkerMsg,
 };
@@ -92,13 +90,13 @@ struct State {
     timer_seq: u64,
     outcome: Option<Outcome>,
     env: HashMap<String, Option<String>>,
-    read_prefixes: Vec<PathBuf>,
     max_body: usize,
     /// Warm calls keep their console output here (capped) instead of
     /// writing it to the process's stderr.
     capture: Option<HeadTail>,
     /// The `pending` ids that are host calls rather than fetches.
     host_calls: HashSet<u32>,
+    reads: Rc<mpsc::Receiver<(ParentMsg, Vec<u8>)>>,
 }
 
 /// One evaluation: what to run and under which grants.
@@ -109,26 +107,45 @@ struct Job<'a> {
     args: Option<&'a str>,
     export: Option<&'a str>,
     env: &'a [(String, Option<String>)],
-    read_prefixes: &'a [String],
     max_body: usize,
     capture: Option<usize>,
 }
 
-type Inbox = mpsc::Receiver<(ParentMsg, Vec<u8>)>;
+struct Inbox {
+    events: mpsc::Receiver<(ParentMsg, Vec<u8>)>,
+    reads: Rc<mpsc::Receiver<(ParentMsg, Vec<u8>)>>,
+}
+impl std::ops::Deref for Inbox {
+    type Target = mpsc::Receiver<(ParentMsg, Vec<u8>)>;
+    fn deref(&self) -> &Self::Target {
+        &self.events
+    }
+}
 
 fn worker(mut chan: UnixStream) -> Result<i32, String> {
+    crate::confinement::install()?;
     let (init, _): (Init, Vec<u8>) = protocol::read_frame(&mut chan, usize::MAX)
         .map_err(|e| format!("reading the init frame: {e}"))?
         .ok_or("the supervisor closed the channel before sending the script")?;
 
     // The only reader of the channel from here on.
-    let (tx, rx) = mpsc::channel::<(ParentMsg, Vec<u8>)>();
+    let (tx, events) = mpsc::channel::<(ParentMsg, Vec<u8>)>();
+    let (read_tx, reads) = mpsc::channel::<(ParentMsg, Vec<u8>)>();
+    let rx = Inbox {
+        events,
+        reads: Rc::new(reads),
+    };
     let mut reader = chan.try_clone().map_err(|e| e.to_string())?;
     std::thread::spawn(move || {
         loop {
             match protocol::read_frame(&mut reader, usize::MAX) {
                 Ok(Some(msg)) => {
-                    if tx.send(msg).is_err() {
+                    let target = if matches!(msg.0, ParentMsg::ReadResult { .. }) {
+                        &read_tx
+                    } else {
+                        &tx
+                    };
+                    if target.send(msg).is_err() {
                         return;
                     }
                 }
@@ -148,7 +165,6 @@ fn worker(mut chan: UnixStream) -> Result<i32, String> {
         args: init.args.as_deref(),
         export: init.export.as_deref(),
         env: &init.env,
-        read_prefixes: &init.read_prefixes,
         max_body: init.max_body,
         capture: None,
     };
@@ -197,10 +213,10 @@ fn evaluate(
         timer_seq: 0,
         outcome: None,
         env: job.env.iter().cloned().collect(),
-        read_prefixes: job.read_prefixes.iter().map(PathBuf::from).collect(),
         max_body: job.max_body,
         capture: job.capture.map(|cap| HeadTail::new(cap.max(2))),
         host_calls: HashSet::new(),
+        reads: rx.reads.clone(),
     }));
 
     {
@@ -336,7 +352,7 @@ fn warm(
                 export,
                 args,
                 env,
-                read_prefixes,
+                read_prefixes: _,
                 max_body,
                 max_stdout,
                 max_stderr,
@@ -355,7 +371,6 @@ fn warm(
                             args: args.as_deref(),
                             export: export.as_deref(),
                             env: &env,
-                            read_prefixes: &read_prefixes,
                             max_body,
                             capture: Some(max_stderr),
                         };
@@ -376,7 +391,8 @@ fn warm(
             ParentMsg::Response { .. }
             | ParentMsg::Error { .. }
             | ParentMsg::Aborted { .. }
-            | ParentMsg::HostResult { .. } => {}
+            | ParentMsg::HostResult { .. }
+            | ParentMsg::ReadResult { .. } => {}
         }
     }
 }
@@ -402,10 +418,10 @@ fn warm_stateful(
         timer_seq: 0,
         outcome: None,
         env: HashMap::new(),
-        read_prefixes: Vec::new(),
         max_body: protocol::MAX_BODY,
         capture: None,
         host_calls: HashSet::new(),
+        reads: rx.reads.clone(),
     }));
 
     let ctx = Context::new()?;
@@ -441,7 +457,7 @@ fn warm_stateful(
                 export,
                 args,
                 env,
-                read_prefixes,
+                read_prefixes: _,
                 max_body,
                 max_stdout,
                 max_stderr,
@@ -450,7 +466,6 @@ fn warm_stateful(
                     let mut s = state.borrow_mut();
                     s.outcome = None;
                     s.env = env.into_iter().collect();
-                    s.read_prefixes = read_prefixes.into_iter().map(PathBuf::from).collect();
                     s.max_body = max_body;
                     s.capture = Some(HeadTail::new(max_stderr.max(2)));
                     s.pending.clear();
@@ -513,7 +528,8 @@ fn warm_stateful(
             ParentMsg::Response { .. }
             | ParentMsg::Error { .. }
             | ParentMsg::Aborted { .. }
-            | ParentMsg::HostResult { .. } => {}
+            | ParentMsg::HostResult { .. }
+            | ParentMsg::ReadResult { .. } => {}
         }
     }
 }
@@ -668,7 +684,7 @@ fn pump(
                     ctx.string(&text),
                 ])
             }
-            (ParentMsg::Load { .. } | ParentMsg::Call { .. }, _) => {
+            (ParentMsg::Load { .. } | ParentMsg::Call { .. } | ParentMsg::ReadResult { .. }, _) => {
                 eprintln!("sugarbun worker: the parent sent a warm frame during a call");
                 unsafe { libc::_exit(EXIT_INTERNAL) }
             }
@@ -805,23 +821,29 @@ fn install_host(ctx: &Context, host: &Value<'_>, state: &Rc<RefCell<State>>) {
     let st = state.clone();
     let read = move |args: &[Value<'_>]| -> Result<Vec<u8>, Throw> {
         let path = str_arg(args, 0, "path")?;
-        let prefixes = st.borrow().read_prefixes.clone();
-        let canon = check_read(&path, &prefixes).map_err(|d| match d {
-            ReadDenied::Denied(p) => Throw::named(
-                "PermissionDenied",
-                format!("read access to {p:?} denied; grant a prefix with --allow-read"),
-            ),
-            ReadDenied::NotFound(p) => Throw::named("NotFound", format!("no such file: {p:?}")),
-        })?;
-        let mut f = std::fs::File::open(&canon)
-            .map_err(|e| Throw::named("NotFound", format!("{path:?}: {e}")))?;
-        if f.metadata().map(|m| m.is_dir()).unwrap_or(false) {
-            return Err(Throw::type_error(format!("{path:?} is a directory")));
+        let (id, reads) = {
+            let mut s = st.borrow_mut();
+            let id = s.next_id.get();
+            s.next_id.set(id.wrapping_add(1));
+            protocol::write_frame(&mut s.chan, &WorkerMsg::Read { id, path }, &[])
+                .map_err(|e| Throw::error(e.to_string()))?;
+            (id, s.reads.clone())
+        };
+        match reads.recv() {
+            Ok((ParentMsg::ReadResult { id: got, error }, body)) if got == id => match error {
+                Some((name, message)) => Err(Throw::named(
+                    match name.as_str() {
+                        "PermissionDenied" => "PermissionDenied",
+                        "NotFound" => "NotFound",
+                        "TypeError" => "TypeError",
+                        _ => "Error",
+                    },
+                    message,
+                )),
+                None => Ok(body),
+            },
+            _ => Err(Throw::error("parent read channel failed")),
         }
-        let mut buf = Vec::new();
-        f.read_to_end(&mut buf)
-            .map_err(|e| Throw::error(format!("{path:?}: {e}")))?;
-        Ok(buf)
     };
     let read = Rc::new(read);
     let r = read.clone();

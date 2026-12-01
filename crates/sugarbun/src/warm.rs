@@ -693,6 +693,18 @@ call sugarbun_eval or sugarbun_run_export, which run in-process"
         let outcome = loop {
             let left = deadline.saturating_duration_since(Instant::now());
             match self.frames.recv_timeout(left) {
+                Ok(Event::Frame(WorkerMsg::Read { id, path }, _)) => {
+                    if !crate::supervisor::serve_read(
+                        self.writer.clone(),
+                        id,
+                        path,
+                        prefixes.clone(),
+                        max_body,
+                        deadline,
+                    ) {
+                        break Err("file read capacity exhausted".to_string());
+                    }
+                }
                 Ok(Event::Frame(WorkerMsg::HostCall { id, name }, body)) => {
                     if !host_calls.insert(id) {
                         break Err("it reused a live host call id".to_string());

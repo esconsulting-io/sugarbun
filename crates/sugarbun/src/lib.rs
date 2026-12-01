@@ -9,6 +9,7 @@
 //!   On Android the C ABI evaluates here: there is no worker subprocess.
 
 pub mod artifact;
+pub mod confinement;
 pub mod engine;
 pub mod permissions;
 pub mod prepare;
