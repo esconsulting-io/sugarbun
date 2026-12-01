@@ -645,7 +645,7 @@ impl Plugin for NodeBuiltinHook {
             ));
             anyhow::bail!(message);
         }
-        let code = budget::text(Path::new(clean), budget::MAX_SOURCE_BYTES).map_err(|e| {
+        let code = budget::text(Path::new(clean), budget::MAX_SOURCE_BYTES).inspect_err(|e| {
             self.found.lock().unwrap().push(Diagnostic::error(
                 &self.display(id),
                 0,
@@ -653,7 +653,6 @@ impl Plugin for NodeBuiltinHook {
                 e.to_string(),
                 None,
             ));
-            e
         })?;
         let mut used = self.budget.lock().unwrap();
         used.0 += 1;
