@@ -111,6 +111,8 @@ struct Job<'a> {
     capture: Option<usize>,
 }
 
+// The reader sends ReadResult exclusively to `reads`. Matches on `events`
+// retain that variant for exhaustiveness, but it cannot arrive there.
 struct Inbox {
     events: mpsc::Receiver<(ParentMsg, Vec<u8>)>,
     reads: Rc<mpsc::Receiver<(ParentMsg, Vec<u8>)>>,
@@ -128,15 +130,13 @@ fn worker(mut chan: UnixStream) -> Result<i32, String> {
         .ok_or("the supervisor closed the channel before sending the script")?;
 
     if let Err(message) = crate::confinement::install() {
-        if init.mode == Mode::Warm {
-            let _ = protocol::write_frame(
-                &mut chan,
-                &WorkerMsg::StartupFailed {
-                    message: message.clone(),
-                },
-                &[],
-            );
-        }
+        let _ = protocol::write_frame(
+            &mut chan,
+            &WorkerMsg::StartupFailed {
+                message: message.clone(),
+            },
+            &[],
+        );
         return Err(message);
     }
     if init.mode == Mode::Warm {
@@ -844,6 +844,11 @@ fn install_host(ctx: &Context, host: &Value<'_>, state: &Rc<RefCell<State>>) {
                 .map_err(|e| Throw::error(e.to_string()))?;
             (id, s.reads.clone())
         };
+        // Ordinary guest JS waits synchronously under the parent-controlled
+        // call deadline. Expiry kills this worker (also in warm mode). A native
+        // compromise can forge early results; parent authorization is the
+        // admission-time grant snapshot, not this JS sequencing invariant.
+        // Disconnect remains an error.
         match reads.recv() {
             Ok((ParentMsg::ReadResult { id: got, error }, body)) if got == id => match error {
                 Some((name, message)) => Err(Throw::named(

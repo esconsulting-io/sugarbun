@@ -624,7 +624,10 @@ call sugarbun_eval or sugarbun_run_export, which run in-process"
     /// Bind the worker to a bundle (toolkit or default-export module), with
     /// the grants every call gets unless it overrides them. Nothing in the
     /// bundle grants anything. Loading the bundle it is already bound to again
-    /// only replaces the grants; any other bundle is refused.
+    /// only replaces the grants; any other bundle is refused. Replacement
+    /// affects new broker admissions, not reads already authorized by an earlier
+    /// call or bytes the worker already holds. Even after a forged early result,
+    /// a native-compromised worker may receive such an in-flight read's reply.
     pub fn load(&mut self, artifact: &BundleArtifact, grants: &Grants) -> Result<()> {
         if let Some(e) = self.gone() {
             return Err(e);
