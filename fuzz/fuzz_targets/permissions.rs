@@ -15,7 +15,12 @@ fuzz_target!(|data: &str| {
             assert!(
                 !Grants::default().net_allowed(&host, url.port_or_known_default().unwrap_or(443))
             );
-            let _ = grants.net_allowed(&host, url.port_or_known_default().unwrap_or(443));
+            let port = url.port_or_known_default().unwrap_or(443);
+            let mut exact = Grants::default();
+            if exact.add_net_host(&format!("{host}:{port}")).is_ok() {
+                assert!(exact.net_allowed(&host, port));
+                assert!(!exact.net_allowed(&host, port.wrapping_add(1)));
+            }
         }
     }
     if let Ok(ip) = data.parse() {

@@ -3,6 +3,7 @@ name = "sugarbun-fuzz"
 version = "0.0.0"
 publish = false
 edition = "2024"
+rust-version = "1.99"
 
 [package.metadata]
 cargo-fuzz = true
@@ -10,6 +11,7 @@ cargo-fuzz = true
 [dependencies]
 libfuzzer-sys = "0.4"
 sugarbun = { path = "../crates/sugarbun" }
+# Security floor; exact resolved version is in the committed lock.
 url = "2.5.9"
 
 # Deliberately separate: fuzz instrumentation must not affect release builds.

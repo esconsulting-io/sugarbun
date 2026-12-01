@@ -76,7 +76,8 @@ PR smoke runs use 30 seconds per target; weekly runs use 300 seconds. These are
 small regression campaigns, not exhaustive fuzz coverage or production budgets.
 
 Committed seeds are copied to a temporary mutation corpus. Failures remain under
-`fuzz/artifacts/` and are uploaded by CI. Reproduce with `cargo +nightly-2026-11-30
+`fuzz/artifacts/` and are uploaded by CI. CI also uploads complete native/fuzz
+logs on successful runs, so a clean campaign has positive execution evidence. Reproduce with `cargo +nightly-2026-11-30
 fuzz run <target> <artifact>`; minimize it, fix the parser, and commit a regression
 seed/test without private input data. Long campaigns may keep a local corpus and
 invoke cargo-fuzz directly. Update nightly and cargo-fuzz deliberately and rerun

@@ -7,6 +7,10 @@ on:
     - cron: '23 6 * * 1'
   workflow_dispatch:
 
+defaults:
+  run:
+    shell: bash
+
 permissions:
   contents: read
 concurrency:
@@ -55,7 +59,7 @@ jobs:
           cargo install cargo-fuzz --locked --version 0.13.1
       - uses: Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a # v2
         with:
-          key: security-${{ matrix.check }}
+          key: security-${{ env.SECURITY_TOOLCHAIN }}-${{ matrix.check }}
           workspaces: |
             . -> target/security-asan
             . -> target/security-helper
@@ -63,17 +67,18 @@ jobs:
           save-if: ${{ github.event_name == 'push' }}
       - name: Native ownership and JavaScriptCore boundary under ASan
         if: matrix.check == 'asan'
-        run: scripts/native-sanitizers.sh
+        run: scripts/native-sanitizers.sh 2>&1 | tee native-asan.log
       - name: Bounded parser and permission fuzzing
         if: matrix.check == 'fuzz'
         env:
           FUZZ_SECONDS: ${{ github.event_name == 'schedule' && '300' || '30' }}
-        run: scripts/fuzz-smoke.sh
+        run: scripts/fuzz-smoke.sh 2>&1 | tee native-fuzz.log
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
         with:
           name: native-security-evidence-${{ matrix.check }}
           path: |
             engine-inventory.json
+            native-*.log
             fuzz/artifacts/
           if-no-files-found: error
