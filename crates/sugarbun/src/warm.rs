@@ -508,7 +508,11 @@ call sugarbun_eval or sugarbun_run_export, which run in-process"
             )));
         }
         self.prepare(|| {
-            crate::prepare::check_script(&artifact.code, artifact.source_map.as_deref(), &mut |_| {})
+            crate::prepare::check_script(
+                &artifact.code,
+                artifact.source_map.as_deref(),
+                &mut |_| {},
+            )
         })?;
         let msg = ParentMsg::Load {
             hash: artifact.hash.clone(),
