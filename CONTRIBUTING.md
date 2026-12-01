@@ -1,40 +1,100 @@
 # Contributing
 
-Thanks for helping. Bug reports, fixes, and focused features are welcome.
+Report bugs and propose changes through
+[GitHub issues](https://github.com/esconsulting-io/sugarbun/issues). Include the
+version/commit, OS/architecture, redacted `sugarbun info`, and a minimal
+reproducer. Follow [SECURITY.md](SECURITY.md) for vulnerabilities. Project
+maintainers review pull requests and releases through the repository; no
+response SLA, named enforcement contact or adopted code of conduct is implied.
+For larger changes, discuss the approach in an issue before implementation.
 
-- **Bugs.** Open an issue with the sugarbun commit or version, your platform, and the smallest tool or command that reproduces it.
-- **Security problems.** Do not open a public issue. See [Reporting a vulnerability](docs/security.md#reporting-a-vulnerability).
-- **Changes.** For anything beyond a small fix, open an issue first so we can agree on the approach. Keep pull requests focused, add a test that fails without the change, and run `scripts/ci.sh` before you push.
-- **Design.** [docs/design.md](docs/design.md) has the goals, the non-goals, and the rules sugarbun follows. A change that crosses one of them (Node polyfills, a package manager, in-process evaluation) needs a discussion first.
+## Setup
 
-How a run is put together is in [docs/architecture.md](docs/architecture.md). The threat model is in [docs/security.md](docs/security.md).
+Follow [installation](docs/installation.md) for Git, rustup, pinned Rust, C/C++
+compiler, SDK/pkg-config and JavaScriptCore prerequisites. Node/npm are needed
+by Rust integration tests that install example dependencies. Python 3.9+, venv,
+maturin and pytest are needed for bindings. Install uv to run the Python agent
+example suites; optional ziglang provides a Linux-to-macOS type-check only.
+Native macOS validation still requires a Mac.
 
-## Build and test (Linux)
-
-```bash
-sudo apt-get install libjavascriptcoregtk-6.0-dev   # Debian 13 / Ubuntu 24.04
-cargo build                                        # rust-toolchain.toml pins the compiler
-scripts/setup-cgroup.sh -- cargo test              # isolated runs need a delegated cgroup v2
-scripts/ci.sh                                      # everything CI runs: fmt, clippy, tests, Python, macOS type-check
+```sh
+cargo fmt --all --check
+cargo test -p sugarbun --lib
+python3 scripts/check-docs.py
 ```
 
-The tests expect `SUGARBUN_CGROUP` (without it, runs fall back to a memory watchdog, and the tests that check cgroup caps fail). `scripts/setup-cgroup.sh` creates `/sys/fs/cgroup/sugarbun` for your user (sudo once). With `--`, it runs the command from `/sys/fs/cgroup/sugarbun/host`, which is where a supervisor has to live.
+That is a focused development loop, not the full release suite. API/security
+changes need relevant regression tests, docs and cross-platform evidence.
 
-The package tests do not need `npm`: sugarbun never runs a package manager, and the fixtures commit their `node_modules`.
+## Full local checks
 
-Python bindings:
+Linux (delegated cgroup v2 is required by integration tests that assert caps):
 
-```bash
-python3 -m venv .venv && .venv/bin/pip install maturin pytest
-(cd bindings/python && VIRTUAL_ENV=$PWD/../../.venv ../../.venv/bin/maturin develop)
-SUGARBUN_CLI=$PWD/target/debug/sugarbun scripts/setup-cgroup.sh -- .venv/bin/pytest bindings/python/tests
-scripts/build-wheel.sh                             # wheel with the CLI inside
+```sh
+cargo build --locked
+scripts/setup-cgroup.sh -- cargo test --locked
+scripts/ci.sh
 ```
 
-macOS cannot be run from the Linux VM. The `macos` CI job builds and runs the Rust tests on a real Mac (GitHub `macos-15`, Apple Silicon). `scripts/check-macos.sh` type-checks the macOS backend from Linux (it needs `pip install ziglang`).
+`scripts/ci.sh` wraps the portable candidate validation on Linux and macOS and
+requires Python, npm, uv and Rust. It runs formatting, lint, rustdoc, Rust/CLI/C,
+Python and offline example checks; dependency installation still uses the network.
 
-The C header `crates/sugarbun-ffi/include/sugarbun.h` is generated. After changing the ABI, run `UPDATE_HEADER=1 cargo test -p sugarbun-ffi header`.
+The cgroup helper uses sudo once and runs the host in a sibling of worker leaves.
+Runtime hello-world can use a watchdog without cgroups; the integration suite
+has stricter prerequisites. Linux strict confinement also needs the kernel
+features in [security](docs/security.md). Do not silently opt out in release tests.
 
-Benchmarks: `bench/run.sh`, see [bench/README.md](bench/README.md).
+Native macOS:
 
-Releases: [docs/releasing.md](docs/releasing.md).
+```sh
+cargo build --locked
+cargo test --locked
+cargo clippy --workspace --all-targets -- -D warnings
+```
+
+Python on either platform:
+
+```sh
+python3 -m venv .venv
+. .venv/bin/activate
+python -m pip install maturin pytest build
+(cd bindings/python && maturin develop)
+export SUGARBUN_CLI="$PWD/target/debug/sugarbun"
+python -m pytest bindings/python/tests
+python scripts/check-docs.py --cli "$SUGARBUN_CLI" --python
+scripts/build-wheel.sh
+```
+
+On Linux prefix Python tests with `scripts/setup-cgroup.sh --` when checking
+cgroup enforcement. Activating the venv makes maturin/build available to shell
+scripts too. See [release runbook](docs/releasing.md) for artifact gates.
+
+Rust integration tests invoke npm for AI SDK, page-to-Markdown and Pyodide
+examples. `npm ci --ignore-scripts` still needs registry access. uv sync downloads
+Python dependencies. `SKIP_NETWORK_TESTS=1` skips designated live endpoint/model
+tests, not package downloads or local HTTPS fixtures. No paid model key is
+required for the deterministic suite. Live examples are opt-in; never put keys
+in fixtures or logs. Treat a reported skipped suite as incomplete evidence.
+
+## Repository map and changes
+
+- crates/sugarbun: preparation, policy, supervisor, worker and JavaScript APIs.
+- crates/sugarbun-sys: platform JavaScriptCore bindings.
+- crates/sugarbun-cli: commands, serve transport and bundled help.
+- crates/sugarbun-ffi: generated C ABI and ownership tests.
+- bindings/python: synchronous/async wrappers and packaging.
+- docs, examples, scripts: user guides, fixtures and release tooling.
+
+[Architecture](docs/architecture.md) identifies trust and unsafe/FFI boundaries.
+Keep PRs focused; explain the failing behavior, change, compatibility and tests.
+Update canonical docs and run `python3 scripts/check-docs.py`. After changing
+Python public signatures, run `python3 scripts/generate-python-reference.py`
+and commit the reference. After changing C ABI declarations, regenerate with
+`UPDATE_HEADER=1 cargo test -p sugarbun-ffi header` and check the ABI version.
+
+Contributions are reviewed under the repository's [MIT license](LICENSE);
+contributors must have rights to submit their work. No CLA is added here.
+Roadmap discussions belong in issues; proposed work is not a delivery promise.
+Current release priorities are verified isolation, installable artifacts and
+reproducible checks. See [releasing](docs/releasing.md) for owner-only actions.

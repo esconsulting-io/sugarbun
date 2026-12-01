@@ -1,0 +1,48 @@
+name: docs
+on:
+  pull_request:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+concurrency:
+  group: docs-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  static:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python scripts/check-docs.py
+  offline-examples:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+    runs-on: ${{ matrix.os }}
+    env:
+      CARGO_BUILD_JOBS: '2'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Linux engine prerequisites
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libjavascriptcoregtk-6.0-dev pkg-config
+      - name: Scoped Linux namespace setup
+        if: runner.os == 'Linux'
+        run: scripts/setup-ci-userns.sh
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --locked -p sugarbun-cli
+      - run: cargo test --locked -p sugarbun-cli --bin sugarbun help::
+      - name: Install source binding
+        run: |
+          python -m venv .venv
+          .venv/bin/python -m pip install maturin
+          VIRTUAL_ENV="$PWD/.venv" .venv/bin/maturin develop --manifest-path bindings/python/Cargo.toml
+      - name: Offline installed CLI and canonical Python snippets
+        run: .venv/bin/python scripts/check-docs.py --cli "$PWD/target/debug/sugarbun" --python

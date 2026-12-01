@@ -4,7 +4,7 @@ Most examples are sugarbun tools: a module whose default export is a function. E
 
 SugarBun never runs npm. Run `npm ci --ignore-scripts` in the example's directory yourself before you run or bundle it. sugarbun bundles from the `node_modules` you installed, and it reads only inside the example's project root, which is the nearest `package.json` directory (`examples/agents/vercel-ai-sdk/`, `examples/page-to-markdown/`, `examples/pyodide/`). Every lockfile here lists only registry tarballs with integrity hashes, which is all sugarbun accepts.
 
-Commands below run from the repository root, with a built `sugarbun` on `PATH` (`cargo build --release` puts it in `target/release/`). On Linux a run also needs a delegated cgroup; see [CONTRIBUTING.md](../CONTRIBUTING.md).
+Commands below run from the repository root, with a built `sugarbun` on `PATH` (`cargo build --release` puts it in `target/release/`). On Linux a run can use a delegated cgroup for kernel resource caps; see [CONTRIBUTING.md](../CONTRIBUTING.md).
 
 | Example | What it shows | Grants |
 | --- | --- | --- |
@@ -44,7 +44,7 @@ sugarbun run examples/toolkits/weather/weather.ts --export convert_temperature -
 sugarbun run examples/toolkits/weather/weather.ts --export get_forecast --allow-net=api.open-meteo.com --args '{"latitude": 59.91, "longitude": 10.75, "days": 2}'
 ```
 
-Bundle it once and keep a warm worker for many calls (see [Toolkits](../docs/getting-started.md#toolkits)):
+Bundle it once and keep a warm worker for many calls (see [Toolkits](../docs/guides/toolkits.md)):
 
 ```bash
 sugarbun bundle examples/toolkits/weather/weather.ts --toolkit -o weather.sugar

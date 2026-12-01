@@ -8,7 +8,7 @@ The default question needs every page of planets, then a join against the films:
 
 ## Setup
 
-You need [uv](https://docs.astral.sh/uv/), a Rust toolchain, and the sugarbun CLI. On Linux you also need `libjavascriptcoregtk-6.0` and a delegated cgroup; [CONTRIBUTING.md](../../../CONTRIBUTING.md) covers both.
+You need [uv](https://docs.astral.sh/uv/), a Rust toolchain, and the sugarbun CLI. On Linux you also need `libjavascriptcoregtk-6.0` and optionally a delegated cgroup for stronger resource caps; [CONTRIBUTING.md](../../../CONTRIBUTING.md) covers both.
 
 ```bash
 # from the repository root
@@ -75,9 +75,9 @@ The model's code is untrusted, so it runs in sugarbun, never in this Python proc
 | `allow_net` | only the API's host (`swapi.dev`), https only. Everything else is refused in sugarbun's parent process before a socket opens, redirects included |
 | `allow_env` | none. The OpenRouter key stays in Python; the program cannot read it |
 | `allow_read` | none |
-| `timeout_s`, `memory_mb` | 30 s and 128 MiB per program, enforced outside JavaScript (a cgroup on Linux) |
+| `timeout_s`, `memory_mb` | 30 s and 128 MiB per program, enforced outside JavaScript (cgroup caps or a watchdog on Linux) |
 
-That is the same as `sugarbun run tool.ts --allow-net=swapi.dev --timeout-s=30 --memory-mb=128`. A prompt-injected or confused model can at worst read the API it was already given. It cannot send what it learned to another host, read the key, or touch the machine.
+That is the same as `sugarbun run tool.ts --allow-net=swapi.dev --timeout-s=30 --memory-mb=128`. The hostname grant restricts guest fetch destinations; it does not authorize individual operations or guarantee read-only access. An allowed API may accept writes or uploaded data. The model credential remains in the Python host, while native-runtime bugs and host callback behavior remain part of the [security model](../../../docs/security.md). Use additional deployment isolation for hostile code.
 
 ## Tests
 
