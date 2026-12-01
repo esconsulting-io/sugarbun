@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Offline docs gates. Stdlib only; --python additionally needs installed sugarbun."""
 import argparse
+from html.parser import HTMLParser
 import json
 import os
 from pathlib import Path
@@ -29,6 +30,42 @@ def first_block(path, language):
 def without_code(text):
     return re.sub(r'^```[^\n]*\n.*?^```\s*$', '', text, flags=re.M | re.S)
 
+class HTMLLinks(HTMLParser):
+    """Collect destinations from authored HTML, including responsive pictures."""
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.destinations = []
+
+    def handle_starttag(self, tag, attrs):
+        for name, value in attrs:
+            if not value:
+                continue
+            if name in ('src', 'href'):
+                self.destinations.append(value)
+            elif name == 'srcset':
+                # A candidate URL is a whitespace-delimited token. Commas inside
+                # URLs (notably data URLs) belong to that token; trailing commas
+                # delimit candidates. Otherwise skip its optional descriptors.
+                remaining = value
+                while remaining:
+                    remaining = remaining.lstrip(' \t\n\r\f,')
+                    match = re.match(r'([^ \t\n\r\f]+)(.*)', remaining, re.S)
+                    if not match:
+                        break
+                    url, remaining = match.groups()
+                    self.destinations.append(url.rstrip(','))
+                    if not url.endswith(','):
+                        _, separator, remaining = remaining.partition(',')
+                        if not separator:
+                            break
+
+def destinations(text):
+    text = without_code(text)
+    html = HTMLLinks()
+    html.feed(text)
+    html.close()
+    return [value.split(' "')[0].strip('<>') for value in re.findall(r'\]\(([^)]+)\)', text)] + html.destinations
+
 def anchors(text):
     counts, result = {}, set()
     for title in re.findall(r'^#{1,6}\s+(.+?)\s*#*$', without_code(text), re.M):
@@ -50,8 +87,7 @@ def static_checks(links_only=False):
         for number, line in enumerate(text.splitlines(), 1):
             if line.endswith((' ', '\t')): failures.append(f'{path.relative_to(ROOT)}:{number}: trailing whitespace')
         if len(re.findall(r'^```', text, re.M)) % 2: failures.append(f'{path}: unbalanced code fences')
-        for destination in re.findall(r'\]\(([^)]+)\)', without_code(text)):
-            destination = destination.split(' "')[0].strip('<>')
+        for destination in destinations(text):
             if re.match(r'\w+:', destination) or destination.startswith('//'): continue
             filename, _, fragment = unquote(destination).partition('#')
             target = (path.parent/filename).resolve() if filename else path
