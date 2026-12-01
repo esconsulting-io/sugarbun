@@ -162,8 +162,9 @@ impl<F: FnMut(&str, serde_json::Value, HostReply)> HostHandler for F {
 /// until they actually return, even after the guest times out.
 #[derive(Clone)]
 pub struct HostExecutor {
-    handler: Arc<dyn Fn(&str, serde_json::Value, HostReply) + Send + Sync>,
+    handler: Arc<OwnedHostOperation>,
 }
+type OwnedHostOperation = dyn Fn(&str, serde_json::Value, HostReply) + Send + Sync;
 static HOST_JOBS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 struct HostPermit;
 impl Drop for HostPermit {
