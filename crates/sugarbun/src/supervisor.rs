@@ -404,15 +404,15 @@ pub fn execute(
     if limits.memory_mb == 0 || limits.cpus == 0 || limits.timeout.is_zero() {
         return Err(Error::Usage("limits must be positive".into()));
     }
-    if limits.max_body_mb == 0 || limits.max_body_mb > crate::permissions::MAX_BODY_MB_LIMIT {
-        return Err(Error::Usage(format!(
-            "the body cap must be between 1 and {} MiB",
-            crate::permissions::MAX_BODY_MB_LIMIT
-        )));
-    }
+    limits.check_mib_caps()?;
     let max_body = limits.max_body_bytes();
     let prefixes = grants.canonical_read_prefixes()?;
-    let write_grants = grants.canonical_write_grants()?;
+    let write_scope = Arc::new(crate::fs_write::WriteScope {
+        grants: grants.canonical_write_grants()?,
+        read_prefixes: prefixes.clone(),
+        max_file_bytes: max_body,
+        budget: crate::fs_write::WriteBudget::new(limits.max_write_bytes()),
+    });
     let env = grants
         .env_names
         .iter()
@@ -490,7 +490,7 @@ pub fn execute(
             proxy_sock,
             init,
             proxy_grants,
-            write_grants,
+            write_scope,
             client,
             deadline,
             max_body,
@@ -875,7 +875,7 @@ fn serve(
     sock: UnixStream,
     init: Init,
     grants: Grants,
-    write_grants: Vec<crate::fs_write::WriteGrant>,
+    write_scope: Arc<crate::fs_write::WriteScope>,
     client: net::Client,
     deadline: Instant,
     max_body: usize,
@@ -924,7 +924,7 @@ fn serve(
                     op,
                     path,
                     body,
-                    write_grants.clone(),
+                    write_scope.clone(),
                     deadline,
                 ) {
                     let _ = reader.shutdown(std::net::Shutdown::Both);
@@ -1127,7 +1127,7 @@ pub(crate) fn serve_write(
     op: crate::fs_write::WriteOp,
     path: String,
     data: Vec<u8>,
-    grants: Vec<crate::fs_write::WriteGrant>,
+    scope: Arc<crate::fs_write::WriteScope>,
     deadline: Instant,
 ) -> bool {
     let Some(slot) = FsSlot::admit() else {
@@ -1140,15 +1140,19 @@ pub(crate) fn serve_write(
             if Instant::now() >= deadline {
                 return;
             }
-            let error = crate::fs_write::perform(&op, &path, &data, &grants)
-                .err()
-                .map(|e| (crate::fs_write::error_name(&e).to_string(), e.to_string()));
+            let (error, lines) = match crate::fs_write::perform(&op, &path, &data, &scope) {
+                Ok(lines) => (None, lines),
+                Err(e) => (
+                    Some((crate::fs_write::error_name(&e).to_string(), e.to_string())),
+                    None,
+                ),
+            };
             if Instant::now() >= deadline {
                 return;
             }
             let _ = protocol::write_frame(
                 &mut *writer.lock().unwrap(),
-                &ParentMsg::WriteResult { id, error },
+                &ParentMsg::WriteResult { id, error, lines },
                 &[],
             );
         })

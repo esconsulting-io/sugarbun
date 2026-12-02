@@ -57,9 +57,86 @@ pub enum WriteOp {
     Overwrite,
     /// A directory; with `recursive`, every missing parent too.
     Mkdir { recursive: bool },
+    /// Append to a regular file in place, creating it if missing.
+    Append,
+    /// Insert UTF-8 text before 1-based `line`. Needs a read grant too.
+    Insert { line: u64 },
+    /// Delete a file, symlink or empty directory; with `recursive`, a tree.
+    Remove { recursive: bool },
+    /// Rename or move within directory grants.
+    Rename { to: String, overwrite: bool },
 }
 
-const FILE_GRANT_ONLY: &str = "a single-file write grant allows only replacing that file; grant its directory to create entries";
+const FILE_GRANT_ONLY: &str = "a single-file write grant allows only overwrite, append and insertLines on that file; grant its directory to change entries";
+
+/// At most this many write operations per run (or warm call). A recursive
+/// remove counts each entry it deletes.
+pub const MAX_WRITE_OPS_PER_RUN: u64 = 1024;
+
+/// Deepest directory nesting a recursive remove descends into.
+const MAX_REMOVE_DEPTH: usize = 64;
+
+/// Per-run write budget: operation count and total bytes of data written.
+#[derive(Debug)]
+pub struct WriteBudget {
+    ops: AtomicU64,
+    bytes: AtomicU64,
+    max_bytes: u64,
+}
+
+impl WriteBudget {
+    pub fn new(max_bytes: u64) -> Self {
+        WriteBudget {
+            ops: AtomicU64::new(0),
+            bytes: AtomicU64::new(0),
+            max_bytes,
+        }
+    }
+
+    fn take_op(&self) -> io::Result<()> {
+        self.ops
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                (n < MAX_WRITE_OPS_PER_RUN).then_some(n + 1)
+            })
+            .map(|_| ())
+            .map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::QuotaExceeded,
+                    format!("write budget exhausted: at most {MAX_WRITE_OPS_PER_RUN} write operations per run"),
+                )
+            })
+    }
+
+    fn take_bytes(&self, n: usize) -> io::Result<()> {
+        let max = self.max_bytes;
+        self.bytes
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |used| {
+                used.checked_add(n as u64).filter(|t| *t <= max)
+            })
+            .map(|_| ())
+            .map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::QuotaExceeded,
+                    format!(
+                        "write budget exhausted: at most {} MiB written per run (max_write_mb)",
+                        max / (1024 * 1024)
+                    ),
+                )
+            })
+    }
+}
+
+/// Everything a run's writes are checked against. Shared by the run's write
+/// threads.
+#[derive(Debug)]
+pub struct WriteScope {
+    pub grants: Vec<WriteGrant>,
+    /// Canonical read prefixes: `insertLines` needs the file to be readable.
+    pub read_prefixes: Vec<PathBuf>,
+    /// Largest file `insertLines` will read or produce (the body cap).
+    pub max_file_bytes: usize,
+    pub budget: WriteBudget,
+}
 
 /// System trees no write grant may name or fall under.
 const SYSTEM_TREES: &[&str] = &[
@@ -174,26 +251,76 @@ pub(crate) fn vet_grants(raw: &[PathBuf], refusals: &Refusals) -> Result<Vec<Wri
     Ok(out)
 }
 
-/// Perform one write under `grants`. Returns nothing on success.
-pub fn perform(op: &WriteOp, path: &str, data: &[u8], grants: &[WriteGrant]) -> io::Result<()> {
-    let target = resolve(path, grants)?;
+/// Perform one write within `scope`. Returns the file's line count after
+/// `insertLines`, and `None` for every other operation.
+pub fn perform(
+    op: &WriteOp,
+    path: &str,
+    data: &[u8],
+    scope: &WriteScope,
+) -> io::Result<Option<u64>> {
+    let target = resolve(path, &scope.grants)?;
+    scope.budget.take_op()?;
     match op {
         WriteOp::Create => {
+            scope.budget.take_bytes(data.len())?;
             let (dir, name) = target.entry(false)?;
             let name = name.ok_or_else(|| exists("the path is a granted directory"))?;
-            create_new(&dir, &name, data, FILE_MODE)
+            create_new(&dir, &name, data, FILE_MODE).map(|()| None)
         }
         WriteOp::Overwrite => {
-            let (dir, name) = target.entry(true)?;
+            scope.budget.take_bytes(data.len())?;
+            let (dir, name) = target.file_entry()?;
+            overwrite(&dir, &name, data).map(|()| None)
+        }
+        WriteOp::Mkdir { recursive } => mkdir(&target, *recursive).map(|()| None),
+        WriteOp::Append => {
+            scope.budget.take_bytes(data.len())?;
+            let (dir, name) = target.file_entry()?;
+            append(&dir, &name, data).map(|()| None)
+        }
+        WriteOp::Insert { line } => {
+            match crate::permissions::check_read(path, &scope.read_prefixes) {
+                Ok(_) => {}
+                Err(crate::permissions::ReadDenied::NotFound(_)) => {
+                    return Err(io::Error::new(io::ErrorKind::NotFound, "no such file"));
+                }
+                Err(crate::permissions::ReadDenied::Denied(_)) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "insertLines needs --allow-read as well as --allow-write",
+                    ));
+                }
+            }
+            scope.budget.take_bytes(data.len())?;
+            let text = std::str::from_utf8(data).map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidInput, "text must be valid UTF-8")
+            })?;
+            let (dir, name) = target.file_entry()?;
+            insert_lines(&dir, &name, *line, text, scope.max_file_bytes).map(Some)
+        }
+        WriteOp::Remove { recursive } => {
+            let (dir, name) = target.entry(false)?;
             let name = name.ok_or_else(|| {
                 io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "the path is a granted directory, not a file",
+                    io::ErrorKind::PermissionDenied,
+                    "a granted directory itself cannot be removed",
                 )
             })?;
-            overwrite(&dir, &name, data)
+            remove(&dir, &name, *recursive, &scope.budget).map(|()| None)
         }
-        WriteOp::Mkdir { recursive } => mkdir(&target, *recursive),
+        WriteOp::Rename { to, overwrite } => {
+            let (from_dir, from_name) = target.entry(false)?;
+            let to_target = resolve(to, &scope.grants)?;
+            let (to_dir, to_name) = to_target.entry(false)?;
+            let (Some(from_name), Some(to_name)) = (from_name, to_name) else {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "a granted directory itself cannot be renamed or replaced",
+                ));
+            };
+            rename(&from_dir, &from_name, &to_dir, &to_name, *overwrite).map(|()| None)
+        }
     }
 }
 
@@ -252,6 +379,19 @@ fn resolve<'g>(path: &str, grants: &'g [WriteGrant]) -> io::Result<Target<'g>> {
 }
 
 impl Target<'_> {
+    /// The pinned directory and name of a file target, admitting single-file
+    /// grants. A granted directory itself is not a file.
+    fn file_entry(&self) -> io::Result<(File, OsString)> {
+        let (dir, name) = self.entry(true)?;
+        let name = name.ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "the path is a granted directory, not a file",
+            )
+        })?;
+        Ok((dir, name))
+    }
+
     /// The pinned parent directory of the target and its final name. `None`
     /// for the name means the target is a granted directory itself.
     /// `file_grant_ok` admits single-file grants (replacing the file).
@@ -505,6 +645,322 @@ fn mkdir(target: &Target<'_>, recursive: bool) -> io::Result<()> {
     Ok(())
 }
 
+fn not_regular() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidInput,
+        "only regular files may be changed",
+    )
+}
+
+/// Open an existing regular file `name` in `dir` with `flags` (an access
+/// mode plus extras), never following a symlink and never opening a device
+/// or FIFO: Linux pins the inode with `O_PATH`, checks it, then reopens the
+/// checked inode. Elsewhere the non-blocking open precedes the type check,
+/// as for reads. Returns the file and its metadata.
+fn open_regular(dir: &File, name: &OsStr, flags: libc::c_int) -> io::Result<(File, libc::stat)> {
+    let c = cstr(name)?;
+    #[cfg(target_os = "linux")]
+    let first = libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    #[cfg(not(target_os = "linux"))]
+    let first = flags | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
+    // SAFETY: as in open_subdir.
+    let fd = unsafe { libc::openat(dir.as_raw_fd(), c.as_ptr(), first) };
+    if fd < 0 {
+        let e = io::Error::last_os_error();
+        if let Ok(Some(st)) = lstat_at(dir, &c)
+            && is_type(&st, libc::S_IFLNK)
+        {
+            return Err(symlink_refused());
+        }
+        return Err(e);
+    }
+    let file = unsafe { File::from_raw_fd(fd) };
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: plain syscall on an owned fd.
+    if unsafe { libc::fstat(file.as_raw_fd(), &mut st) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // Linux O_PATH|O_NOFOLLOW opens a symlink itself rather than failing.
+    if is_type(&st, libc::S_IFLNK) {
+        return Err(symlink_refused());
+    }
+    if !is_type(&st, libc::S_IFREG) {
+        return Err(not_regular());
+    }
+    #[cfg(target_os = "linux")]
+    let file = {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut o = std::fs::OpenOptions::new();
+        if flags & libc::O_ACCMODE == libc::O_RDONLY {
+            o.read(true);
+        } else {
+            o.write(true);
+        }
+        o.custom_flags((flags & !libc::O_ACCMODE) | libc::O_NONBLOCK | libc::O_CLOEXEC)
+            .open(format!("/proc/self/fd/{}", file.as_raw_fd()))?
+    };
+    Ok((file, st))
+}
+
+/// Append in place. A file with more than one hard link is refused: writing
+/// to the shared inode would change a file that may be outside the grant.
+fn append(dir: &File, name: &OsStr, data: &[u8]) -> io::Result<()> {
+    let c = cstr(name)?;
+    if lstat_at(dir, &c)?.is_none() {
+        match create_new(dir, name, data, FILE_MODE) {
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            other => return other,
+        }
+    }
+    let (mut file, st) = open_regular(dir, name, libc::O_WRONLY | libc::O_APPEND)?;
+    if st.st_nlink != 1 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "files with more than one hard link cannot be appended to",
+        ));
+    }
+    file.write_all(data)?;
+    file.sync_all()
+}
+
+/// The 1-based line positions and line ending of UTF-8 `content`, and the
+/// result of inserting `text` before `line`. Returns the new content and its
+/// line count.
+fn splice_lines(content: &str, line: u64, text: &str) -> io::Result<(String, u64)> {
+    let first_nl = content.find('\n');
+    let eol = match first_nl {
+        Some(i) if i > 0 && content.as_bytes()[i - 1] == b'\r' => "\r\n",
+        _ => "\n",
+    };
+    // Byte offset at which each line starts.
+    let mut starts = Vec::new();
+    if !content.is_empty() {
+        starts.push(0);
+        for (i, b) in content.bytes().enumerate() {
+            if b == b'\n' && i + 1 < content.len() {
+                starts.push(i + 1);
+            }
+        }
+    }
+    let n = starts.len() as u64;
+    if line == 0 || line > n + 1 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "line must be between 1 and {} for a file of {n} lines",
+                n + 1
+            ),
+        ));
+    }
+    let body = text
+        .strip_suffix('\n')
+        .map(|t| t.strip_suffix('\r').unwrap_or(t))
+        .unwrap_or(text);
+    let new_lines: Vec<&str> = body
+        .split('\n')
+        .map(|l| l.strip_suffix('\r').unwrap_or(l))
+        .collect();
+    let mut block = new_lines.join(eol);
+    block.push_str(eol);
+    let mut out = String::with_capacity(content.len() + block.len() + eol.len());
+    if line <= n {
+        let at = starts[(line - 1) as usize];
+        out.push_str(&content[..at]);
+        out.push_str(&block);
+        out.push_str(&content[at..]);
+    } else {
+        out.push_str(content);
+        if !content.is_empty() && !content.ends_with('\n') {
+            out.push_str(eol);
+        }
+        out.push_str(&block);
+    }
+    Ok((out, n + new_lines.len() as u64))
+}
+
+fn insert_lines(
+    dir: &File,
+    name: &OsStr,
+    line: u64,
+    text: &str,
+    max_bytes: usize,
+) -> io::Result<u64> {
+    use std::io::Read;
+    let too_big = || {
+        io::Error::new(
+            io::ErrorKind::FileTooLarge,
+            format!("insertLines works on files up to {max_bytes} bytes (max_body_mb)"),
+        )
+    };
+    let (file, st) = open_regular(dir, name, libc::O_RDONLY)?;
+    if st.st_size as u64 > max_bytes as u64 {
+        return Err(too_big());
+    }
+    let mut bytes = Vec::new();
+    file.take(max_bytes as u64 + 1).read_to_end(&mut bytes)?;
+    if bytes.len() > max_bytes {
+        return Err(too_big());
+    }
+    let content = String::from_utf8(bytes).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "file is not valid UTF-8; insertLines works on text files",
+        )
+    })?;
+    let (out, lines) = splice_lines(&content, line, text)?;
+    if out.len() > max_bytes {
+        return Err(too_big());
+    }
+    overwrite(dir, name, out.as_bytes())?;
+    Ok(lines)
+}
+
+fn rmdir_at(dir: &File, name: &CStr) -> io::Result<()> {
+    // SAFETY: plain syscall relative to a pinned directory fd.
+    if unsafe { libc::unlinkat(dir.as_raw_fd(), name.as_ptr(), libc::AT_REMOVEDIR) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+fn unlink_file_at(dir: &File, name: &CStr) -> io::Result<()> {
+    // SAFETY: plain syscall relative to a pinned directory fd. Never follows
+    // a symlink: the link itself is removed.
+    if unsafe { libc::unlinkat(dir.as_raw_fd(), name.as_ptr(), 0) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Entry names of an open directory, without `.` and `..`.
+fn list_dir(dir: &File) -> io::Result<Vec<OsString>> {
+    // fdopendir takes ownership of its fd: give it a duplicate.
+    // SAFETY: plain syscalls; the DIR stream is closed exactly once.
+    let fd = unsafe { libc::fcntl(dir.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let stream = unsafe { libc::fdopendir(fd) };
+    if stream.is_null() {
+        let e = io::Error::last_os_error();
+        unsafe { libc::close(fd) };
+        return Err(e);
+    }
+    let mut names = Vec::new();
+    loop {
+        let ent = unsafe { libc::readdir(stream) };
+        if ent.is_null() {
+            break;
+        }
+        let name = unsafe { CStr::from_ptr((*ent).d_name.as_ptr()) }.to_bytes();
+        if name != b"." && name != b".." {
+            names.push(OsStr::from_bytes(name).to_owned());
+        }
+    }
+    unsafe { libc::closedir(stream) };
+    Ok(names)
+}
+
+/// Remove everything inside the directory `name` (opened without following
+/// symlinks), depth first. Each removed entry takes one write operation.
+fn empty_tree(parent: &File, name: &OsStr, depth: usize, budget: &WriteBudget) -> io::Result<()> {
+    if depth >= MAX_REMOVE_DEPTH {
+        return Err(io::Error::other(format!(
+            "directory tree is deeper than {MAX_REMOVE_DEPTH} levels"
+        )));
+    }
+    let dir = open_subdir(parent, name)?;
+    check_local_fs(&dir)?;
+    for child in list_dir(&dir)? {
+        budget.take_op()?;
+        let c = cstr(&child)?;
+        match lstat_at(&dir, &c)? {
+            None => {}
+            Some(st) if is_type(&st, libc::S_IFDIR) => {
+                empty_tree(&dir, &child, depth + 1, budget)?;
+                rmdir_at(&dir, &c)?;
+            }
+            Some(_) => unlink_file_at(&dir, &c)?,
+        }
+    }
+    Ok(())
+}
+
+fn remove(dir: &File, name: &OsStr, recursive: bool, budget: &WriteBudget) -> io::Result<()> {
+    let c = cstr(name)?;
+    let st = lstat_at(dir, &c)?
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no such file or directory"))?;
+    if !is_type(&st, libc::S_IFDIR) {
+        return unlink_file_at(dir, &c);
+    }
+    match rmdir_at(dir, &c) {
+        Err(e) if recursive && e.kind() == io::ErrorKind::DirectoryNotEmpty => {
+            empty_tree(dir, name, 0, budget)?;
+            rmdir_at(dir, &c)
+        }
+        Err(e) if e.kind() == io::ErrorKind::DirectoryNotEmpty => Err(io::Error::new(
+            io::ErrorKind::DirectoryNotEmpty,
+            "directory not empty; pass { recursive: true }",
+        )),
+        other => other,
+    }
+}
+
+fn rename(
+    from_dir: &File,
+    from: &OsStr,
+    to_dir: &File,
+    to: &OsStr,
+    overwrite: bool,
+) -> io::Result<()> {
+    let (fc, tc) = (cstr(from)?, cstr(to)?);
+    if lstat_at(from_dir, &fc)?.is_none() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "no such file or directory",
+        ));
+    }
+    let (fd, td) = (from_dir.as_raw_fd(), to_dir.as_raw_fd());
+    // SAFETY: plain syscalls; both names are relative to pinned directory fds.
+    let r = if overwrite {
+        unsafe { libc::renameat(fd, fc.as_ptr(), td, tc.as_ptr()) }
+    } else {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let r = unsafe {
+            libc::renameat2(
+                fd,
+                fc.as_ptr(),
+                td,
+                tc.as_ptr(),
+                libc::RENAME_NOREPLACE as libc::c_uint,
+            )
+        };
+        #[cfg(target_os = "macos")]
+        let r = unsafe { libc::renameatx_np(fd, fc.as_ptr(), td, tc.as_ptr(), libc::RENAME_EXCL) };
+        #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
+        let r = {
+            if lstat_at(to_dir, &tc)?.is_some() {
+                return Err(exists("the destination already exists"));
+            }
+            unsafe { libc::renameat(fd, fc.as_ptr(), td, tc.as_ptr()) }
+        };
+        r
+    };
+    if r != 0 {
+        let e = io::Error::last_os_error();
+        return Err(match e.kind() {
+            io::ErrorKind::AlreadyExists => {
+                exists("the destination already exists; pass { overwrite: true }")
+            }
+            io::ErrorKind::CrossesDevices => {
+                io::Error::new(io::ErrorKind::CrossesDevices, "cross-device rename")
+            }
+            _ => e,
+        });
+    }
+    Ok(())
+}
+
 /// The name a guest error carries for this write failure.
 pub fn error_name(e: &io::Error) -> &'static str {
     match e.kind() {
@@ -512,7 +968,10 @@ pub fn error_name(e: &io::Error) -> &'static str {
         io::ErrorKind::NotFound => "NotFound",
         io::ErrorKind::AlreadyExists => "AlreadyExists",
         io::ErrorKind::InvalidInput => "TypeError",
-        io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded => "QuotaExceededError",
+        io::ErrorKind::InvalidData => "RangeError",
+        io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded | io::ErrorKind::FileTooLarge => {
+            "QuotaExceededError"
+        }
         _ => "Error",
     }
 }
@@ -535,11 +994,25 @@ mod tests {
             std::fs::create_dir(root.join("out")).unwrap();
             Tree { _dir: dir, root }
         }
-        fn grants(&self) -> Vec<WriteGrant> {
-            vet_grants(&[self.root.join("out")], &Refusals::default()).unwrap()
+        fn grants(&self) -> WriteScope {
+            scope(vet_grants(&[self.root.join("out")], &Refusals::default()).unwrap())
         }
         fn p(&self, rel: &str) -> String {
             self.root.join(rel).to_string_lossy().into_owned()
+        }
+    }
+
+    /// Readable everywhere in the tree, 1 MiB files, 16 MiB of writes.
+    fn scope(grants: Vec<WriteGrant>) -> WriteScope {
+        let read_prefixes = grants
+            .iter()
+            .map(|g| g.path.parent().unwrap().to_path_buf())
+            .collect();
+        WriteScope {
+            grants,
+            read_prefixes,
+            max_file_bytes: 1024 * 1024,
+            budget: WriteBudget::new(16 * 1024 * 1024),
         }
     }
 
@@ -700,14 +1173,35 @@ mod tests {
     fn single_file_grants_allow_only_replacement() {
         let t = Tree::new();
         std::fs::write(t.root.join("out/one.json"), "{}").unwrap();
-        let g = vet_grants(&[t.root.join("out/one.json")], &Refusals::default()).unwrap();
-        assert_eq!(g[0].kind, GrantKind::File);
+        let g = scope(vet_grants(&[t.root.join("out/one.json")], &Refusals::default()).unwrap());
+        assert_eq!(g.grants[0].kind, GrantKind::File);
         perform(&WriteOp::Overwrite, &t.p("out/one.json"), b"[]", &g).unwrap();
         assert_eq!(std::fs::read(t.p("out/one.json")).unwrap(), b"[]");
-        for op in [WriteOp::Create, WriteOp::Mkdir { recursive: true }] {
+        perform(&WriteOp::Append, &t.p("out/one.json"), b"\n", &g).unwrap();
+        assert_eq!(
+            perform(
+                &WriteOp::Insert { line: 1 },
+                &t.p("out/one.json"),
+                b"//",
+                &g
+            )
+            .unwrap(),
+            Some(2)
+        );
+        assert_eq!(std::fs::read(t.p("out/one.json")).unwrap(), b"//\n[]\n");
+        for op in [
+            WriteOp::Create,
+            WriteOp::Mkdir { recursive: true },
+            WriteOp::Remove { recursive: false },
+            WriteOp::Rename {
+                to: t.p("out/two.json"),
+                overwrite: false,
+            },
+        ] {
             let e = perform(&op, &t.p("out/one.json"), b"", &g).unwrap_err();
             assert_eq!(error_name(&e), "PermissionDenied", "{op:?}");
         }
+        assert!(t.root.join("out/one.json").exists());
         for p in ["out/one.json/x", "out/two.json"] {
             let e = perform(&WriteOp::Overwrite, &t.p(p), b"", &g).unwrap_err();
             assert_eq!(error_name(&e), "PermissionDenied", "{p}");
@@ -782,5 +1276,236 @@ mod tests {
             let e = vet_grants(&[PathBuf::from("/proc/self/fd")], &r).unwrap_err();
             assert!(e.to_string().contains("--allow-write"), "{e}");
         }
+    }
+
+    fn lines(content: &str, line: u64, text: &str) -> (String, u64) {
+        splice_lines(content, line, text).unwrap()
+    }
+
+    #[test]
+    fn splice_lines_positions_and_line_endings() {
+        assert_eq!(lines("a\nb\n", 1, "x"), ("x\na\nb\n".into(), 3));
+        assert_eq!(lines("a\nb\n", 2, "x\ny\n"), ("a\nx\ny\nb\n".into(), 4));
+        assert_eq!(lines("a\nb\n", 3, "x"), ("a\nb\nx\n".into(), 3));
+        assert_eq!(lines("a\nb", 3, "x"), ("a\nb\nx\n".into(), 3));
+        assert_eq!(lines("", 1, "x"), ("x\n".into(), 1));
+        assert_eq!(lines("", 1, ""), ("\n".into(), 1));
+        assert_eq!(
+            lines("a\r\nb\r\n", 2, "x\ny"),
+            ("a\r\nx\r\ny\r\nb\r\n".into(), 4)
+        );
+        assert_eq!(lines("a\r\nb", 3, "x\r\n"), ("a\r\nb\r\nx\r\n".into(), 3));
+        for (content, line) in [("a\nb\n", 0), ("a\nb\n", 4), ("", 2)] {
+            let e = splice_lines(content, line, "x").unwrap_err();
+            assert_eq!(error_name(&e), "RangeError", "{content:?} {line}");
+        }
+    }
+
+    #[test]
+    fn insert_lines_needs_a_read_grant_and_text_files() {
+        let t = Tree::new();
+        let g = t.grants();
+        std::fs::write(t.root.join("out/f.txt"), "one\ntwo\n").unwrap();
+        std::fs::set_permissions(t.p("out/f.txt"), std::fs::Permissions::from_mode(0o640)).unwrap();
+        let n = perform(&WriteOp::Insert { line: 2 }, &t.p("out/f.txt"), b"mid", &g).unwrap();
+        assert_eq!(n, Some(3));
+        assert_eq!(
+            std::fs::read_to_string(t.p("out/f.txt")).unwrap(),
+            "one\nmid\ntwo\n"
+        );
+        assert_eq!(mode_of(&t.p("out/f.txt")), 0o640);
+        let e = perform(&WriteOp::Insert { line: 9 }, &t.p("out/f.txt"), b"x", &g).unwrap_err();
+        assert_eq!(error_name(&e), "RangeError");
+        std::fs::write(t.root.join("out/bin"), [0xff, 0xfe]).unwrap();
+        let e = perform(&WriteOp::Insert { line: 1 }, &t.p("out/bin"), b"x", &g).unwrap_err();
+        assert_eq!(error_name(&e), "TypeError");
+        let e = perform(&WriteOp::Insert { line: 1 }, &t.p("out/nope"), b"x", &g).unwrap_err();
+        assert_eq!(error_name(&e), "NotFound");
+        let no_read = WriteScope {
+            read_prefixes: vec![],
+            ..t.grants()
+        };
+        let e = perform(
+            &WriteOp::Insert { line: 1 },
+            &t.p("out/f.txt"),
+            b"x",
+            &no_read,
+        )
+        .unwrap_err();
+        assert_eq!(error_name(&e), "PermissionDenied");
+        assert!(e.to_string().contains("--allow-read"), "{e}");
+        let small = WriteScope {
+            max_file_bytes: 8,
+            ..t.grants()
+        };
+        let e = perform(
+            &WriteOp::Insert { line: 1 },
+            &t.p("out/f.txt"),
+            b"xx",
+            &small,
+        )
+        .unwrap_err();
+        assert_eq!(error_name(&e), "QuotaExceededError");
+    }
+
+    #[test]
+    fn append_creates_extends_and_refuses_shared_inodes() {
+        let t = Tree::new();
+        let g = t.grants();
+        perform(&WriteOp::Append, &t.p("out/log"), b"a", &g).unwrap();
+        perform(&WriteOp::Append, &t.p("out/log"), b"b", &g).unwrap();
+        assert_eq!(std::fs::read(t.p("out/log")).unwrap(), b"ab");
+        assert_eq!(mode_of(&t.p("out/log")), 0o644);
+        std::fs::hard_link(t.p("out/log"), t.p("outside-link")).unwrap();
+        let e = perform(&WriteOp::Append, &t.p("out/log"), b"c", &g).unwrap_err();
+        assert_eq!(error_name(&e), "PermissionDenied");
+        assert_eq!(std::fs::read(t.p("outside-link")).unwrap(), b"ab");
+        let fifo = cstr(OsStr::new(&t.p("out/fifo"))).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o644) }, 0);
+        let e = perform(&WriteOp::Append, &t.p("out/fifo"), b"c", &g).unwrap_err();
+        assert_eq!(error_name(&e), "TypeError");
+        std::fs::create_dir(t.root.join("outside")).unwrap();
+        std::os::unix::fs::symlink(t.root.join("outside/x"), t.root.join("out/sl")).unwrap();
+        let e = perform(&WriteOp::Append, &t.p("out/sl"), b"c", &g).unwrap_err();
+        assert_eq!(error_name(&e), "PermissionDenied");
+        assert!(!t.root.join("outside/x").exists());
+    }
+
+    #[test]
+    fn remove_files_links_and_trees_without_leaving_the_grant() {
+        let t = Tree::new();
+        let g = t.grants();
+        std::fs::create_dir_all(t.root.join("outside/keep")).unwrap();
+        std::fs::write(t.root.join("outside/keep/f"), "x").unwrap();
+        std::fs::create_dir_all(t.root.join("out/tree/a/b")).unwrap();
+        std::fs::write(t.root.join("out/tree/a/b/f"), "x").unwrap();
+        std::fs::write(t.root.join("out/tree/top"), "x").unwrap();
+        std::os::unix::fs::symlink(t.root.join("outside"), t.root.join("out/tree/link")).unwrap();
+        std::os::unix::fs::symlink(t.root.join("outside"), t.root.join("out/link")).unwrap();
+        perform(
+            &WriteOp::Remove { recursive: false },
+            &t.p("out/link"),
+            b"",
+            &g,
+        )
+        .unwrap();
+        assert!(t.root.join("outside/keep/f").exists());
+        let e = perform(
+            &WriteOp::Remove { recursive: false },
+            &t.p("out/tree"),
+            b"",
+            &g,
+        )
+        .unwrap_err();
+        assert!(e.to_string().contains("not empty"), "{e}");
+        perform(
+            &WriteOp::Remove { recursive: true },
+            &t.p("out/tree"),
+            b"",
+            &g,
+        )
+        .unwrap();
+        assert!(!t.root.join("out/tree").exists());
+        assert!(
+            t.root.join("outside/keep/f").exists(),
+            "links are removed, not followed"
+        );
+        for p in ["out", "out/missing"] {
+            let e = perform(&WriteOp::Remove { recursive: true }, &t.p(p), b"", &g).unwrap_err();
+            assert_ne!(error_name(&e), "Error", "{p}: {e}");
+        }
+        assert!(t.root.join("out").exists());
+    }
+
+    #[test]
+    fn rename_within_and_between_grants() {
+        let t = Tree::new();
+        std::fs::create_dir(t.root.join("other")).unwrap();
+        let g = scope(
+            vet_grants(
+                &[t.root.join("out"), t.root.join("other")],
+                &Refusals::default(),
+            )
+            .unwrap(),
+        );
+        std::fs::write(t.root.join("out/a"), "A").unwrap();
+        std::fs::write(t.root.join("out/b"), "B").unwrap();
+        let mv = |from: &str, to: &str, overwrite| {
+            perform(
+                &WriteOp::Rename {
+                    to: t.p(to),
+                    overwrite,
+                },
+                &t.p(from),
+                b"",
+                &g,
+            )
+        };
+        assert_eq!(
+            error_name(&mv("out/a", "out/b", false).unwrap_err()),
+            "AlreadyExists"
+        );
+        mv("out/a", "out/b", true).unwrap();
+        assert_eq!(std::fs::read_to_string(t.p("out/b")).unwrap(), "A");
+        mv("out/b", "other/c", false).unwrap();
+        assert_eq!(std::fs::read_to_string(t.p("other/c")).unwrap(), "A");
+        assert_eq!(
+            error_name(&mv("other/c", "c", false).unwrap_err()),
+            "PermissionDenied"
+        );
+        assert_eq!(
+            error_name(&mv("out/none", "out/x", false).unwrap_err()),
+            "NotFound"
+        );
+        assert_eq!(
+            error_name(&mv("other", "out/o", false).unwrap_err()),
+            "PermissionDenied"
+        );
+        assert_eq!(
+            error_name(&mv("other/c", "out", true).unwrap_err()),
+            "PermissionDenied"
+        );
+        std::fs::create_dir(t.root.join("out/d")).unwrap();
+        mv("out/d", "out/e", false).unwrap();
+        assert!(t.root.join("out/e").is_dir());
+    }
+
+    #[test]
+    fn budgets_cap_operations_and_bytes() {
+        let t = Tree::new();
+        let g = WriteScope {
+            budget: WriteBudget::new(10),
+            ..t.grants()
+        };
+        perform(&WriteOp::Create, &t.p("out/a"), b"123456", &g).unwrap();
+        let e = perform(&WriteOp::Append, &t.p("out/a"), b"123456", &g).unwrap_err();
+        assert_eq!(error_name(&e), "QuotaExceededError");
+        assert_eq!(std::fs::read(t.p("out/a")).unwrap(), b"123456");
+        perform(&WriteOp::Append, &t.p("out/a"), b"7890", &g).unwrap();
+        let g = t.grants();
+        for i in 0..MAX_WRITE_OPS_PER_RUN {
+            perform(
+                &WriteOp::Mkdir { recursive: true },
+                &t.p(&format!("out/d{}", i % 4)),
+                b"",
+                &g,
+            )
+            .unwrap();
+        }
+        let e = perform(&WriteOp::Mkdir { recursive: true }, &t.p("out/d0"), b"", &g).unwrap_err();
+        assert_eq!(error_name(&e), "QuotaExceededError");
+        // A recursive remove counts each entry it deletes.
+        let g = t.grants();
+        for i in 0..MAX_WRITE_OPS_PER_RUN {
+            std::fs::write(t.root.join(format!("out/d0/f{i}")), "").unwrap();
+        }
+        let e = perform(
+            &WriteOp::Remove { recursive: true },
+            &t.p("out/d0"),
+            b"",
+            &g,
+        )
+        .unwrap_err();
+        assert_eq!(error_name(&e), "QuotaExceededError");
     }
 }

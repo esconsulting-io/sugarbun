@@ -893,7 +893,7 @@ fn install_host(ctx: &Context, host: &Value<'_>, state: &Rc<RefCell<State>>) {
     // Writes: the parent checks `--allow-write` and performs the I/O. Same
     // synchronous wait under the parent-controlled call deadline as reads.
     let st = state.clone();
-    let write = move |path: String, op: WriteOp, data: &[u8]| -> Result<(), Throw> {
+    let write = move |path: String, op: WriteOp, data: &[u8]| -> Result<Option<u64>, Throw> {
         let (id, reads) = {
             let mut s = st.borrow_mut();
             let id = s.next_id.get();
@@ -903,7 +903,14 @@ fn install_host(ctx: &Context, host: &Value<'_>, state: &Rc<RefCell<State>>) {
             (id, s.reads.clone())
         };
         match reads.recv() {
-            Ok((ParentMsg::WriteResult { id: got, error }, _)) if got == id => match error {
+            Ok((
+                ParentMsg::WriteResult {
+                    id: got,
+                    error,
+                    lines,
+                },
+                _,
+            )) if got == id => match error {
                 Some((name, message)) => Err(Throw::named(
                     match name.as_str() {
                         "PermissionDenied" => "PermissionDenied",
@@ -911,11 +918,12 @@ fn install_host(ctx: &Context, host: &Value<'_>, state: &Rc<RefCell<State>>) {
                         "AlreadyExists" => "AlreadyExists",
                         "TypeError" => "TypeError",
                         "QuotaExceededError" => "QuotaExceededError",
+                        "RangeError" => "RangeError",
                         _ => "Error",
                     },
                     message,
                 )),
-                None => Ok(()),
+                None => Ok(lines),
             },
             _ => Err(Throw::error("parent write channel failed")),
         }
@@ -942,6 +950,42 @@ fn install_host(ctx: &Context, host: &Value<'_>, state: &Rc<RefCell<State>>) {
         let path = str_arg(args, 0, "path")?;
         let recursive = arg(args, 1).is_some_and(|v| v.to_bool());
         w(path, WriteOp::Mkdir { recursive }, &[])?;
+        Ok(ctx.undefined())
+    });
+    let w = write.clone();
+    ctx.set_function(host, "appendFile", move |ctx, args| {
+        let path = str_arg(args, 0, "path")?;
+        let data = bytes_arg(args, 1, "data")?;
+        w(path, WriteOp::Append, &data)?;
+        Ok(ctx.undefined())
+    });
+    let w = write.clone();
+    ctx.set_function(host, "insertLines", move |ctx, args| {
+        let path = str_arg(args, 0, "path")?;
+        let line = arg(args, 1).map(|v| v.to_number()).unwrap_or(f64::NAN);
+        if !(line >= 1.0 && line.fract() == 0.0 && line <= 9_007_199_254_740_991.0) {
+            return Err(Throw::named(
+                "RangeError",
+                "line must be a whole number of at least 1",
+            ));
+        }
+        let text = str_arg(args, 2, "text")?;
+        let lines = w(path, WriteOp::Insert { line: line as u64 }, text.as_bytes())?;
+        Ok(ctx.number(lines.unwrap_or(0) as f64))
+    });
+    let w = write.clone();
+    ctx.set_function(host, "remove", move |ctx, args| {
+        let path = str_arg(args, 0, "path")?;
+        let recursive = arg(args, 1).is_some_and(|v| v.to_bool());
+        w(path, WriteOp::Remove { recursive }, &[])?;
+        Ok(ctx.undefined())
+    });
+    let w = write.clone();
+    ctx.set_function(host, "rename", move |ctx, args| {
+        let from = str_arg(args, 0, "from")?;
+        let to = str_arg(args, 1, "to")?;
+        let overwrite = arg(args, 2).is_some_and(|v| v.to_bool());
+        w(from, WriteOp::Rename { to, overwrite }, &[])?;
         Ok(ctx.undefined())
     });
 

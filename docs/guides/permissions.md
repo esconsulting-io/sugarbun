@@ -7,7 +7,8 @@ metadata. The same grants apply to source files and `.sugar` files.
 | --- | --- | --- |
 | `--allow-net=api.example.com` | allow HTTPS to that exact hostname on port 443 | no wildcard; `HOST:PORT` selects another port |
 | `--allow-env=NAME` | expose that host variable through `sugarbun.env.get` | does not populate the worker's OS environment |
-| `--allow-read=/absolute/path` | permit readText/readBytes below a path prefix | regular files only, bounded by max_body_mb; no write/delete/list API |
+| `--allow-read=/absolute/path` | permit readText/readBytes below a path prefix | regular files only, bounded by max_body_mb; no list API |
+| `--allow-write=/absolute/dir` or `=/absolute/file` | permit writeText/writeBytes/appendText/insertLines/mkdir/remove/rename beneath a directory, or overwrite/append/insertLines on one file | the parent writes as its own user; no symlinks or `..`; broad paths refused; `--max-write-mb` (default 16) and 1024 operations per run |
 | `--allow-private-host=NAME` | let that already-granted host resolve to private addresses | does not grant the hostname itself |
 | `--allow-private-net` | disable private-address restriction for granted hosts | lab/testing use; includes metadata services |
 | `--ca-cert=/path/ca.pem` | add a trusted CA to Mozilla roots | does not grant any network destination |
@@ -16,6 +17,14 @@ Repeat grants or use comma-separated values. Bare grants are errors. File reads 
 even when the path is granted. File paths and environment names are exact; network redirects are checked again. Only
 HTTPS is supported. HTTP URLs fail. Fetch request/response bodies default to
 1 MiB each; responses are buffered before they reach guest code.
+
+Write grants are checked when the run (or warm load/call) starts. The path
+must exist and be a directory or a regular file. These are refused, with no
+override: `/` and any path one level below it (such as `/tmp` or `/home`),
+your home directory and its parents, parents of the working directory, system
+trees (`/etc`, `/usr`, `/var/lib`, `/System`, `/Library` and similar), the
+directory holding the `sugarbun` executable, and filesystems that reads also
+reject. A write grant does not grant reads; `insertLines` needs both.
 
 Allowing a hostname does not make its API read-only. Code can send secrets to
 an allowed endpoint, invoke write operations, or follow allowed redirects.

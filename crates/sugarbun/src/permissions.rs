@@ -114,24 +114,44 @@ pub struct Limits {
     pub timeout: Duration,
     /// Cap on each `fetch` request body and each response body, in MiB.
     pub max_body_mb: u64,
+    /// Total bytes the guest may write through `--allow-write` grants per
+    /// run (per call on a warm worker), in MiB.
+    pub max_write_mb: u64,
 }
 
 /// The largest `--max-body-mb`. A body travels in one frame with a u32 length.
 pub const MAX_BODY_MB_LIMIT: u64 = 1024;
 
 impl Default for Limits {
-    /// 128 MiB, one CPU, 30 seconds, 1 MiB bodies.
+    /// 128 MiB, one CPU, 30 seconds, 1 MiB bodies, 16 MiB of writes.
     fn default() -> Self {
         Limits {
             memory_mb: 128,
             cpus: 1,
             timeout: Duration::from_secs(30),
             max_body_mb: 1,
+            max_write_mb: 16,
         }
     }
 }
 
 impl Limits {
+    pub fn max_write_bytes(&self) -> u64 {
+        self.max_write_mb.min(MAX_BODY_MB_LIMIT) * 1024 * 1024
+    }
+
+    /// Both MiB caps must be between 1 and [`MAX_BODY_MB_LIMIT`].
+    pub(crate) fn check_mib_caps(&self) -> Result<(), Error> {
+        for (name, v) in [("body", self.max_body_mb), ("write", self.max_write_mb)] {
+            if v == 0 || v > MAX_BODY_MB_LIMIT {
+                return Err(Error::Usage(format!(
+                    "the {name} cap must be between 1 and {MAX_BODY_MB_LIMIT} MiB"
+                )));
+            }
+        }
+        Ok(())
+    }
+
     pub fn max_body_bytes(&self) -> usize {
         (self.max_body_mb.min(MAX_BODY_MB_LIMIT) as usize) * 1024 * 1024
     }

@@ -14,6 +14,7 @@ of JSON). Named toolkit exports receive arguments by parameter name.
 | `fetch`, `Headers`, `Request`, `Response` | Yes. The worker serializes the request. The parent checks the host and does the HTTP |
 | `sugarbun.env.get(name)` | Yes, and it only sees granted names |
 | `sugarbun.readText(path)`, `sugarbun.readBytes(path)` | Yes, and only under a granted prefix |
+| `sugarbun.writeText`, `writeBytes`, `appendText`, `appendBytes`, `insertLines`, `mkdir`, `remove`, `rename` | Yes, and only under an `--allow-write` grant. The parent performs each write; see [file writes](#file-writes) |
 | `sugarbun.hostCall(name, payload)` | On a warm worker call with a host handler; rejects everywhere else |
 | `crypto`, `CryptoKey`, `SubtleCrypto` | Yes. Host global, not a Node module |
 | `setTimeout`, `clearTimeout`, `setInterval`, `clearInterval` | Yes, on the worker's job pump, bounded by the run deadline. A throw in a callback fails the run |
@@ -32,6 +33,38 @@ of JSON). Named toolkit exports receive arguments by parameter name.
 
 Bodies: `Response.body` and `Request.body` are `ReadableStream`s. A body is single-use, `clone()` tees it, and a `ReadableStream` request body is read to the end in the worker under the body cap. A body crosses the parent/worker channel whole, so a streamed response (such as server-sent events) arrives all at once.
 
+## File writes
+
+Every write call is synchronous, needs an `--allow-write` grant (or
+`allow_write` in `serve` and the bindings), and is performed by the parent
+process as its own user, so ordinary OS permissions also apply. The worker's
+own sandbox never gains filesystem access.
+
+| Call | Behavior |
+| --- | --- |
+| `writeText(path, text, {mode})`, `writeBytes(path, data, {mode})` | `mode: "create"` (default) fails with `AlreadyExists` if the path exists. `"overwrite"` replaces a regular file atomically (temp file and rename), keeping its permission bits, or creates it |
+| `appendText(path, text)`, `appendBytes(path, data)` | Appends in place, creating the file if missing. A file with more than one hard link is refused |
+| `insertLines(path, line, text)` | Inserts `text` before 1-based `line`; `line` = line count + 1 appends. Keeps the file's `\n` or `\r\n` endings. Returns `{ lines }`, the new line count. Needs `--allow-read` on the file as well, works on UTF-8 files up to the body cap, and replaces the file atomically |
+| `mkdir(path, {recursive})` | Creates a directory; `recursive` creates missing parents and accepts an existing directory |
+| `remove(path, {recursive})` | Removes a file, a symlink (never its target) or an empty directory; `recursive` removes a tree. A granted directory itself cannot be removed |
+| `rename(from, to, {overwrite})` | Renames or moves within directory grants (both paths must be covered). Fails with `AlreadyExists` unless `overwrite`. No cross-filesystem copy |
+
+New files are mode `0644` and new directories `0755`; the umask does not
+apply. Paths may be relative to the working directory or absolute. `..` is
+refused, and so is any symlink below a grant, even one pointing back inside
+it. A grant on a single file allows only overwrite, append and `insertLines`
+on that file.
+
+Errors carry these names: `PermissionDenied` (outside the grants, a symlink,
+or an OS permission error), `NotFound`, `AlreadyExists`, `TypeError` (bad
+arguments, not a regular file, not UTF-8), `RangeError` (bad line),
+`QuotaExceededError` (write budget, disk full, or file over the body cap) and
+`Error` (for example a non-empty directory or a cross-device rename).
+
+Each run (each call on a warm worker) may make at most 1024 write operations
+and write at most `--max-write-mb` MiB (default 16). A recursive remove
+counts each entry it deletes.
+
 ## Compatibility and migration
 
 | Existing program | SugarBun equivalent / limitation |
@@ -39,6 +72,7 @@ Bodies: `Response.body` and `Request.body` are `ReadableStream`s. A body is sing
 | Deno permission flags | similar --allow-* syntax; explicit values required |
 | Deno.env.get | sugarbun.env.get after --allow-env |
 | Deno.readTextFile | sugarbun.readText after --allow-read |
+| Deno.writeTextFile, Deno.mkdir, Deno.remove, Deno.rename | sugarbun.writeText, mkdir, remove, rename after --allow-write |
 | console.log as output | return a JSON value; logs go to stderr |
 | Node process, fs, net, require built-ins | unavailable; rewrite to supported host APIs |
 | Browser DOM/document/window | unavailable |

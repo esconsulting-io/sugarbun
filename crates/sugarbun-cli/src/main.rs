@@ -217,6 +217,18 @@ fn parse(argv: &[String], allow_grants: bool) -> Result<Parsed, Error> {
                         usage("--cpu must be a whole number of CPUs, at least 1".into())
                     })?;
             }
+            "--max-write-mb" if allow_grants => {
+                p.limits.max_write_mb = value("--max-write-mb")?
+                    .parse()
+                    .ok()
+                    .filter(|n: &u64| (1..=sugarbun::permissions::MAX_BODY_MB_LIMIT).contains(n))
+                    .ok_or_else(|| {
+                        usage(format!(
+                            "--max-write-mb must be a whole number of MiB, 1 to {}",
+                            sugarbun::permissions::MAX_BODY_MB_LIMIT
+                        ))
+                    })?;
+            }
             "--max-body-mb" if allow_grants => {
                 p.limits.max_body_mb = value("--max-body-mb")?
                     .parse()

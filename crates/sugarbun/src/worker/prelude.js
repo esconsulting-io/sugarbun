@@ -1519,6 +1519,12 @@
     return mode;
   }
 
+  function flag(opts, name) {
+    if (opts === undefined || opts === null) return false;
+    if (typeof opts !== "object") throw new TypeError("options must be an object");
+    return Boolean(opts[name]);
+  }
+
   const sugarbun = Object.freeze({
     env: Object.freeze({ get: (name) => H.envGet(String(name)) }),
     readText: (path) => H.readText(String(path)),
@@ -1530,10 +1536,25 @@
       H.writeFile(String(path), toU8(data, "data"), writeMode(opts));
     },
     mkdir: (path, opts) => {
-      if (opts !== undefined && opts !== null && typeof opts !== "object") {
-        throw new TypeError("options must be an object");
+      H.mkdir(String(path), flag(opts, "recursive"));
+    },
+    appendText: (path, text) => {
+      H.appendFile(String(path), utf8(text));
+    },
+    appendBytes: (path, data) => {
+      H.appendFile(String(path), toU8(data, "data"));
+    },
+    insertLines: (path, line, text) => {
+      if (typeof line !== "number" || !Number.isInteger(line) || line < 1) {
+        throw new RangeError("line must be a whole number of at least 1");
       }
-      H.mkdir(String(path), Boolean(opts && opts.recursive));
+      return { lines: H.insertLines(String(path), line, String(text)) };
+    },
+    remove: (path, opts) => {
+      H.remove(String(path), flag(opts, "recursive"));
+    },
+    rename: (from, to, opts) => {
+      H.rename(String(from), String(to), flag(opts, "overwrite"));
     },
     hostCall,
   });

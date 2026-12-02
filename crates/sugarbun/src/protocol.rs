@@ -143,6 +143,9 @@ pub enum ParentMsg {
     WriteResult {
         id: u32,
         error: Option<(String, String)>,
+        /// Line count after `insertLines`.
+        #[serde(default)]
+        lines: Option<u64>,
     },
     Response {
         id: u32,

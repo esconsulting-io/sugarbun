@@ -14,7 +14,7 @@
 /**
  * Bumped on any incompatible change to the structs or functions below.
  */
-#define SUGARBUN_ABI_VERSION 5
+#define SUGARBUN_ABI_VERSION 6
 
 #define SUGARBUN_OK 0
 
@@ -99,11 +99,19 @@ typedef struct {
    */
   const char *const *private_hosts;
   size_t private_host_count;
+  /**
+   * Directories or single regular files the guest may change through
+   * `sugarbun.writeText`, `writeBytes`, `appendText`, `insertLines`,
+   * `mkdir`, `remove` and `rename`. The parent performs every write;
+   * broad paths (`/`, one-level paths, home, system trees) are refused.
+   */
+  const char *const *write_prefixes;
+  size_t write_prefix_count;
 } sugarbun_config;
 
 /**
  * Caps for `sugarbun_run` and `sugarbun_eval`. Zero means the default
- * (128 MiB, 1 CPU, 30 s, 1 MiB bodies).
+ * (128 MiB, 1 CPU, 30 s, 1 MiB bodies, 16 MiB of writes).
  */
 typedef struct {
   uint32_t version;
@@ -131,6 +139,11 @@ typedef struct {
    * Zero means the default, 1 MiB.
    */
   uint64_t max_body_mb;
+  /**
+   * Total MiB written through write grants per run, or per call on a
+   * warm worker (1 to 1024). Zero means the default, 16 MiB.
+   */
+  uint64_t max_write_mb;
 } sugarbun_limits;
 
 /**

@@ -343,6 +343,12 @@ mod tests {
                 .any(|line| line.contains("--max-body-mb=N")
                     && line.ends_with(&format!("default {}", limits.max_body_mb)))
         );
+        assert!(
+            crate::USAGE
+                .lines()
+                .any(|line| line.contains("--max-write-mb=N")
+                    && line.ends_with(&format!("default {}", limits.max_write_mb)))
+        );
     }
     #[test]
     fn local_links_resolve_to_offline_topics() {

@@ -27,7 +27,7 @@ use std::time::Duration;
 use sugarbun::{Error, Grants, Limits, RunConfig, StderrMode};
 
 /// Bumped on any incompatible change to the structs or functions below.
-pub const SUGARBUN_ABI_VERSION: u32 = 5;
+pub const SUGARBUN_ABI_VERSION: u32 = 6;
 
 pub const SUGARBUN_OK: i32 = 0;
 /// The guest threw, returned a non-JSON value, or never settled.
@@ -66,10 +66,16 @@ pub struct sugarbun_config {
     /// entry. IP literals are refused.
     pub private_hosts: *const *const c_char,
     pub private_host_count: usize,
+    /// Directories or single regular files the guest may change through
+    /// `sugarbun.writeText`, `writeBytes`, `appendText`, `insertLines`,
+    /// `mkdir`, `remove` and `rename`. The parent performs every write;
+    /// broad paths (`/`, one-level paths, home, system trees) are refused.
+    pub write_prefixes: *const *const c_char,
+    pub write_prefix_count: usize,
 }
 
 /// Caps for `sugarbun_run` and `sugarbun_eval`. Zero means the default
-/// (128 MiB, 1 CPU, 30 s, 1 MiB bodies).
+/// (128 MiB, 1 CPU, 30 s, 1 MiB bodies, 16 MiB of writes).
 #[repr(C)]
 pub struct sugarbun_limits {
     pub version: u32,
@@ -89,6 +95,9 @@ pub struct sugarbun_limits {
     /// Cap on each fetch request and response body, in MiB (1 to 1024).
     /// Zero means the default, 1 MiB.
     pub max_body_mb: u64,
+    /// Total MiB written through write grants per run, or per call on a
+    /// warm worker (1 to 1024). Zero means the default, 16 MiB.
+    pub max_write_mb: u64,
 }
 
 /// A prepared `.sugar` artifact. Free with `sugarbun_artifact_free`.
@@ -205,6 +214,9 @@ unsafe fn grants_from(config: *const sugarbun_config) -> Result<Grants, (i32, St
     for p in unsafe { list(c.read_prefixes, c.read_prefix_count) }.map_err(inv)? {
         g.add_read_prefix(p).map_err(usage)?;
     }
+    for p in unsafe { list(c.write_prefixes, c.write_prefix_count) }.map_err(inv)? {
+        g.add_write_prefix(p).map_err(usage)?;
+    }
     for p in unsafe { list(c.ca_cert_paths, c.ca_cert_count) }.map_err(inv)? {
         g.add_ca_cert(p).map_err(usage)?;
     }
@@ -283,6 +295,9 @@ unsafe fn limits_from(limits: *const sugarbun_limits) -> Result<RunLimits, (i32,
         }
         if lim.max_body_mb > 0 {
             l.max_body_mb = lim.max_body_mb;
+        }
+        if lim.max_write_mb > 0 {
+            l.max_write_mb = lim.max_write_mb;
         }
         worker = lim.worker_path;
         if lim.max_stdout_bytes > 0 {

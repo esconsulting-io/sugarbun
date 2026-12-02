@@ -32,6 +32,7 @@ Limits:
   --max-stdout-bytes=N   a result larger than this fails the run (exit 4); default 1048576
   --max-stderr-bytes=N   keep at most this much of the tool's stderr; default 1048576
   --max-body-mb=N        cap on each fetch request and response body, 1 to 1024; default 1
+  --max-write-mb=N       total MiB written through --allow-write per run (per call when warm), 1 to 1024; default 16
 
 Other:
   --args=JSON     the single argument passed to the default export (with --export:
