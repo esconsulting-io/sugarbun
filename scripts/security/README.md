@@ -99,9 +99,10 @@ runs the in-process JavaScriptCore binding tests plus the C ABI allocation/error
 ownership regressions. These repeatedly allocate, read and free returned
 strings and artifact buffers through the exported C interface, including rejected
 null inputs. No delegated cgroup is needed. A matching ordinary CLI is built in
-`target/security-helper` and selected with `SUGARBUN_CLI` for preparation
-subprocesses. Those helpers keep their production resource budgets and are not
-ASan-instrumented; the calling C ABI allocation/ownership boundary is. Direct
+`target/security-helper` and selected with `SUGARBUN_CLI` if a test needs an
+execution worker. The selected ownership tests run in-process; source and
+artifact preparation are not isolated in a resource-limited helper. The calling
+C ABI allocation/ownership boundary is ASan-instrumented. Direct
 parser fuzz targets provide instrumented parser coverage. These complement the
 ordinary C harness and
 subprocess integration suite; it does not replace them.
