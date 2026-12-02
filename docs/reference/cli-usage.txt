@@ -19,6 +19,7 @@ Grants (default deny; values are exact; flags may go before or after the file):
   --allow-net=HOST[,HOST...]     hostnames fetch may reach (https only)
   --allow-env=NAME[,NAME...]     names sugarbun.env.get may read
   --allow-read=PATH[,PATH...]    path prefixes sugarbun.readText/readBytes may read
+  --allow-write=PATH[,PATH...]   directories or files sugarbun.writeText/writeBytes/mkdir may change
   --allow-private-net            lab only: let fetch reach loopback/private/metadata addresses
   --allow-private-host=NAME[,NAME...]
                                  only these granted names may resolve to such addresses

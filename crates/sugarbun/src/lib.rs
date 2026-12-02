@@ -11,6 +11,7 @@
 pub mod artifact;
 pub mod confinement;
 pub mod engine;
+pub mod fs_write;
 pub mod permissions;
 pub mod prepare;
 pub mod protocol;

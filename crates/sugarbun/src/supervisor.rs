@@ -412,6 +412,7 @@ pub fn execute(
     }
     let max_body = limits.max_body_bytes();
     let prefixes = grants.canonical_read_prefixes()?;
+    let write_grants = grants.canonical_write_grants()?;
     let env = grants
         .env_names
         .iter()
@@ -484,8 +485,17 @@ pub fn execute(
         .try_clone()
         .map_err(|e| Error::Sandbox(e.to_string()))?;
     let proxy_grants = grants.clone();
-    let proxy_thread =
-        thread::spawn(move || serve(proxy_sock, init, proxy_grants, client, deadline, max_body));
+    let proxy_thread = thread::spawn(move || {
+        serve(
+            proxy_sock,
+            init,
+            proxy_grants,
+            write_grants,
+            client,
+            deadline,
+            max_body,
+        )
+    });
 
     let (mem_exceeded, watch_done) = (
         Arc::new(AtomicBool::new(false)),
@@ -865,6 +875,7 @@ fn serve(
     sock: UnixStream,
     init: Init,
     grants: Grants,
+    write_grants: Vec<crate::fs_write::WriteGrant>,
     client: net::Client,
     deadline: Instant,
     max_body: usize,
@@ -900,6 +911,20 @@ fn serve(
                     path,
                     read_prefixes.clone(),
                     max_body,
+                    deadline,
+                ) {
+                    let _ = reader.shutdown(std::net::Shutdown::Both);
+                    break;
+                }
+            }
+            Ok(Some((WorkerMsg::Write { id, path, op }, body))) => {
+                if !serve_write(
+                    server.writer.clone(),
+                    id,
+                    op,
+                    path,
+                    body,
+                    write_grants.clone(),
                     deadline,
                 ) {
                     let _ = reader.shutdown(std::net::Shutdown::Both);
@@ -1069,6 +1094,67 @@ impl FetchServer {
     }
 }
 
+/// Process-wide count of admitted file reads and writes.
+static FS_TASKS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// One admitted file task. At most eight exist at once, with no queue.
+struct FsSlot;
+
+impl FsSlot {
+    fn admit() -> Option<FsSlot> {
+        FS_TASKS
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                (n < 8).then_some(n + 1)
+            })
+            .ok()
+            .map(|_| FsSlot)
+    }
+}
+
+impl Drop for FsSlot {
+    fn drop(&mut self) {
+        FS_TASKS.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Perform one guest write on its own thread, sharing the file-task admission
+/// bound with reads. A write whose admission or start comes after the
+/// deadline is not performed; one already started can finish after it (the
+/// reply is then dropped). Returns false when admission fails.
+pub(crate) fn serve_write(
+    writer: Arc<Mutex<Channel>>,
+    id: u32,
+    op: crate::fs_write::WriteOp,
+    path: String,
+    data: Vec<u8>,
+    grants: Vec<crate::fs_write::WriteGrant>,
+    deadline: Instant,
+) -> bool {
+    let Some(slot) = FsSlot::admit() else {
+        return false;
+    };
+    thread::Builder::new()
+        .name("sugarbun-write".into())
+        .spawn(move || {
+            let _slot = slot;
+            if Instant::now() >= deadline {
+                return;
+            }
+            let error = crate::fs_write::perform(&op, &path, &data, &grants)
+                .err()
+                .map(|e| (crate::fs_write::error_name(&e).to_string(), e.to_string()));
+            if Instant::now() >= deadline {
+                return;
+            }
+            let _ = protocol::write_frame(
+                &mut *writer.lock().unwrap(),
+                &ParentMsg::WriteResult { id, error },
+                &[],
+            );
+        })
+        .is_ok()
+}
+
 /// File I/O cannot be cancelled portably (a network filesystem may stall).
 /// Bound admission process-wide with no queue, keeping this work off deadline
 /// loops. At most eight tasks/byte budgets can survive a cancelled caller.
@@ -1086,8 +1172,6 @@ pub(crate) fn serve_read(
     max_bytes: usize,
     deadline: Instant,
 ) -> bool {
-    use std::sync::atomic::AtomicUsize;
-    static READS: AtomicUsize = AtomicUsize::new(0);
     let answer = move |result: io::Result<Vec<u8>>| {
         if Instant::now() >= deadline {
             return;
@@ -1110,21 +1194,9 @@ pub(crate) fn serve_read(
             &body,
         );
     };
-    if READS
-        .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
-            (n < 8).then_some(n + 1)
-        })
-        .is_err()
-    {
+    let Some(slot) = FsSlot::admit() else {
         return false;
-    }
-    struct Slot;
-    impl Drop for Slot {
-        fn drop(&mut self) {
-            READS.fetch_sub(1, Ordering::AcqRel);
-        }
-    }
-    let slot = Slot;
+    };
     // If spawning fails, dropping the closure also releases its admission slot.
     thread::Builder::new()
         .name("sugarbun-read".into())

@@ -90,6 +90,13 @@ pub enum WorkerMsg {
     StartupFailed { message: String },
     /// Bounded parent-mediated file read; grants are checked by the parent.
     Read { id: u32, path: String },
+    /// Parent-mediated file write; `--allow-write` grants are checked and the
+    /// I/O is done by the parent. The body is the data for create/overwrite.
+    Write {
+        id: u32,
+        path: String,
+        op: crate::fs_write::WriteOp,
+    },
     /// The guest aborted this request (`AbortSignal`). The parent stops the
     /// HTTP call and sends no answer for it.
     Abort { id: u32 },
@@ -129,6 +136,11 @@ pub enum CallStatus {
 #[serde(tag = "t", rename_all = "lowercase")]
 pub enum ParentMsg {
     ReadResult {
+        id: u32,
+        error: Option<(String, String)>,
+    },
+    /// Answer to [`WorkerMsg::Write`]: `error` is (name, message) on failure.
+    WriteResult {
         id: u32,
         error: Option<(String, String)>,
     },

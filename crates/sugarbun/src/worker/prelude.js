@@ -1509,10 +1509,32 @@
     p.resolve(value);
   }
 
+  function writeMode(opts) {
+    if (opts === undefined || opts === null) return "create";
+    if (typeof opts !== "object") throw new TypeError("options must be an object");
+    const mode = opts.mode === undefined ? "create" : opts.mode;
+    if (mode !== "create" && mode !== "overwrite") {
+      throw new TypeError('mode must be "create" or "overwrite"');
+    }
+    return mode;
+  }
+
   const sugarbun = Object.freeze({
     env: Object.freeze({ get: (name) => H.envGet(String(name)) }),
     readText: (path) => H.readText(String(path)),
     readBytes: (path) => H.readBytes(String(path)),
+    writeText: (path, text, opts) => {
+      H.writeFile(String(path), utf8(text), writeMode(opts));
+    },
+    writeBytes: (path, data, opts) => {
+      H.writeFile(String(path), toU8(data, "data"), writeMode(opts));
+    },
+    mkdir: (path, opts) => {
+      if (opts !== undefined && opts !== null && typeof opts !== "object") {
+        throw new TypeError("options must be an object");
+      }
+      H.mkdir(String(path), Boolean(opts && opts.recursive));
+    },
     hostCall,
   });
   define(G, "sugarbun", sugarbun);

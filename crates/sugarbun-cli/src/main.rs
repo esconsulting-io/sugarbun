@@ -146,10 +146,10 @@ fn parse(argv: &[String], allow_grants: bool) -> Result<Parsed, Error> {
             }
         };
         match flag {
-            "--allow-net" | "--allow-env" | "--allow-read" if !allow_grants => {
+            "--allow-net" | "--allow-env" | "--allow-read" | "--allow-write" if !allow_grants => {
                 return Err(usage(format!("{flag} does not apply to this command")));
             }
-            "--allow-net" | "--allow-env" | "--allow-read" => {
+            "--allow-net" | "--allow-env" | "--allow-read" | "--allow-write" => {
                 let Some(list) = inline.filter(|v| !v.trim().is_empty()) else {
                     let what = match flag {
                         "--allow-net" => "HOST",
@@ -164,6 +164,7 @@ fn parse(argv: &[String], allow_grants: bool) -> Result<Parsed, Error> {
                     match flag {
                         "--allow-net" => p.grants.add_net_host(item)?,
                         "--allow-env" => p.grants.add_env_name(item)?,
+                        "--allow-write" => p.grants.add_write_prefix(item)?,
                         _ => p.grants.add_read_prefix(item)?,
                     }
                 }

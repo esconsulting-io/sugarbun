@@ -12,6 +12,12 @@ tagged or published by this change; consult the release inventory for available
 artifacts. RC1's tag and bytes are preserved, but its release is now a draft
 and is withdrawn from distribution ahead of the public launch.
 
+- New `--allow-write=PATH[,PATH...]` grant (and `allow_write` in `serve`) with
+  parent-brokered `sugarbun.writeText`, `writeBytes` and `mkdir`. Grants name a
+  directory or a single file; broad grants such as `/`, one-level paths, home,
+  system trees and parents of the working directory are refused. Symlinks below
+  a grant are never followed, new files are 0644 and directories 0755, and the
+  worker's kernel confinement is unchanged. Work in progress (ES-996).
 - `sugarbun help` now provides version-matched offline command and topic guides.
   The rewritten quickstart, API references and packaged docs have executable
   examples and link checks.

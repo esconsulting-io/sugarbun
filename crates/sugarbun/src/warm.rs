@@ -634,6 +634,7 @@ call sugarbun_eval or sugarbun_run_export, which run in-process"
         }
         let tools = artifact.tools.clone();
         grants.canonical_read_prefixes()?;
+        grants.canonical_write_grants()?;
         net::Client::new(grants).map_err(Error::Usage)?;
         if let Some(b) = &mut self.bound {
             if b.hash == artifact.hash {
@@ -796,6 +797,7 @@ call sugarbun_eval or sugarbun_run_export, which run in-process"
             .ok_or_else(|| Error::Usage("load a bundle before calling it".into()))?;
         let grants = overrides.apply(&bound.grants);
         let prefixes = grants.canonical_read_prefixes()?;
+        let write_grants = grants.canonical_write_grants()?;
         let env = grants
             .env_names
             .iter()
@@ -850,6 +852,19 @@ call sugarbun_eval or sugarbun_run_export, which run in-process"
                         deadline,
                     ) {
                         break Err("file read capacity exhausted".to_string());
+                    }
+                }
+                Ok(Event::Frame(WorkerMsg::Write { id, path, op }, body)) => {
+                    if !crate::supervisor::serve_write(
+                        self.writer.clone(),
+                        id,
+                        op,
+                        path,
+                        body,
+                        write_grants.clone(),
+                        deadline,
+                    ) {
+                        break Err("file task capacity exhausted".to_string());
                     }
                 }
                 Ok(Event::Frame(WorkerMsg::HostCall { id, name }, body)) => {

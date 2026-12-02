@@ -29,6 +29,7 @@ use std::time::{Duration, Instant};
 use base64::Engine as _;
 
 use crate::engine::{Context, HostResult, Throw, Value};
+use crate::fs_write::WriteOp;
 use crate::protocol::{
     self, CallStatus, Init, MAX_IN_FLIGHT, Mode, ParentMsg, WORKER_FD, WorkerMsg,
 };
@@ -111,7 +112,7 @@ struct Job<'a> {
     capture: Option<usize>,
 }
 
-// The reader sends ReadResult exclusively to `reads`. Matches on `events`
+// The reader sends ReadResult and WriteResult exclusively to `reads`. Matches on `events`
 // retain that variant for exhaustiveness, but it cannot arrive there.
 struct Inbox {
     events: mpsc::Receiver<(ParentMsg, Vec<u8>)>,
@@ -155,7 +156,10 @@ fn worker(mut chan: UnixStream) -> Result<i32, String> {
         loop {
             match protocol::read_frame(&mut reader, usize::MAX) {
                 Ok(Some(msg)) => {
-                    let target = if matches!(msg.0, ParentMsg::ReadResult { .. }) {
+                    let target = if matches!(
+                        msg.0,
+                        ParentMsg::ReadResult { .. } | ParentMsg::WriteResult { .. }
+                    ) {
                         &read_tx
                     } else {
                         &tx
@@ -407,7 +411,8 @@ fn warm(
             | ParentMsg::Error { .. }
             | ParentMsg::Aborted { .. }
             | ParentMsg::HostResult { .. }
-            | ParentMsg::ReadResult { .. } => {}
+            | ParentMsg::ReadResult { .. }
+            | ParentMsg::WriteResult { .. } => {}
         }
     }
 }
@@ -544,7 +549,8 @@ fn warm_stateful(
             | ParentMsg::Error { .. }
             | ParentMsg::Aborted { .. }
             | ParentMsg::HostResult { .. }
-            | ParentMsg::ReadResult { .. } => {}
+            | ParentMsg::ReadResult { .. }
+            | ParentMsg::WriteResult { .. } => {}
         }
     }
 }
@@ -699,7 +705,13 @@ fn pump(
                     ctx.string(&text),
                 ])
             }
-            (ParentMsg::Load { .. } | ParentMsg::Call { .. } | ParentMsg::ReadResult { .. }, _) => {
+            (
+                ParentMsg::Load { .. }
+                | ParentMsg::Call { .. }
+                | ParentMsg::ReadResult { .. }
+                | ParentMsg::WriteResult { .. },
+                _,
+            ) => {
                 eprintln!("sugarbun worker: the parent sent a warm frame during a call");
                 unsafe { libc::_exit(EXIT_INTERNAL) }
             }
@@ -876,6 +888,61 @@ fn install_host(ctx: &Context, host: &Value<'_>, state: &Rc<RefCell<State>>) {
     let r = read.clone();
     ctx.set_function(host, "readBytes", move |ctx, args| {
         bytes_out(ctx, &r(args)?)
+    });
+
+    // Writes: the parent checks `--allow-write` and performs the I/O. Same
+    // synchronous wait under the parent-controlled call deadline as reads.
+    let st = state.clone();
+    let write = move |path: String, op: WriteOp, data: &[u8]| -> Result<(), Throw> {
+        let (id, reads) = {
+            let mut s = st.borrow_mut();
+            let id = s.next_id.get();
+            s.next_id.set(id.wrapping_add(1));
+            protocol::write_frame(&mut s.chan, &WorkerMsg::Write { id, path, op }, data)
+                .map_err(|e| Throw::error(e.to_string()))?;
+            (id, s.reads.clone())
+        };
+        match reads.recv() {
+            Ok((ParentMsg::WriteResult { id: got, error }, _)) if got == id => match error {
+                Some((name, message)) => Err(Throw::named(
+                    match name.as_str() {
+                        "PermissionDenied" => "PermissionDenied",
+                        "NotFound" => "NotFound",
+                        "AlreadyExists" => "AlreadyExists",
+                        "TypeError" => "TypeError",
+                        "QuotaExceededError" => "QuotaExceededError",
+                        _ => "Error",
+                    },
+                    message,
+                )),
+                None => Ok(()),
+            },
+            _ => Err(Throw::error("parent write channel failed")),
+        }
+    };
+    let write = Rc::new(write);
+    let w = write.clone();
+    ctx.set_function(host, "writeFile", move |ctx, args| {
+        let path = str_arg(args, 0, "path")?;
+        let data = bytes_arg(args, 1, "data")?;
+        let op = match str_arg(args, 2, "mode")?.as_str() {
+            "create" => WriteOp::Create,
+            "overwrite" => WriteOp::Overwrite,
+            other => {
+                return Err(Throw::type_error(format!(
+                    "mode must be \"create\" or \"overwrite\", not {other:?}"
+                )));
+            }
+        };
+        w(path, op, &data)?;
+        Ok(ctx.undefined())
+    });
+    let w = write.clone();
+    ctx.set_function(host, "mkdir", move |ctx, args| {
+        let path = str_arg(args, 0, "path")?;
+        let recursive = arg(args, 1).is_some_and(|v| v.to_bool());
+        w(path, WriteOp::Mkdir { recursive }, &[])?;
+        Ok(ctx.undefined())
     });
 
     ctx.set_function(host, "randomBytes", |ctx, args| {
