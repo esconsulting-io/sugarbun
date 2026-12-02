@@ -1,7 +1,8 @@
 """sugarbun: run one sandboxed TypeScript or JavaScript tool and get JSON back.
 
 Every call runs the tool in a sandboxed worker process through the sugarbun
-CLI, under the grants and caps you pass. Nothing runs in the Python process.
+CLI, under the grants and caps you pass. Guest code stays out of the Python
+process; explicitly supplied host callbacks run in the application.
 
     import sugarbun
 
@@ -444,10 +445,34 @@ async def run_async(
         return await o.spawn_async(cli_path, argv + flags)
 
 
+def _source_bytes(source: str) -> bytes:
+    if not isinstance(source, str) or len(source) > 8 * 1024 * 1024:
+        raise ValueError("source exceeds 8 MiB preparation budget")
+    data = source.encode()
+    if len(data) > 8 * 1024 * 1024:
+        raise ValueError("source exceeds 8 MiB preparation budget")
+    return data
+
+
+def _validate_modules(modules):
+    if not modules:
+        return
+    if len(modules) > 1024:
+        raise ValueError("modules exceed 1024-module preparation budget")
+    total = 0
+    for name, source in modules.items():
+        if not isinstance(name, str) or len(name) > 4096:
+            raise ValueError("invalid module name")
+        total += len(_source_bytes(source))
+        if total > 32 * 1024 * 1024:
+            raise ValueError("modules exceed 32 MiB aggregate preparation budget")
+
+
 @contextlib.contextmanager
 def _module_flags(modules: Optional[dict]):
     """``--module=NAME=FILE`` flags for ``modules`` (name -> source), with the
     sources in a private temporary directory for the length of the call."""
+    _validate_modules(modules)
     if not modules:
         yield []
         return
@@ -496,7 +521,7 @@ def bundle_source(source: str, *, name: str = "toolkit.ts", toolkit: bool = True
     picks TypeScript or JavaScript. A toolkit by default."""
     with _module_flags(modules) as flags:
         argv = _bundle_argv("-", toolkit, name) + flags
-        code, out, stderr, _ = _sugarbun.spawn(_cli(cli), argv, _MAX_BUNDLE, DEFAULT_MAX_STDERR, source.encode())
+        code, out, stderr, _ = _sugarbun.spawn(_cli(cli), argv, _MAX_BUNDLE, DEFAULT_MAX_STDERR, _source_bytes(source))
     if code != 0:
         _raise(code, stderr)
     return _artifact(out)
@@ -506,7 +531,7 @@ async def bundle_source_async(source: str, *, name: str = "toolkit.ts", toolkit:
                               modules: Optional[dict] = None, cli: Optional[PathLike] = None) -> Artifact:
     with _module_flags(modules) as flags:
         argv = _bundle_argv("-", toolkit, name) + flags
-        code, out, stderr, _ = await _spawn_async(_cli(cli), argv, _MAX_BUNDLE, stdin=source.encode())
+        code, out, stderr, _ = await _spawn_async(_cli(cli), argv, _MAX_BUNDLE, stdin=_source_bytes(source))
     if code != 0:
         _raise(code, stderr)
     return _artifact(out)
@@ -540,14 +565,14 @@ def inspect_source(source: str, *, name: str = "toolkit.ts", modules: Optional[I
                    cli: Optional[PathLike] = None) -> Inspection:
     """:func:`inspect` on source text."""
     argv = _inspect_argv("-", modules, name)
-    code, out, stderr, _ = _sugarbun.spawn(_cli(cli), argv, _MAX_BUNDLE, DEFAULT_MAX_STDERR, source.encode())
+    code, out, stderr, _ = _sugarbun.spawn(_cli(cli), argv, _MAX_BUNDLE, DEFAULT_MAX_STDERR, _source_bytes(source))
     return _inspection(code, out, stderr)
 
 
 async def inspect_source_async(source: str, *, name: str = "toolkit.ts", modules: Optional[Iterable[str]] = None,
                                cli: Optional[PathLike] = None) -> Inspection:
     argv = _inspect_argv("-", modules, name)
-    code, out, stderr, _ = await _spawn_async(_cli(cli), argv, _MAX_BUNDLE, stdin=source.encode())
+    code, out, stderr, _ = await _spawn_async(_cli(cli), argv, _MAX_BUNDLE, stdin=_source_bytes(source))
     return _inspection(code, out, stderr)
 
 
@@ -649,9 +674,14 @@ def _grants(allow_net, allow_env, allow_read, allow_private_net, ca_certs, allow
 
 def _load_request(bundle: Union[PathLike, Artifact, bytes], grants: dict, modules: Optional[dict],
                   toolkit: bool = True) -> dict:
+    _validate_modules(modules)
     if isinstance(bundle, Artifact):
+        if len(bundle.bytes) > 32 * 1024 * 1024:
+            raise ValueError("artifact exceeds 32 MiB preparation budget")
         req = {"op": "load", "sugar": bundle.bytes.decode()}
     elif isinstance(bundle, (bytes, bytearray)):
+        if len(bundle) > 32 * 1024 * 1024:
+            raise ValueError("artifact exceeds 32 MiB preparation budget")
         req = {"op": "load", "sugar": bytes(bundle).decode()}
     else:
         req = {"op": "load", "path": os.path.abspath(os.fspath(bundle))}
@@ -664,6 +694,8 @@ def _load_request(bundle: Union[PathLike, Artifact, bytes], grants: dict, module
 
 
 def _load_source_request(source: str, name: str, grants: dict, modules: Optional[dict], toolkit: bool = True) -> dict:
+    _source_bytes(source)
+    _validate_modules(modules)
     req = {"op": "load", "source": source, "name": name}
     if modules:
         req["modules"] = dict(modules)
@@ -681,12 +713,59 @@ def _call_request(export, args, grants: dict, timeout_s) -> dict:
     return req
 
 
-def _host_result(id_, value=None, error: Optional[BaseException] = None) -> bytes:
+def _host_result(id_, value=None, error: Optional[BaseException] = None, max_bytes: int = 1 << 20) -> bytes:
     if error is not None:
-        msg = {"op": "host_result", "id": id_, "ok": False, "error": str(error) or type(error).__name__}
+        msg = {"op": "host_result", "id": id_, "ok": False, "error": (str(error) or type(error).__name__)[:4096]}
     else:
         msg = {"op": "host_result", "id": id_, "ok": True, "value": value}
-    return (json.dumps(msg) + "\n").encode()
+    chunks, size = [], 0
+    for chunk in json.JSONEncoder().iterencode(msg):
+        encoded = chunk.encode()
+        size += len(encoded)
+        if size > max_bytes:
+            return _host_result(id_, error=ValueError("host answer exceeds max_body_mb budget"))
+        chunks.append(encoded)
+    return b"".join(chunks) + b"\n"
+
+
+# No executor queue or interpreter-exit join: arbitrary synchronous callbacks
+# cannot be interrupted. Across ALL workers, eight jobs may remain outstanding
+# until their code (including cooperative async cleanup) actually finishes.
+_HOST_SLOTS = threading.BoundedSemaphore(8)
+
+
+def _launch_host(host_call, hc, complete, active, max_bytes, schedule=None):
+    if not _HOST_SLOTS.acquire(blocking=False):
+        complete(_host_result(hc["id"], error=RuntimeError("host callback capacity exhausted (eight active jobs)")))
+        return
+
+    def run():
+        transferred = False
+        try:
+            if not active.is_set():
+                return
+            if host_call is None:
+                raise LookupError(f"no host_call handler for {hc['name']!r}")
+            value = host_call(hc["name"], hc["payload"])
+            if inspect_module.isawaitable(value):
+                if schedule is not None:
+                    transferred = schedule(value, hc, complete)
+                    return
+                if inspect_module.iscoroutine(value):
+                    value.close()
+                raise TypeError("Worker callbacks must be synchronous; use AsyncWorker for async callbacks")
+            complete(_host_result(hc["id"], value, max_bytes=max_bytes))
+        except BaseException as e:
+            complete(_host_result(hc["id"], error=e, max_bytes=max_bytes))
+        finally:
+            if not transferred:
+                _HOST_SLOTS.release()
+
+    try:
+        threading.Thread(target=run, name="sugarbun-host", daemon=True).start()
+    except BaseException:
+        _HOST_SLOTS.release()
+        raise
 
 
 class _Answers:
@@ -774,6 +853,7 @@ class Worker(_Answers):
         self._proc = proc
         self._lock = threading.RLock()
         self._drain = None
+        self._max_body_bytes = ready.get("max_body_bytes", 1 << 20)
         self.pid = ready["worker_pid"]
         """The worker process id."""
         self.memory_limit = ready.get("memory_limit", "")
@@ -794,7 +874,9 @@ class Worker(_Answers):
         if not first.startswith(b'{"ready"'):
             stderr = proc.communicate()[1].decode(errors="replace")
             _raise(proc.returncode or 5, stderr)
-        worker = cls(proc, _ready(first))
+        ready = _ready(first)
+        ready["max_body_bytes"] = int(max_body_mb) * 1024 * 1024
+        worker = cls(proc, ready)
         # serve writes nothing on stderr after it is ready; drain it anyway.
         worker._drain = threading.Thread(target=_drain_worker_stderr,
                                         args=(proc.stderr,), daemon=True)
@@ -805,6 +887,19 @@ class Worker(_Answers):
         with self._lock:
             if not self.alive:
                 raise SandboxError("error: the worker is gone; spawn a new one", 5, "")
+            active = threading.Event()
+            active.set()
+            write_lock = threading.Lock()
+
+            def complete(reply):
+                with write_lock:
+                    if active.is_set():
+                        try:
+                            self._proc.stdin.write(reply)
+                            self._proc.stdin.flush()
+                        except (OSError, ValueError):
+                            pass
+
             try:
                 self._proc.stdin.write((json.dumps(req) + "\n").encode())
                 self._proc.stdin.flush()
@@ -813,20 +908,12 @@ class Worker(_Answers):
                     if not line.startswith(b'{"host_call"'):
                         return line
                     hc = json.loads(line)["host_call"]
-                    try:
-                        if host_call is None:
-                            raise LookupError(f"no host_call handler for {hc['name']!r}")
-                        reply = _host_result(hc["id"], host_call(hc["name"], hc["payload"]))
-                    except Exception as e:  # the guest's promise rejects with it
-                        reply = _host_result(hc["id"], error=e)
-                    try:
-                        self._proc.stdin.write(reply)
-                        self._proc.stdin.flush()
-                    except OSError:
-                        pass  # the call already ended (timeout); its answer line follows
+                    _launch_host(host_call, hc, complete, active, self._max_body_bytes)
             except BaseException:
                 self._kill()
                 raise
+            finally:
+                active.clear()  # late replies are ignored; host effects may continue
 
     def load(self, bundle: Union[PathLike, Artifact, bytes], *, allow_net: Optional[Iterable[str]] = None,
              allow_env: Optional[Iterable[str]] = None, allow_read: Optional[Iterable[PathLike]] = None,
@@ -860,7 +947,10 @@ class Worker(_Answers):
         """Call one export with named ``args``, or with ``export=None`` the
         default export of a bundle loaded with ``toolkit=False``, which gets
         ``args`` as its one argument. ``host_call(name, payload)`` answers the
-        guest's host calls; it runs while the call's timeout keeps counting."""
+        guest's host calls on a bounded background scheduler (eight jobs across
+        all workers, no queue). Timeout discards late replies but cannot stop
+        arbitrary synchronous host code or undo effects. Callbacks must be
+        thread-safe; authorize every operation and make retries idempotent."""
         g = _grants(allow_net, allow_env, allow_read, allow_private_net, ca_certs, allow_private_hosts)
         return self._called(self._ask(_call_request(export, args, g, timeout_s), host_call))
 
@@ -927,6 +1017,7 @@ class AsyncWorker(_Answers):
     def __init__(self, proc, ready: dict):
         self._reset()
         self._proc = proc
+        self._max_body_bytes = ready.get("max_body_bytes", 1 << 20)
         self.pid = ready["worker_pid"]
         self.memory_limit = ready.get("memory_limit", "")
         self.stateful = bool(ready.get("stateful", False))
@@ -953,7 +1044,9 @@ class AsyncWorker(_Answers):
             stderr = (await proc.stderr.read()).decode(errors="replace")
             await proc.wait()
             _raise(proc.returncode or 5, stderr)
-        w = cls(proc, _ready(first))
+        ready = _ready(first)
+        ready["max_body_bytes"] = int(max_body_mb) * 1024 * 1024
+        w = cls(proc, ready)
         w._drain = asyncio.ensure_future(proc.stderr.read())
         return w
 
@@ -961,6 +1054,62 @@ class AsyncWorker(_Answers):
         async with self._lock:
             if not self.alive:
                 raise SandboxError("error: the worker is gone; spawn a new one", 5, "")
+            active = threading.Event()
+            active.set()
+            loop = asyncio.get_running_loop()
+            tasks = set()
+
+            def complete(reply):
+                def write():
+                    if active.is_set():
+                        try:
+                            self._proc.stdin.write(reply)
+                        except (OSError, ValueError):
+                            pass
+                try:
+                    loop.call_soon_threadsafe(write)
+                except RuntimeError:
+                    pass  # the event loop ended after this call timed out
+
+            def schedule(awaitable, hc, done):
+                started = False
+                async def answer():
+                    nonlocal started
+                    started = True
+                    try:
+                        value = await awaitable
+                        done(_host_result(hc["id"], value, max_bytes=self._max_body_bytes))
+                    except asyncio.CancelledError:
+                        raise
+                    except BaseException as e:
+                        done(_host_result(hc["id"], error=e, max_bytes=self._max_body_bytes))
+
+                def finished(task):
+                    # A task cancelled before its first step never executes
+                    # its coroutine's finally block. Release exactly once at
+                    # actual completion, also when cancellation is suppressed.
+                    if not started and inspect_module.iscoroutine(awaitable):
+                        awaitable.close()
+                    tasks.discard(task)
+                    _HOST_SLOTS.release()
+
+                def start():
+                    if not active.is_set():
+                        if inspect_module.iscoroutine(awaitable):
+                            awaitable.close()
+                        _HOST_SLOTS.release()
+                        return
+                    task = loop.create_task(answer())
+                    tasks.add(task)
+                    task.add_done_callback(finished)
+                try:
+                    loop.call_soon_threadsafe(start)
+                    return True  # permit belongs to async task until it really ends
+                except RuntimeError:
+                    if inspect_module.iscoroutine(awaitable):
+                        awaitable.close()
+                    return False
+
             try:
                 self._proc.stdin.write((json.dumps(req) + "\n").encode())
                 await self._proc.stdin.drain()
@@ -969,25 +1118,14 @@ class AsyncWorker(_Answers):
                     if not line.startswith(b'{"host_call"'):
                         return line
                     hc = json.loads(line)["host_call"]
-                    try:
-                        if host_call is None:
-                            raise LookupError(f"no host_call handler for {hc['name']!r}")
-                        value = host_call(hc["name"], hc["payload"])
-                        if inspect_module.isawaitable(value):
-                            value = await value
-                        reply = _host_result(hc["id"], value)
-                    except asyncio.CancelledError:
-                        raise
-                    except Exception as e:
-                        reply = _host_result(hc["id"], error=e)
-                    try:
-                        self._proc.stdin.write(reply)
-                        await self._proc.stdin.drain()
-                    except OSError:
-                        pass  # the call already ended (timeout); its answer line follows
+                    _launch_host(host_call, hc, complete, active, self._max_body_bytes, schedule)
             except BaseException:
                 await self._kill()
                 raise
+            finally:
+                active.clear()
+                for task in tuple(tasks):
+                    task.cancel()  # cooperative; do not await arbitrary callback cleanup
 
     async def load(self, bundle: Union[PathLike, Artifact, bytes], *, allow_net: Optional[Iterable[str]] = None,
                    allow_env: Optional[Iterable[str]] = None, allow_read: Optional[Iterable[PathLike]] = None,

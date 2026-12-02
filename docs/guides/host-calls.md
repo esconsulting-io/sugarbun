@@ -67,16 +67,18 @@ undo host-side effects or forcibly interrupt arbitrary synchronous host code.
 Use service/client deadlines and cancellation-aware operations. Async handlers
 should cooperate with cancellation; do not block the event loop.
 
-Python runs a synchronous handler on the thread that is reading the call's
-result, and awaits an async handler on the caller's event loop. The call's
-timeout keeps counting while the handler runs, and the call cannot finish
-until the handler returns, so a slow handler delays the result. If the call
-timed out meanwhile, the late reply is discarded. A timed-out synchronous
-callback may still finish later; it provides neither host process nor host
-memory isolation. In Rust/C, the dispatch callback must not block for long:
-copy borrowed data, hand the work to your own bounded executor and answer with
-`sugarbun_host_reply_send` (or the Rust reply handle) exactly once, now or later.
-No runtime can make an arbitrary trusted callback safe.
+The Python scheduler bounds outstanding callbacks to eight process-wide daemon
+threads, with no queue. Synchronous handlers must be thread-safe. Async awaitables
+run on the caller event loop and must cooperate with cancellation. Permits stay
+held until work actually finishes. A saturated scheduler fails
+closed instead of creating unbounded threads. A timed-out synchronous callback
+may still finish later. On a GIL-enabled Python interpreter, a blocking native
+extension that holds the GIL can also stall Python timeout/result-handling
+threads. Callback threads provide neither host process nor host memory isolation. In Rust/C, the low-level dispatch callback must return
+promptly: copy borrowed data before dispatching to your bounded executor and
+send each reply exactly once. Rust HostExecutor provides an owned bounded scheduler; HostReply.deadline()
+and is_cancelled() let work cooperate. The borrowed HostHandler and C dispatch
+callbacks can still delay the caller if they block. No runtime can make an arbitrary trusted callback safe.
 
 Returning a token to the guest transfers possession: it can be logged,
 returned to a caller, used with granted APIs or retained in stateful memory.

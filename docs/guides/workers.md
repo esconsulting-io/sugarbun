@@ -72,7 +72,7 @@ fails that call without killing the worker. Check `alive` and handle
 
 Host callback work runs in the host and needs its own bounds. See
 [host operations](host-calls.md), [security](../security.md), and the
-[Python API](../reference/python.md) for callback timing and cancellation details.
+[Python API](../reference/python.md) for current scheduler/cancellation details.
 
 ## Grant replacement and respawn
 
