@@ -28,8 +28,7 @@ API="${SUGARBUN_ANDROID_API:-24}"
 JSC_VERSION="2026004.0.1"
 JSC_AAR_SHA256="349eea406904de65f68b03c3141592171415c9d11eb78ec6a9d8fd04e81daf82"
 JSC_AAR_URL="https://repo1.maven.org/maven2/io/github/react-native-community/jsc-android/${JSC_VERSION}/jsc-android-${JSC_VERSION}.aar"
-NDK_VERSION="r27b"
-NDK_URL="https://dl.google.com/android/repository/android-ndk-${NDK_VERSION}-linux.zip"
+source "$ROOT/scripts/android-bootstrap.sh"
 OUT="${SUGARBUN_ANDROID_OUT:-$ROOT/dist}"
 
 if [[ $# -eq 0 ]]; then
@@ -38,7 +37,16 @@ else
   TARGETS=("$@")
 fi
 
-log() { printf '==> %s\n' "$*"; }
+# The historical engine is not a maintained hostile-code boundary. Builds
+# remain available for internal compatibility research; no public binaries.
+if [[ "$(uname -s)-$(uname -m)" != Linux-x86_64 ]]; then
+  echo 'build-android: supported build host is Linux x86_64' >&2
+  exit 2
+fi
+if [[ "${SUGARBUN_ANDROID_INTERNAL:-}" != 1 ]]; then
+  echo 'build-android: historical engine is internal/trusted-code only; set SUGARBUN_ANDROID_INTERNAL=1 for compatibility research' >&2
+  exit 2
+fi
 
 need() {
   command -v "$1" >/dev/null || { echo "build-android: need $1 on PATH" >&2; exit 1; }
@@ -48,34 +56,6 @@ need unzip
 need python3
 need rustup
 need cargo
-
-resolve_ndk() {
-  local candidate=""
-  if [[ -n "${SUGARBUN_ANDROID_NDK:-}" ]]; then
-    candidate="$SUGARBUN_ANDROID_NDK"
-  elif [[ -n "${ANDROID_NDK_HOME:-}" ]]; then
-    candidate="$ANDROID_NDK_HOME"
-  else
-    candidate="$HOME/android-ndk/android-ndk-${NDK_VERSION}"
-  fi
-  if [[ ! -x "$candidate/toolchains/llvm/prebuilt/linux-x86_64/bin/clang" ]]; then
-    if [[ -n "${SUGARBUN_ANDROID_NDK:-}${ANDROID_NDK_HOME:-}" ]]; then
-      echo "build-android: NDK clang not found under $candidate" >&2
-      exit 1
-    fi
-    log "downloading Android NDK $NDK_VERSION"
-    mkdir -p "$HOME/android-ndk"
-    local zip="$HOME/android-ndk/android-ndk-${NDK_VERSION}-linux.zip"
-    curl -fL --retry 3 -o "$zip" "$NDK_URL"
-    unzip -q -o "$zip" -d "$HOME/android-ndk"
-    rm -f "$zip"
-  fi
-  if [[ ! -x "$candidate/toolchains/llvm/prebuilt/linux-x86_64/bin/clang" ]]; then
-    echo "build-android: NDK unpack did not produce $candidate" >&2
-    exit 1
-  fi
-  printf '%s\n' "$candidate"
-}
 
 # rust triple -> "jsc abi dir|clang prefix|libc++ dir|cargo env key"
 map_target() {
@@ -105,17 +85,14 @@ LLVM_NM="$PRE/bin/llvm-nm"
 LLVM_READELF="$PRE/bin/llvm-readelf"
 export PATH="$PRE/bin:$PATH"
 
-JSC_DIR="$ROOT/target/jsc-android"
+BUILD_DIR="${CARGO_TARGET_DIR:-$ROOT/target}"
+JSC_DIR="$BUILD_DIR/jsc-android"
 AAR="$JSC_DIR/jsc-android-${JSC_VERSION}.aar"
-if [[ ! -f "$AAR" ]]; then
-  log "downloading jsc-android $JSC_VERSION"
-  mkdir -p "$JSC_DIR"
-  curl -fL --retry 3 -o "$AAR" "$JSC_AAR_URL"
-fi
-echo "$JSC_AAR_SHA256  $AAR" | sha256sum -c -
-if [[ ! -f "$JSC_DIR/jni/arm64-v8a/libjsc.so" ]]; then
-  unzip -q -o "$AAR" -d "$JSC_DIR"
-fi
+mkdir -p "$JSC_DIR"
+log "checking jsc-android $JSC_VERSION"
+download_verified "$JSC_AAR_URL" "$AAR" "$JSC_AAR_SHA256"
+# Always extract from the verified archive; never trust stale extracted libraries.
+unzip -q -o "$AAR" -d "$JSC_DIR"
 
 VERSION="$(python3 -c 'import tomllib; print(tomllib.load(open("'"$ROOT"'/Cargo.toml", "rb"))["workspace"]["package"]["version"])')"
 mkdir -p "$OUT"
@@ -172,8 +149,8 @@ for target in "${TARGETS[@]}"; do
     cargo build --locked --release -p sugarbun-ffi --target "$target"
   )
 
-  built="$ROOT/target/$target/release/libsugarbun_ffi.so"
-  stage="$ROOT/target/android/$target"
+  built="$BUILD_DIR/$target/release/libsugarbun_ffi.so"
+  stage="$BUILD_DIR/android/$target"
   rm -rf "$stage"
   mkdir -p "$stage/include"
   cp "$built" "$stage/libsugarbun.so"
@@ -182,6 +159,9 @@ for target in "${TARGETS[@]}"; do
   cp "$ROOT/crates/sugarbun-ffi/include/sugarbun.h" "$stage/include/sugarbun.h"
   cp "$ROOT/LICENSE" "$ROOT/README.md" "$stage/"
   cp "$ROOT/scripts/android-NOTICE" "$stage/NOTICE"
+  cp "$ROOT/scripts/android-engine.json" "$stage/engine-provenance.json"
+  printf '%s\n' 'INTERNAL RESEARCH ONLY. Not cleared for public redistribution or untrusted JavaScript.' > "$stage/INTERNAL-ONLY"
+  cp -R "$ROOT/docs" "$stage/docs"
 
   log "link the harness ($target)"
   "$clang" -O2 -fPIE -pie \

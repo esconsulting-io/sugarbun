@@ -56,6 +56,7 @@ import inspect as inspect_module
 import shutil
 import signal
 import subprocess
+import sys
 import tempfile
 import threading
 from dataclasses import dataclass, field
@@ -731,6 +732,14 @@ def _ready(first: bytes) -> dict:
     return json.loads(first)
 
 
+def _drain_worker_stderr(stream) -> None:
+    # The drain thread owns this pipe, including its close at EOF. Do not
+    # retain a Worker here: its finalizer must still be able to stop the child.
+    with stream:
+        while stream.read(65536):
+            pass
+
+
 class Worker(_Answers):
     """One warm sandboxed worker process, bound to one toolkit bundle.
 
@@ -763,11 +772,12 @@ class Worker(_Answers):
     def __init__(self, proc: "subprocess.Popen[bytes]", ready: dict):
         self._reset()
         self._proc = proc
+        self._lock = threading.RLock()
+        self._drain = None
         self.pid = ready["worker_pid"]
         """The worker process id."""
         self.memory_limit = ready.get("memory_limit", "")
         self.stateful = bool(ready.get("stateful", False))
-        self._lock = threading.Lock()
 
     @classmethod
     def spawn(cls, *, memory_mb: int = 128, cpu: int = 1, max_stdout_bytes: int = DEFAULT_MAX_STDOUT,
@@ -784,9 +794,12 @@ class Worker(_Answers):
         if not first.startswith(b'{"ready"'):
             stderr = proc.communicate()[1].decode(errors="replace")
             _raise(proc.returncode or 5, stderr)
+        worker = cls(proc, _ready(first))
         # serve writes nothing on stderr after it is ready; drain it anyway.
-        threading.Thread(target=proc.stderr.read, daemon=True).start()
-        return cls(proc, _ready(first))
+        worker._drain = threading.Thread(target=_drain_worker_stderr,
+                                        args=(proc.stderr,), daemon=True)
+        worker._drain.start()
+        return worker
 
     def _ask(self, req: dict, host_call: Optional[Callable[[str, Any], Any]] = None) -> bytes:
         with self._lock:
@@ -856,6 +869,26 @@ class Worker(_Answers):
         if self._proc.poll() is None:
             self._proc.kill()
         self._proc.wait()
+        self._close_pipes()
+
+    def _close_pipes(self) -> None:
+        # Reap before acquiring the request lock: a concurrent readline must
+        # see EOF and finish, rather than deadlocking kill behind a live call.
+        # RLock also permits cleanup from _ask's own exception path.
+        with self._lock:
+            for stream in (self._proc.stdin, self._proc.stdout):
+                try:
+                    stream.close()
+                except OSError:
+                    pass
+            if self._drain is None:
+                self._proc.stderr.close()
+            elif not sys.is_finalizing():
+                # The drainer closes stderr itself. Keep teardown bounded if
+                # an unexpected descendant has inherited the write end.
+                # At interpreter shutdown Python forbids joining a daemon;
+                # do not close its BufferedReader from this thread either.
+                self._drain.join(timeout=1)
 
     def kill(self) -> None:
         """Kill the worker now. Safe from another thread while a call is in
@@ -871,6 +904,7 @@ class Worker(_Answers):
                 self._proc.wait(5)
             except (OSError, subprocess.TimeoutExpired):
                 self._kill()
+        self._close_pipes()
 
     def __enter__(self) -> "Worker":
         return self
@@ -880,9 +914,8 @@ class Worker(_Answers):
 
     def __del__(self) -> None:
         proc = getattr(self, "_proc", None)
-        if proc is not None and proc.poll() is None:
-            proc.kill()
-            proc.wait()
+        if proc is not None:
+            self._kill()
 
 
 class AsyncWorker(_Answers):

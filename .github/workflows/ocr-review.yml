@@ -1,163 +1,100 @@
 name: OpenCodeReview
 
-# Reviews pull requests with OpenCodeReview (https://open-codereview.ai).
-# OPENROUTER_API_KEY is an organization secret. OPENROUTER_REVIEW_MODEL is a
-# repository secret. The action reads the diff and does not run pull request
-# code. pull_request_target is what makes the organization secret available
-# for forks; from 2026-12-02 a public repository must allow that event for
-# this workflow under Settings → Actions → Policies.
-#
-# A pull request is not reviewed when every changed path is documentation
-# (docs/) or markdown. A maintainer can ask again with a comment that starts
-# with /open-code-review or @open-code-review; the same skip still applies.
-#
-# To keep model spend down, a pull request is reviewed once when it is opened
-# (or marked ready for review), not on every push. Drafts are not reviewed.
-# Comment /open-code-review to review the latest push.
-
-concurrency:
-  group: >-
-    ${{
-      (
-        github.event_name == 'pull_request_target'
-        || (
-          github.event_name == 'issue_comment'
-          && github.event.issue.pull_request
-          && github.event.comment.user.type != 'Bot'
-          && (
-            github.event.comment.author_association == 'MEMBER'
-            || github.event.comment.author_association == 'OWNER'
-            || github.event.comment.author_association == 'COLLABORATOR'
-          )
-          && (
-            startsWith(github.event.comment.body, '/open-code-review')
-            || startsWith(github.event.comment.body, '@open-code-review')
-          )
-        )
-      )
-      && format('ocr-{0}', github.event.pull_request.number || github.event.issue.number)
-      || format('noop-{0}', github.run_id)
-    }}
-  cancel-in-progress: true
-
+# Paid review is maintainer opt-in, never triggered by opening a public fork PR.
+# Command: /open-code-review <full current PR head SHA>
+# Enable only after configuring a dedicated capped provider key and protected
+# `ocr` environment; see .github/RELEASE_CONTROLS.md. Diff/model output is data.
 on:
-  pull_request_target:
-    types: [opened, reopened, ready_for_review]
   issue_comment:
     types: [created]
 
 permissions:
   contents: read
-  pull-requests: write
+
+concurrency:
+  group: ocr-${{ github.event.issue.number || github.run_id }}
+  cancel-in-progress: false
 
 jobs:
-  code-review:
-    name: OpenCodeReview
-    runs-on: ubicloud-standard-2
-    timeout-minutes: 30
-    if: |
-      (github.event_name == 'pull_request_target' && !github.event.pull_request.draft)
-      || (
-        github.event_name == 'issue_comment'
-        && github.event.issue.pull_request
-        && github.event.comment.user.type != 'Bot'
-        && (
-          github.event.comment.author_association == 'MEMBER'
-          || github.event.comment.author_association == 'OWNER'
-          || github.event.comment.author_association == 'COLLABORATOR'
-        )
-        && (
-          startsWith(github.event.comment.body, '/open-code-review')
-          || startsWith(github.event.comment.body, '@open-code-review')
-        )
-      )
+  authorize:
+    if: >-
+      vars.OCR_ENABLED == 'true' &&
+      github.event.issue.pull_request &&
+      github.event.comment.user.type != 'Bot' &&
+      startsWith(github.event.comment.body, '/open-code-review ')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      review: ${{ steps.scope.outputs.review }}
+      base: ${{ steps.scope.outputs.base }}
+      head: ${{ steps.scope.outputs.head }}
     steps:
-      - name: Skip documentation and markdown only changes
+      - uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7
         id: scope
-        uses: actions/github-script@v7
         with:
           script: |
-            const prNumber = context.payload.pull_request?.number || context.issue.number;
-            if (!prNumber) {
-              core.setFailed('No pull request number on this event.');
+            const {owner, repo} = context.repo;
+            const permission = await github.rest.repos.getCollaboratorPermissionLevel({
+              owner, repo, username: context.payload.comment.user.login,
+            });
+            if (!['admin', 'maintain', 'write'].includes(permission.data.permission)) {
+              core.notice('Only a current repository writer may authorize paid review.');
               return;
             }
-
+            const match = /^\/open-code-review ([0-9a-f]{40})\s*$/.exec(context.payload.comment.body);
+            if (!match) { core.notice('Specify the full current PR head SHA.'); return; }
+            const {data: pr} = await github.rest.pulls.get({owner, repo, pull_number: context.issue.number});
+            if (pr.state !== 'open' || pr.draft || pr.head.sha !== match[1]) {
+              core.notice('Request is stale or PR is not ready for review.'); return;
+            }
+            if (pr.changed_files > 50 || pr.additions + pr.deletions > 4000) {
+              core.notice('Review exceeds the 50-file / 4000-line paid review limit.'); return;
+            }
             const files = await github.paginate(github.rest.pulls.listFiles, {
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              pull_number: prNumber,
-              per_page: 100,
+              owner, repo, pull_number: context.issue.number, per_page: 100,
             });
-
-            // A missing previous name counts as documentation so an add,
-            // edit, or delete is classified by the path that remains.
-            const isDocsOrMarkdown = (filePath) => {
-              if (!filePath) return true;
-              const lower = String(filePath).split('\\').join('/').toLowerCase();
-              if (lower === 'docs' || lower.startsWith('docs/')) return true;
-              return lower.endsWith('.md') || lower.endsWith('.markdown') || lower.endsWith('.mdx');
-            };
-
-            const reviewable = files.filter((file) => {
-              const current = isDocsOrMarkdown(file.filename);
-              const previous = isDocsOrMarkdown(file.previous_filename);
-              return !(current && previous);
-            });
-
-            const names = reviewable.map((file) => file.filename).join(', ') || 'none';
-            core.info(`Changed files: ${files.length}. Outside documentation and markdown: ${names}.`);
-
-            // pulls.listFiles stops at 3000. If the cap is full and every
-            // returned path is documentation, a later code file may exist.
-            if (reviewable.length === 0 && files.length < 3000) {
-              core.notice('Skipping OpenCodeReview: this pull request only changes documentation and markdown.');
-              core.setOutput('review', 'false');
-              return;
+            const docs = p => !p || p.startsWith('docs/') || /\.(md|markdown|mdx)$/i.test(p);
+            if (files.every(f => docs(f.filename) && docs(f.previous_filename))) return;
+            // issue_comment runs the default-branch workflow/configuration.
+            // The pinned composite only fetches head objects as diff data.
+            const {data: repository} = await github.rest.repos.get({owner, repo});
+            if (pr.base.ref !== repository.default_branch) {
+              core.notice('Paid review is limited to PRs targeting the default branch.'); return;
             }
-
+            core.setOutput('base', repository.default_branch);
+            core.setOutput('head', pr.head.sha);
             core.setOutput('review', 'true');
-            if (context.eventName !== 'issue_comment') return;
 
-            const { data: pullRequest } = await github.rest.pulls.get({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              pull_number: prNumber,
-            });
-            core.setOutput('base_ref', pullRequest.base.ref);
-            core.setOutput('head_sha', pullRequest.head.sha);
-
-      - name: Check OpenRouter secrets
-        if: steps.scope.outputs.review == 'true'
-        env:
-          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
-          OPENROUTER_REVIEW_MODEL: ${{ secrets.OPENROUTER_REVIEW_MODEL }}
-        run: |
-          missing=0
-          if [ -z "$OPENROUTER_API_KEY" ]; then
-            echo "::error::OPENROUTER_API_KEY is not available to Actions. The organization secret must be granted to this repository."
-            missing=1
-          fi
-          if [ -z "$OPENROUTER_REVIEW_MODEL" ]; then
-            echo "::error::OPENROUTER_REVIEW_MODEL is not available to Actions."
-            missing=1
-          fi
-          exit "$missing"
-
-      - name: Run OpenCodeReview
-        if: steps.scope.outputs.review == 'true'
-        uses: alibaba/open-code-review@f6379f71edba1e59dbc056e8f455df1f84396498 # v1.14.3
+  code-review:
+    needs: authorize
+    if: needs.authorize.outputs.review == 'true'
+    runs-on: ubuntu-24.04
+    environment: ocr
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      # This audited composite checks out the trusted event commit, fetches head objects without
+      # executing them, installs the exact npm version below, disables self-update,
+      # and pins its nested actions. Provider hard spending cap is separate from
+      # the CLI's approximate token budget (which allows a final round).
+      - uses: alibaba/open-code-review@f6379f71edba1e59dbc056e8f455df1f84396498 # v1.14.3
         with:
           ocr_version: '1.14.3'
           llm_url: https://openrouter.ai/api/v1
-          llm_auth_token: ${{ secrets.OPENROUTER_API_KEY }}
-          llm_model: ${{ secrets.OPENROUTER_REVIEW_MODEL }}
+          llm_auth_token: ${{ secrets.OPENROUTER_OCR_BUDGET_KEY }}
+          llm_model: ${{ vars.OPENROUTER_REVIEW_MODEL }}
           llm_protocol: openai
           llm_use_anthropic: 'false'
-          llm_extra_body: '{"reasoning": {"effort": "low"}}'
+          llm_extra_body: '{"reasoning": {"effort": "low"}, "max_tokens": 4096}'
           effort: low
-          review_task_timeout: '15'
-          stream_progress: 'true'
+          max_tokens_budget: '30000'
+          review_concurrency: '1'
+          review_task_timeout: '5'
+          llm_timeout: '90'
+          stream_progress: 'false'
+          upload_artifacts: 'false'
           checkpoint_range: 'true'
-          base_ref: ${{ steps.scope.outputs.base_ref }}
-          head_sha: ${{ steps.scope.outputs.head_sha }}
+          base_ref: ${{ needs.authorize.outputs.base }}
+          head_sha: ${{ needs.authorize.outputs.head }}

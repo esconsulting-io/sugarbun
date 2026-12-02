@@ -1,0 +1,24 @@
+{
+  "schema": 1,
+  "artifact": "io.github.react-native-community:jsc-android:2026004.0.1",
+  "aar_url": "https://repo1.maven.org/maven2/io/github/react-native-community/jsc-android/2026004.0.1/jsc-android-2026004.0.1.aar",
+  "aar_sha256": "349eea406904de65f68b03c3141592171415c9d11eb78ec6a9d8fd04e81daf82",
+  "recipe_repository": "https://github.com/jectivex/jsc-android",
+  "recipe_revision": "dbbf3a7d2c23b25bc37af9ada1674eeb94cf83a9",
+  "recipe_evidence": "https://github.com/jectivex/jsc-android/blob/dbbf3a7d2c23b25bc37af9ada1674eeb94cf83a9/package.json",
+  "recipe_webkitgtk_version": "2.26.4",
+  "recipe_icu_revision": "64e5d7d43a1ff205e3787ab6150bbc1a1837332b",
+  "artifact_to_recipe_attestation": null,
+  "ndk": "27.1.12297006 (r27b)",
+  "ndk_linux_sha256": "33e16af1a6bbabe12cad54b2117085c07eab7e4fa67cdd831805f0e94fd826c1",
+  "public_redistribution": false,
+  "support": "Internal compatibility research with trusted code only; no hostile-code security support",
+  "boundary": "In-process C ABI in the Android application. No desktop supervisor, cgroup, seccomp, namespace or Landlock boundary.",
+  "update_policy": "Before enabling release packaging, select an actively maintained engine; bind binary hashes to exact source and patches; collect all WebKit, ICU and NDK license/notice texts and required corresponding source; validate ABI/timeouts on real devices. Review engine advisories before every candidate and at least monthly. Package-coordinate dates are not engine security versions.",
+  "release_blockers": [
+    "No artifact-to-source attestation for the downloaded AAR",
+    "Historical WebKitGTK 2.26.4 recipe has no demonstrated current security patch stream",
+    "Complete binary-specific WebKit/ICU redistribution and corresponding-source obligations are not established",
+    "No current device ABI, timeout and memory-limit evidence"
+  ]
+}

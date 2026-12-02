@@ -36,3 +36,13 @@ bindings/python/python/sugarbun/_bin/
 crates/sugarbun-cli/tests/fixtures/ai-sdk/node_modules/
 # npm writes this inside node_modules on every install.
 .package-lock.json
+
+# Local distributions and secret files
+/dist/
+/.wheels/
+/*.whl
+bindings/python/python/sugarbun/_distribution/
+.env
+.env.*
+!.env.example
+!.env.sample

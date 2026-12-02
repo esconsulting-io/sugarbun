@@ -4112,7 +4112,7 @@ dependencies = [
 
 [[package]]
 name = "sugarbun"
-version = "0.1.0-rc.1"
+version = "0.1.0-rc.2"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -4150,7 +4150,7 @@ dependencies = [
 
 [[package]]
 name = "sugarbun-cli"
-version = "0.1.0-rc.1"
+version = "0.1.0-rc.2"
 dependencies = [
  "libc",
  "rcgen",
@@ -4162,7 +4162,7 @@ dependencies = [
 
 [[package]]
 name = "sugarbun-ffi"
-version = "0.1.0-rc.1"
+version = "0.1.0-rc.2"
 dependencies = [
  "cbindgen",
  "serde_json",
@@ -4172,7 +4172,7 @@ dependencies = [
 
 [[package]]
 name = "sugarbun-python"
-version = "0.1.0-rc.1"
+version = "0.1.0-rc.2"
 dependencies = [
  "libc",
  "pyo3",
@@ -4182,7 +4182,7 @@ dependencies = [
 
 [[package]]
 name = "sugarbun-sys"
-version = "0.1.0-rc.1"
+version = "0.1.0-rc.2"
 dependencies = [
  "pkg-config",
 ]
