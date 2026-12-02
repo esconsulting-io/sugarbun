@@ -51,7 +51,7 @@ export default function Diagram() {
           The parent brokers granted network access and file reads.
         </div>
         <div style={{ boxSizing: 'border-box', color: 'var(--color-forest)', fontFamily: 'var(--font-sans)', fontSize: '18px', lineHeight: '26px', whiteSpace: 'pre-wrap' }}>
-          Linux strict adds kernel confinement. macOS has a different isolation model.<br />Warm workers and optional stateful sessions reuse the execution worker.
+          Linux and macOS strict use different kernel policies. Compatibility mode opts out.<br />Warm workers and optional stateful sessions reuse the execution worker.
         </div>
       </div>
     </div>

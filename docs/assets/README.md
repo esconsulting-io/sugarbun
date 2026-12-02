@@ -23,17 +23,19 @@ Light hero variants remain available for other uses. All graphics are static.
 
 The overview shows source preparation, a separate execution worker, and JSON
 returned to the caller. Network and file reads go through the parent. The Linux
-diagram is specifically for strict mode: seccomp, an empty network namespace,
-and Landlock apply to the untrusted worker. Application callbacks remain trusted
+diagram is specifically for Linux strict mode: seccomp, an empty network namespace,
+and Nono-managed Landlock apply to the untrusted worker. macOS strict uses
+Nono-managed Seatbelt, a different policy mechanism rather than the Linux syscall
+allowlist or a network namespace. Compatibility mode opts out of these kernel
+policies; Android research runs in-process. Application callbacks remain trusted
 host code. These are visual summaries of the [security model](../security.md),
-not separate security guarantees. macOS, Linux compatibility mode, and Android
-research do not have the same kernel restrictions.
+not separate security guarantees.
 
 ## Sources and rights
 
 The selected curved symbol, SugarBun lettering, and layouts were created for
 this project on December 1, 2026. The editable design master is retained in
-[Paper](https://app.paper.design/file/01M8S402ABKSP71RJ6D52S0VSW/p-2-0).
+[Paper](https://app.paper.design/file/01M8S402ABKSP71RJ6D52S0VSW/p-3-0).
 PNGs are exports of those boards; the SVG symbol and
 lettering remain editable vectors. No downloaded internal brand-reference
 packages are included here.
