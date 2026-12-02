@@ -108,14 +108,14 @@ The public API is synchronous. The main entry points are in `crates/sugarbun/src
 
 `bundle` prepares a `.sugar` artifact without evaluating guest code; preparation has a separate host-side trust boundary. `run` looks at the extension. `.ts`, `.js`, `.mjs`, and `.cjs` bundle on the fly and then evaluate. `.sugar` parses the artifact and evaluates `code`. Anything else is an error.
 
-Preparing a source file (`prepare/`, in the bounded helper):
+Preparing a source file (`prepare/`):
 
 1. Check the lockfile (`https` registry tarballs with integrity only) and that `node_modules` exists when `package.json` declares dependencies. Run no package manager.
 2. Bundle with rolldown to one script and a source map. The resolve hook confines reads to the project root and rejects Node core imports. rolldown's async API runs on a current-thread runtime confined to this step.
 3. Run the SWC pass for Node globals, and wrap the ESM output as a classic script. Errors produce no script and, for `bundle`, no file.
 4. Return the artifact and the metadata: hash, sugarbun version, engine target, source map. `bundle` stops here. `run` continues into the worker with that script.
 
-Validating a `.sugar` file (native parsing/checking in the bounded helper):
+Running a `.sugar` file:
 
 1. Parse the JSON. Refuse a `format` this sugarbun does not know.
 2. Run the SWC pass on `code`. Reject on error. Do not re-bundle, do not install, and do not compare a hash.
