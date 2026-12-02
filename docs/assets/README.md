@@ -33,7 +33,8 @@ research do not have the same kernel restrictions.
 
 The selected curved symbol, SugarBun lettering, and layouts were created for
 this project on December 1, 2026. The editable design master is retained in
-Paper by the maintainers. PNGs are exports of those boards; the SVG symbol and
+[Paper](https://app.paper.design/file/01M8S402ABKSP71RJ6D52S0VSW/p-2-0).
+PNGs are exports of those boards; the SVG symbol and
 lettering remain editable vectors. No downloaded internal brand-reference
 packages are included here.
 
@@ -62,6 +63,15 @@ Keep the prose documentation authoritative when behavior changes. Update the
 diagram and its alternative text together. Do not remove the platform
 distinctions or place untrusted application callbacks inside the worker boundary.
 Use the SVGs for rescaling; avoid resizing the parent mark disproportionately.
+
+The December 2 diagrams describe preparation in the calling process, outside
+worker limits; they do not claim the deferred preparation helper is present.
+Editable JSX exports accompany the [wide overview](source/overview.jsx),
+[mobile overview](source/overview-mobile.jsx), and
+[Linux diagram](source/linux-strict.jsx), with their [design tokens](source/tokens.css).
+They use the Geist and Geist Mono fonts. Update the Paper master and export PNGs
+at 1x (1200×680, 640×1130, and 1440×900 respectively), then refresh these source
+exports so the diagrams can also be maintained from the repository.
 
 All assets are linked above so the documentation link check also verifies their
 presence in source archives and installed-package documentation. The executable's
