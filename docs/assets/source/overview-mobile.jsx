@@ -42,7 +42,7 @@ export default function Diagram() {
           The parent brokers granted network<br />access and file reads.
         </div>
         <div style={{ boxSizing: 'border-box', color: '#12492E', fontFamily: '"Geist", system-ui, sans-serif', fontSize: '27px', lineHeight: '37px', whiteSpace: 'pre-wrap' }}>
-          Kernel confinement is Linux strict only.<br />macOS has a different isolation model.
+          Linux and macOS use different policies.<br />Compatibility mode opts out.
         </div>
       </div>
     </div>

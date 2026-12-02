@@ -16,8 +16,15 @@ artifacts. RC1 remains unchanged.
   examples and link checks.
 - Linux workers default to strict seccomp, network-namespace and Landlock
   confinement. A host without the required features fails before guest execution.
-  Follow the [Linux setup guide](docs/guides/deployment.md); `compat` is an explicit
-  opt-out, not equivalent protection. macOS and Android do not gain these layers.
+  Nono now installs the Linux filesystem policy; the existing seccomp and network
+  namespace layers remain required. Follow the [setup guide](docs/guides/deployment.md).
+- macOS workers now default to strict Nono/Seatbelt confinement. Seatbelt must
+  install before guest execution; an already-sandboxed process cannot install this
+  policy and fails closed. Use an unsandboxed launcher or explicitly opt out with
+  `SUGARBUN_CONFINEMENT=compat` when worker OS confinement is not required.
+  Compatibility mode provides no equivalent protection. macOS uses its own Seatbelt
+  policy and does not gain Linux's seccomp, network namespace or Landlock layers;
+  Android strict confinement remains unsupported.
 - Source and artifact preparation still run in the calling process before the
   worker starts, outside worker limits; bound untrusted submissions yourself.
   See [deployment](docs/guides/deployment.md#preparation).

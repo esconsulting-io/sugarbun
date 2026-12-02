@@ -52,7 +52,7 @@ export default function Diagram() {
           Empty network namespace
         </div>
         <div style={{ boxSizing: 'border-box', color: 'var(--color-paper)', fontFamily: 'var(--font-sans)', fontSize: '22px', lineHeight: '28px' }}>
-          Landlock · filesystem policy
+          Nono / Landlock · filesystem policy
         </div>
       </div>
       <div style={{ alignItems: 'center', boxSizing: 'border-box', display: 'flex', flexDirection: 'column', gap: '16px', left: '712px', position: 'absolute', top: '455px', width: '136px' }}>
@@ -75,7 +75,7 @@ export default function Diagram() {
         One-shot and warm workers share this boundary.<br />Stateful sessions may retain guest memory.
       </div>
       <div style={{ boxSizing: 'border-box', color: 'var(--color-paper)', fontFamily: 'var(--font-sans)', fontSize: '18px', left: '64px', lineHeight: '25px', position: 'absolute', top: '828px' }}>
-        Linux strict only. Compatibility mode disables these kernel layers. macOS differs. Android research runs in-process.
+        Linux strict boundary. macOS strict uses Seatbelt. Compatibility mode opts out. Android runs in-process.
       </div>
     </div>
   );

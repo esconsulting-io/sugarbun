@@ -1,7 +1,7 @@
-//! The default strict policy must be positively exercised, never silently skipped.
+//! Linux/macOS strict policies must be positively exercised, never silently skipped.
 //! These tests deliberately use the watchdog memory mode, so they can run in a
 //! disposable container without a delegated cgroup. Cgroup tests are separate.
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", target_os = "macos"))]
 use serde_json::Value;
 use std::process::Command;
 const BIN: &str = env!("CARGO_BIN_EXE_sugarbun");
@@ -17,8 +17,17 @@ fn strict_probe_and_javascript_require_the_actual_kernel_boundary() {
     let info: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(info["confinement"]["available"], true, "{info}");
     for key in ["seccomp", "landlock", "network_namespace"] {
-        assert_eq!(info["confinement"][key], true, "{info}");
+        assert_eq!(
+            info["confinement"][key],
+            cfg!(target_os = "linux"),
+            "{info}"
+        );
     }
+    assert_eq!(
+        info["confinement"]["seatbelt"],
+        cfg!(target_os = "macos"),
+        "{info}"
+    );
     let out = Command::new(BIN)
         .args(["eval", "1+1"])
         .env_remove("SUGARBUN_CGROUP")
@@ -43,7 +52,7 @@ fn compatibility_is_explicit_and_does_not_report_kernel_protection() {
     let info: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(info["confinement"]["mode"], "compat");
     assert_eq!(info["confinement"]["available"], false);
-    for key in ["seccomp", "landlock", "network_namespace"] {
+    for key in ["seccomp", "landlock", "network_namespace", "seatbelt"] {
         assert_eq!(info["confinement"][key], false);
     }
     let out = Command::new(BIN)
@@ -58,6 +67,7 @@ fn compatibility_is_explicit_and_does_not_report_kernel_protection() {
 }
 
 #[test]
+#[cfg(target_os = "linux")]
 fn unavailable_layers_fail_closed_before_guest_code_and_compat_is_explicit() {
     use std::os::unix::process::CommandExt;
     for syscall in [
@@ -147,6 +157,62 @@ fn unavailable_layers_fail_closed_before_guest_code_and_compat_is_explicit() {
                             true
                         );
                     }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+#[cfg(target_os = "macos")]
+fn unavailable_seatbelt_fails_closed_before_guest_code() {
+    // Apple's sandbox_init refuses an already-sandboxed process. Restrict only
+    // this test's child with an otherwise permissive outer profile to exercise
+    // the real kernel failure, including warm startup before its ready frame.
+    for mode in ["strict", "compat"] {
+        for arguments in [
+            &["eval", "'GUEST_RAN'", "--max-stderr-bytes=16"][..],
+            &["serve"][..],
+            &["info"][..],
+        ] {
+            let out = Command::new("/usr/bin/sandbox-exec")
+                .args(["-p", "(version 1)(allow default)", BIN])
+                .args(arguments)
+                .env("SUGARBUN_CONFINEMENT", mode)
+                .env_remove("SUGARBUN_CGROUP")
+                .output()
+                .unwrap();
+            if arguments[0] == "info" {
+                let info: Value = serde_json::from_slice(&out.stdout).unwrap();
+                assert_eq!(info["confinement"]["available"], false);
+                assert_eq!(info["confinement"]["seatbelt"], false);
+                if mode == "strict" {
+                    assert!(
+                        info["confinement"]["error"]
+                            .as_str()
+                            .unwrap()
+                            .contains("macOS confinement")
+                    );
+                }
+            } else if mode == "strict" {
+                assert!(!out.status.success());
+                assert!(out.stdout.is_empty());
+                assert!(String::from_utf8_lossy(&out.stderr).contains("strict macOS confinement"));
+            } else {
+                assert!(
+                    out.status.success(),
+                    "{}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                if arguments[0] == "eval" {
+                    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "\"GUEST_RAN\"");
+                } else {
+                    let line = String::from_utf8_lossy(&out.stdout)
+                        .lines()
+                        .next()
+                        .unwrap()
+                        .to_string();
+                    assert_eq!(serde_json::from_str::<Value>(&line).unwrap()["ready"], true);
                 }
             }
         }
@@ -246,26 +312,39 @@ export default async function(a) {
                 json!({"count":if stateful {index+1}else{1},"read":expected,"hash":32,"wasm":true,"network":true})
             );
         }
-        // Killing the supervisor also kills its confined worker after the
-        // namespace/UID mapping changes. No global process cleanup is used.
-        child.kill().unwrap();
-        child.wait().unwrap();
-        let until = std::time::Instant::now() + std::time::Duration::from_secs(3);
-        loop {
-            let stat = std::fs::read_to_string(format!("/proc/{pid}/stat"));
-            if match &stat {
-                Err(_) => true,
-                Ok(text) => text
-                    .rsplit_once(") ")
-                    .is_some_and(|(_, s)| s.starts_with('Z')),
-            } {
-                break;
+        #[cfg(target_os = "linux")]
+        {
+            // Killing the supervisor also kills its confined worker after the
+            // namespace/UID mapping changes. No global process cleanup is used.
+            child.kill().unwrap();
+            child.wait().unwrap();
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(3);
+            loop {
+                let stat = std::fs::read_to_string(format!("/proc/{pid}/stat"));
+                if match &stat {
+                    Err(_) => true,
+                    Ok(text) => text
+                        .rsplit_once(") ")
+                        .is_some_and(|(_, s)| s.starts_with('Z')),
+                } {
+                    break;
+                }
+                assert!(
+                    std::time::Instant::now() < until,
+                    "worker {pid} survived its supervisor"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(10));
             }
-            assert!(
-                std::time::Instant::now() < until,
-                "worker {pid} survived its supervisor"
+        }
+        #[cfg(target_os = "macos")]
+        {
+            drop(input);
+            assert!(child.wait().unwrap().success());
+            assert_eq!(
+                unsafe { libc::kill(pid as i32, 0) },
+                -1,
+                "worker survived clean supervisor shutdown"
             );
-            std::thread::sleep(std::time::Duration::from_millis(10));
         }
     }
     // The embedding/test host retains its own filesystem/network authority.

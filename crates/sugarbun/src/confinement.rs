@@ -1,6 +1,6 @@
-//! Kernel confinement for disposable Linux workers, never the embedding host.
+//! Kernel confinement for disposable Linux/macOS workers, never the embedding host.
 //!
-//! `strict` is the Linux default. `SUGARBUN_CONFINEMENT=compat` is an explicit
+//! `strict` is the Linux/macOS default. `SUGARBUN_CONFINEMENT=compat` is an explicit
 //! opt-out for kernels/deployments without the required facilities. There is no
 //! best-effort fallback: a partially installed strict policy is a startup error.
 
@@ -16,6 +16,7 @@ pub struct Report {
     pub seccomp: bool,
     pub network_namespace: bool,
     pub landlock: bool,
+    pub seatbelt: bool,
     pub error: Option<String>,
 }
 
@@ -24,7 +25,7 @@ pub struct Report {
 pub fn install() -> Result<Report, String> {
     let mode = std::env::var(ENV).unwrap_or_else(|_| "strict".into());
     let supported = cfg!(all(
-        target_os = "linux",
+        any(target_os = "linux", target_os = "macos"),
         any(target_arch = "x86_64", target_arch = "aarch64")
     ));
     let mut report = Report {
@@ -34,12 +35,13 @@ pub fn install() -> Result<Report, String> {
         seccomp: false,
         network_namespace: false,
         landlock: false,
+        seatbelt: false,
         error: None,
     };
     if mode != "strict" && mode != "compat" {
         return Err(format!("{ENV} must be strict or compat"));
     }
-    if !cfg!(target_os = "linux") {
+    if !cfg!(any(target_os = "linux", target_os = "macos")) {
         report.mode = "unsupported".into();
         return Ok(report);
     }
@@ -47,14 +49,17 @@ pub fn install() -> Result<Report, String> {
         return Ok(report);
     }
     if !supported {
-        return Err("Linux confinement supports only x86_64 and aarch64".into());
+        return Err("Worker confinement supports only x86_64 and aarch64".into());
     }
     #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
     linux::install().map_err(|e| format!("strict Linux confinement: {e}; no guest code was run. Use a host with user/network namespaces, Landlock ABI >=3 and seccomp, or explicitly opt out with {ENV}=compat"))?;
+    #[cfg(target_os = "macos")]
+    macos::install().map_err(|e| format!("strict macOS confinement: {e}; no guest code was run. Seatbelt is required, or explicitly opt out with {ENV}=compat"))?;
     report.available = true;
-    report.seccomp = true;
-    report.network_namespace = true;
-    report.landlock = true;
+    report.seccomp = cfg!(target_os = "linux");
+    report.network_namespace = cfg!(target_os = "linux");
+    report.landlock = cfg!(target_os = "linux");
+    report.seatbelt = cfg!(target_os = "macos");
     Ok(report)
 }
 
@@ -128,7 +133,7 @@ fn probe_with_timeout(exe: &std::path::Path, timeout: std::time::Duration) -> se
 
 fn probe_error(message: String) -> serde_json::Value {
     serde_json::json!({"mode": std::env::var(ENV).unwrap_or_else(|_| "strict".into()),
-        "available": false, "seccomp": false, "network_namespace": false, "landlock": false,
+        "available": false, "seccomp": false, "network_namespace": false, "landlock": false, "seatbelt": false,
         "error": message})
 }
 
@@ -247,67 +252,34 @@ mod linux {
             unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) } as _,
             "no_new_privs",
         )?;
-        let abi = unsafe {
-            libc::syscall(
-                libc::SYS_landlock_create_ruleset,
-                std::ptr::null::<u8>(),
-                0usize,
-                1u32,
+        // Nono owns the Landlock policy. Use its prepared raw apply path:
+        // every selected rule must install successfully, with no partial/best-
+        // effort enforcement accepted. Keep our stricter syscall/network layers.
+        let abi = nono::Sandbox::detect_abi().map_err(|e| e.to_string())?;
+        if !abi.has_truncate() || !abi.has_refer() {
+            return Err("Landlock ABI >=3 required".into());
+        }
+        let caps = nono::CapabilitySet::new()
+            .allow_file("/dev/urandom", nono::AccessMode::Read)
+            .and_then(|c| c.allow_file("/proc/self/maps", nono::AccessMode::Read))
+            .map_err(|e| e.to_string())?;
+        let policy = nono::Sandbox::prepare_seccomp_with_abi(
+            &caps,
+            &abi,
+            nono::sandbox::SeccompOpts::external_tcp(),
+        )
+        .map_err(|e| e.to_string())?;
+        policy.apply_raw().map_err(|e| {
+            format!(
+                "Nono Landlock {:?}: {}",
+                e.stage(),
+                io::Error::from_raw_os_error(e.errno())
             )
-        };
-        if abi < 3 {
-            return Err(format!(
-                "Landlock ABI >=3 required (probe returned {abi}: {})",
-                io::Error::last_os_error()
-            ));
-        }
-        // ABI 3 includes TRUNCATE and REFER, closing the write/link gaps of
-        // older ABIs. Guest-granted reads always go through the parent.
-        let access = (1u64 << 15) - 1;
-        let fd = unsafe { libc::syscall(libc::SYS_landlock_create_ruleset, &access, 8usize, 0u32) };
-        check(fd, "create Landlock ruleset")?;
-        // Exact read-only runtime resources. JSC needs entropy, and glibc's
-        // pthread_getattr_np reads the main thread's stack mapping. Never grant
-        // /dev or /proc as directories; no other process's maps are covered.
-        #[repr(C, packed)]
-        struct PathRule {
-            access: u64,
-            parent: i32,
-        }
-        for path in [c"/dev/urandom", c"/proc/self/maps"] {
-            let resource = unsafe { libc::open(path.as_ptr(), libc::O_PATH | libc::O_CLOEXEC) };
-            if resource < 0 {
-                unsafe {
-                    libc::close(fd as i32);
-                }
-                return Err(format!(
-                    "open JSC runtime resource {path:?}: {}",
-                    io::Error::last_os_error()
-                ));
-            }
-            let rule = PathRule {
-                access: 1 << 2,
-                parent: resource,
-            };
-            let added =
-                unsafe { libc::syscall(libc::SYS_landlock_add_rule, fd, 1u32, &rule, 0u32) };
-            let result = check(added, "allow JSC runtime resource");
-            unsafe {
-                libc::close(resource);
-            }
-            if let Err(error) = result {
-                unsafe {
-                    libc::close(fd as i32);
-                }
-                return Err(error);
-            }
-        }
-        let rc = unsafe { libc::syscall(libc::SYS_landlock_restrict_self, fd, 0u32) };
-        let result = check(rc, "enforce Landlock");
-        unsafe {
-            libc::close(fd as i32);
-        }
-        result?;
+        })?;
+        // Nono's Read includes Execute; stack a no-execute layer so its read
+        // grant is not an executable grant even before our seccomp filter.
+        nono::Sandbox::restrict_execute(&[] as &[&std::path::Path]).map_err(|e| e.to_string())?;
+        drop(policy);
         seccomp()
     }
 
@@ -510,5 +482,68 @@ mod linux {
             unsafe { libc::syscall(libc::SYS_seccomp, 1u32, 0u32, &prog) },
             "install seccomp filter",
         )
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod macos {
+    pub(super) fn install() -> Result<(), String> {
+        // Inherited open files/sockets are authority the new profile cannot
+        // reliably revoke. Enumerate actual descriptors, including ones above a
+        // subsequently lowered rlimit, before creating the policy or JSC threads.
+        let fds = std::fs::read_dir("/dev/fd")
+            .map_err(|e| format!("enumerate inherited descriptors: {e}"))?
+            .map(|entry| {
+                entry
+                    .map_err(|e| e.to_string())?
+                    .file_name()
+                    .to_string_lossy()
+                    .parse::<i32>()
+                    .map_err(|e| e.to_string())
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        for fd in fds.into_iter().filter(|fd| *fd > 3) {
+            unsafe {
+                libc::close(fd);
+            }
+            // A close error (including EINTR) must never leave usable inherited
+            // authority. The directory iterator's own fd is already closed.
+            if unsafe { libc::fcntl(fd, libc::F_GETFD) } >= 0
+                || std::io::Error::last_os_error().raw_os_error() != Some(libc::EBADF)
+            {
+                return Err(format!("inherited descriptor {fd} did not close"));
+            }
+        }
+        let mut caps = nono::CapabilitySet::new()
+            .block_network()
+            .block_dns()
+            .allow_file("/dev/urandom", nono::AccessMode::Read)
+            .map_err(|e| e.to_string())?;
+        // Nono defaults suit command runners, including fork, Mach service
+        // lookup and shared memory. This disposable JSC worker needs none of
+        // those ambient authorities. Specific grants need specific denies;
+        // a broad wildcard deny does not override every narrower Nono rule.
+        // No extensions or dynamic OS grants.
+        for rule in [
+            "(deny process-fork)",
+            "(deny process-exec*)",
+            "(deny process-exec* (literal \"/dev/urandom\"))",
+            "(deny file-map-executable (literal \"/dev/urandom\"))",
+            "(deny mach-lookup)",
+            "(deny mach-per-user-lookup)",
+            "(deny mach-task-name)",
+            "(deny ipc-posix*)",
+            "(deny ipc-posix-shm-read-data)",
+            "(deny ipc-posix-shm-write-data)",
+            "(deny ipc-posix-shm-write-create)",
+            "(deny file-ioctl)",
+            "(deny file-ioctl (literal \"/dev/urandom\"))",
+            "(deny pseudo-tty)",
+            "(deny system-fsctl)",
+            "(deny file-read-data (literal \"/\"))",
+        ] {
+            caps = caps.platform_rule(rule).map_err(|e| e.to_string())?;
+        }
+        nono::Sandbox::apply_auto(&caps).map_err(|e| e.to_string())
     }
 }
