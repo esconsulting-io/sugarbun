@@ -514,10 +514,14 @@ mod macos {
             .map_err(|e| e.to_string())?;
         // Nono defaults suit command runners, including fork, Mach service
         // lookup and shared memory. This disposable JSC worker needs none of
-        // those ambient authorities. No extensions or dynamic OS grants.
+        // those ambient authorities. Specific grants need specific denies;
+        // a broad wildcard deny does not override every narrower Nono rule.
+        // No extensions or dynamic OS grants.
         for rule in [
             "(deny process-fork)",
             "(deny process-exec*)",
+            "(deny process-exec* (literal \"/dev/urandom\"))",
+            "(deny file-map-executable (literal \"/dev/urandom\"))",
             "(deny mach-lookup)",
             "(deny mach-per-user-lookup)",
             "(deny mach-task-name)",
@@ -526,6 +530,7 @@ mod macos {
             "(deny ipc-posix-shm-write-data)",
             "(deny ipc-posix-shm-write-create)",
             "(deny file-ioctl)",
+            "(deny file-ioctl (literal \"/dev/urandom\"))",
             "(deny pseudo-tty)",
             "(deny system-fsctl)",
             "(deny file-read-data (literal \"/\"))",

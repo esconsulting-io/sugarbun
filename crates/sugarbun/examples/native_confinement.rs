@@ -4,6 +4,21 @@
 #[cfg(target_os = "linux")]
 fn main() {
     use std::io::Write;
+    if let Some(mode) = std::env::args().nth(1) {
+        verify_nono_execute_layer(mode == "--nono-deny-exec");
+        return;
+    }
+    // Prove why the extra execute layer is required: Nono Read alone permits
+    // executing readable system binaries; our stacked layer must reject it.
+    for mode in ["--nono-read-exec", "--nono-deny-exec"] {
+        assert!(
+            std::process::Command::new(std::env::current_exe().unwrap())
+                .arg(mode)
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
     use std::os::fd::AsRawFd;
     let parent = unsafe { libc::getppid() }.max(1);
     let namespace = std::fs::read_link("/proc/self/ns/net").unwrap();
@@ -388,4 +403,39 @@ fn main() {
     assert_eq!(value.to_string_lossy(), "[2,true]");
     println!("native confinement: all macOS negatives and JSC/Wasm/thread positives passed");
     std::process::exit(0);
+}
+
+#[cfg(target_os = "linux")]
+fn verify_nono_execute_layer(deny: bool) {
+    // Test-only broad system reads let the ELF loader and shell run. Production
+    // grants only urandom/own maps, never these directories.
+    let caps = nono::CapabilitySet::new()
+        .allow_path("/usr", nono::AccessMode::Read)
+        .unwrap()
+        .allow_path("/bin", nono::AccessMode::Read)
+        .unwrap()
+        .allow_path("/lib", nono::AccessMode::Read)
+        .unwrap();
+    let abi = nono::Sandbox::detect_abi().unwrap();
+    let policy = nono::Sandbox::prepare_seccomp_with_abi(
+        &caps,
+        &abi,
+        nono::sandbox::SeccompOpts::external_tcp(),
+    )
+    .unwrap();
+    policy.apply_raw().unwrap();
+    if deny {
+        nono::Sandbox::restrict_execute(&[] as &[&std::path::Path]).unwrap();
+    }
+    let result = std::process::Command::new("/bin/sh")
+        .args(["-c", "exit 42"])
+        .status();
+    if deny {
+        assert_eq!(
+            result.unwrap_err().kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+    } else {
+        assert_eq!(result.unwrap().code(), Some(42));
+    }
 }

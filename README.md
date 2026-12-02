@@ -83,7 +83,8 @@ Ubuntu may also require the
 [per-executable AppArmor setup](docs/guides/deployment.md#linux-user-namespace-policy).
 Follow that setup and confirm `sugarbun info` reports strict confinement
 available with all three layers active. An unsupported host fails closed.
-macOS uses the different boundary described [below](#security-and-limits).
+macOS strict uses a Nono Seatbelt profile; `info` must report `seatbelt: true`.
+The platform policies differ as described [below](#security-and-limits).
 
 Save this as `hello.ts`:
 
@@ -239,7 +240,7 @@ cold/warm measurements and their hardware/revision limits.
 
 <picture>
   <source media="(max-width: 600px)" srcset="docs/assets/diagrams/overview-mobile.png">
-  <img src="docs/assets/diagrams/overview.png" alt="Python, CLI, or C calls SugarBun. SugarBun prepares JS/TS source; JavaScriptCore runs the function in a separate worker; JSON returns and logs stay on stderr. The parent brokers granted network access and file reads. Linux strict adds kernel confinement; macOS has a different isolation model." width="1200">
+  <img src="docs/assets/diagrams/overview.png" alt="Python, CLI, or C calls SugarBun. SugarBun prepares JS/TS source; JavaScriptCore runs the function in a separate worker; JSON returns and logs stay on stderr. The parent brokers granted network access and file reads. Linux and macOS strict use different kernel policies; compatibility mode opts out." width="1200">
 </picture>
 
 1. **Prepare.** The calling process bundles source or validates an artifact
@@ -263,13 +264,14 @@ are separate layers. They provide different protection on each platform:
 | Platform / mode | Execution boundary | Kernel restrictions |
 | --- | --- | --- |
 | Linux strict (default) | Separate worker process | seccomp syscall filter, empty network namespace and Landlock filesystem restrictions; startup fails if unavailable |
-| Linux compatibility (explicit opt-in) | Separate worker process | Those three kernel layers are disabled; API grants remain checked |
-| macOS | Separate worker process | No equivalent filesystem/network kernel profile is claimed |
+| Linux/macOS compatibility (explicit opt-in) | Separate worker process | Worker kernel restrictions are disabled; API grants remain checked |
+| macOS strict (default) | Separate worker process | Nono Seatbelt filesystem/network/process/IPC restrictions; startup fails if unavailable |
 | Android library | In-process, internal research only | No worker confinement or enforced grants; public binaries are blocked pending engine provenance |
 
-Linux strict restricts native worker operations as well as guest APIs. It still
-allows specific engine/runtime operations, metadata visibility and two exact
-read-only runtime files. The [security model](docs/security.md) gives the complete
+Linux and macOS strict restrict native worker operations as well as guest APIs.
+Nono supplies Landlock on Linux and Seatbelt on macOS; Linux also keeps its
+seccomp filter and empty network namespace. Both retain specific runtime
+operations and read-only resources, rather than claiming identical policies. The [security model](docs/security.md) gives the complete
 policy and limitations; no sandbox guarantees protection against every engine,
 kernel or host-policy bug.
 

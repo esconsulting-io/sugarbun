@@ -14,8 +14,8 @@ visual summary. The platform matrix and policy details below remain authoritativ
 | Mode | Process boundary | Kernel filesystem/network/syscall policy | Resource enforcement |
 | --- | --- | --- | --- |
 | Linux strict (default) | separate worker | Landlock ABI >=3, empty network namespace, seccomp BPF | cgroup v2 when delegated; otherwise memory watchdog and one-shot CPU-time rlimit |
-| Linux compatibility (explicit) | separate worker | all three Linux kernel layers disabled | same resource selection; API grants still checked |
-| macOS | separate worker | Linux policies unavailable; no equivalent worker filesystem/network kernel profile claimed | memory watchdog, one-shot CPU-time rlimit, wall deadline |
+| Linux/macOS compatibility (explicit) | separate worker | all worker kernel layers disabled | same resource selection; API grants still checked |
+| macOS strict (default) | separate worker | Nono Seatbelt filesystem, network, process and IPC restrictions | memory watchdog, one-shot CPU-time rlimit, wall deadline |
 | Android shared library | in host process | no worker confinement; grants not enforced | engine-specific timeout; no verified hard heap cap |
 
 Linux strict needs an enabled Landlock LSM with ABI at least 3 (normally Linux
@@ -24,20 +24,31 @@ Kernel version alone is insufficient: container policy or disabled LSMs can
 prevent setup. Strict setup fails before guest code when a required layer is
 unavailable. `sugarbun info` probes capabilities in a disposable child and
 reports confinement alongside resource mode; it does not confine your host.
-A successful strict probe reports mode=strict, supported=true, available=true,
-and seccomp/network_namespace/landlock=true with error=null. Compatibility mode
-reports all three protection booleans false; non-Linux reports unsupported.
+A successful strict probe reports mode=strict, supported=true, available=true
+and error=null. Linux reports seccomp/network_namespace/landlock=true and
+seatbelt=false. macOS reports seatbelt=true and those Linux-only fields false.
+Compatibility mode reports all protection booleans false; Android reports
+unsupported. The real-install probe runs in a disposable child with a five-second
+deadline; a version check alone is not sufficient evidence.
 
-`SUGARBUN_CONFINEMENT=compat` explicitly disables these three kernel layers.
+`SUGARBUN_CONFINEMENT=compat` explicitly disables the selected platform's worker kernel policy.
 There is no silent downgrade. Use it only with a deliberate outer isolation
 policy or trusted code, and record that choice in deployment configuration.
 It does not turn off API permission checks. Do not label a compatibility-mode
-run as kernel-confined. macOS/Android report this Linux capability unsupported.
+run as kernel-confined. macOS strict requires a successful Seatbelt installation.
+An already-sandboxed process cannot install this profile and fails closed; there
+is no automatic assumption that an outer sandbox provides equivalent protection.
 
 ## Linux worker policy
 
 The worker's network namespace has no usable external interface. Seccomp
 restricts native syscalls, including direct socket/connect attempts, and
+Nono constructs the Landlock filesystem policy. SugarBun uses its prepared raw
+apply path so every selected rule must install, rather than accepting partial
+enforcement, and requires ABI >=3 for REFER/TRUNCATE protection. Nono's Read
+capability also grants Execute: a second empty execute allowlist removes that
+authority. The existing seccomp filter and empty network namespace remain in
+place; Nono's TCP policy alone would not replace those layers.
 Landlock permanently denies arbitrary filesystem reads and writes after startup.
 JavaScriptCore/glibc retain exact read-only access to /dev/urandom and the
 worker's own /proc/self/maps inode; filesystem metadata operations also remain
@@ -52,6 +63,29 @@ therefore stay in place as warm calls replace grants, including in stateful
 mode. The host remains a trusted deputy: a bug in request validation can still
 expose host resources. Native syscall negative tests exercise the kernel
 boundary; merely observing absent JavaScript APIs would not prove it.
+
+## macOS worker policy
+
+Nono 0.82.0 builds and installs a Seatbelt deny-default profile before JSC starts.
+The worker can read only the exact `/dev/urandom` runtime resource; it cannot
+write files, create processes, execute binaries, resolve Mach services, create
+named shared memory, or use direct network connections, including DNS. Explicit
+rules remove Nono's broader default fork, IPC, TTY and Mach permissions. Specific
+shared-memory operations and the runtime-file execute/ioctl grants have explicit
+denies; a wildcard deny alone does not override all narrower grants.
+
+Seatbelt can allow allocation of a socket while denying its connect/bind/use.
+It is not a seccomp syscall allowlist or a Linux network namespace. Runtime
+metadata/sysctl reads, current-process operations and executable JIT memory
+remain available. The read-only runtime capability does not grant binary
+execution. No sandbox extensions or dynamic OS-level grant expansion are used.
+
+On both platforms startup closes inherited descriptors above the private
+protocol channel before installing the policy. Native probes exercise direct
+file/network/process/IPC calls and inherited descriptor closure, with JSC,
+WebAssembly and threads as positive controls. The trusted parent retains its own
+filesystem/network authority and brokers per-call grants. Warm in-flight read
+semantics below remain unchanged; an OS policy cannot revoke data already read.
 
 ## Network
 
@@ -198,7 +232,7 @@ exceptions generally fail only that call. Always close/reap handles.
 
 ## Residual risks and host obligations
 
-- Native engine, Rust unsafe/FFI, kernel and broker bugs remain security-relevant. macOS and compatibility mode have weaker kernel boundaries than strict Linux.
+- Native engine, Rust unsafe/FFI, kernel and broker bugs remain security-relevant. Linux and macOS use different kernel policies; compatibility mode disables the worker policy.
 - Confinement does not authorize callback operations, authenticate submissions, sign artifacts, schedule tenants or sanitize returned data.
 - Update Linux JavaScriptCore through distro packages and macOS through OS updates. SugarBun dependency scans do not update the system engine.
 - Bound source/artifact/argument sizes, request queues and concurrency at the service boundary. Kernel/guest limits do not cap every host allocation.

@@ -905,5 +905,162 @@
       }
     ],
     "owner_review_required": true
+  },
+  "nono-0.82.0": {
+    "crate_source_revision": "f1e0a7ac2cf44709a2982c07b5ca1273e0d5a9ba",
+    "license_revision": "f1e0a7ac2cf44709a2982c07b5ca1273e0d5a9ba",
+    "files": [
+      {
+        "path": "licenses/upstream/nolabs-ai--nono--f1e0a7ac2cf4/LICENSE",
+        "url": "https://raw.githubusercontent.com/nolabs-ai/nono/f1e0a7ac2cf44709a2982c07b5ca1273e0d5a9ba/LICENSE",
+        "sha256": "7310e9389f298b89bb2f90ac4b6081ed5b6a1c4a7b8547df5d52966a57cb0929"
+      }
+    ],
+    "owner_review_required": true
+  },
+  "sigstore-bundle-0.15.1": {
+    "crate_source_revision": "fc308a2f0bcef92f10c199c6d75fa72441b329f7",
+    "license_revision": "fc308a2f0bcef92f10c199c6d75fa72441b329f7",
+    "files": [
+      {
+        "path": "licenses/upstream/sigstore--sigstore-rust--fc308a2f0bce/LICENSE",
+        "url": "https://raw.githubusercontent.com/sigstore/sigstore-rust/fc308a2f0bcef92f10c199c6d75fa72441b329f7/LICENSE",
+        "sha256": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4"
+      }
+    ],
+    "owner_review_required": true
+  },
+  "sigstore-crypto-0.15.1": {
+    "crate_source_revision": "fc308a2f0bcef92f10c199c6d75fa72441b329f7",
+    "license_revision": "fc308a2f0bcef92f10c199c6d75fa72441b329f7",
+    "files": [
+      {
+        "path": "licenses/upstream/sigstore--sigstore-rust--fc308a2f0bce/LICENSE",
+        "url": "https://raw.githubusercontent.com/sigstore/sigstore-rust/fc308a2f0bcef92f10c199c6d75fa72441b329f7/LICENSE",
+        "sha256": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4"
+      }
+    ],
+    "owner_review_required": true
+  },
+  "sigstore-merkle-0.15.1": {
+    "crate_source_revision": "fc308a2f0bcef92f10c199c6d75fa72441b329f7",
+    "license_revision": "fc308a2f0bcef92f10c199c6d75fa72441b329f7",
+    "files": [
+      {
+        "path": "licenses/upstream/sigstore--sigstore-rust--fc308a2f0bce/LICENSE",
+        "url": "https://raw.githubusercontent.com/sigstore/sigstore-rust/fc308a2f0bcef92f10c199c6d75fa72441b329f7/LICENSE",
+        "sha256": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4"
+      }
+    ],
+    "owner_review_required": true
+  },
+  "sigstore-rekor-0.15.1": {
+    "crate_source_revision": "fc308a2f0bcef92f10c199c6d75fa72441b329f7",
+    "license_revision": "fc308a2f0bcef92f10c199c6d75fa72441b329f7",
+    "files": [
+      {
+        "path": "licenses/upstream/sigstore--sigstore-rust--fc308a2f0bce/LICENSE",
+        "url": "https://raw.githubusercontent.com/sigstore/sigstore-rust/fc308a2f0bcef92f10c199c6d75fa72441b329f7/LICENSE",
+        "sha256": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4"
+      }
+    ],
+    "owner_review_required": true
+  },
+  "sigstore-trust-root-0.15.1": {
+    "crate_source_revision": "fc308a2f0bcef92f10c199c6d75fa72441b329f7",
+    "license_revision": "fc308a2f0bcef92f10c199c6d75fa72441b329f7",
+    "files": [
+      {
+        "path": "licenses/upstream/sigstore--sigstore-rust--fc308a2f0bce/LICENSE",
+        "url": "https://raw.githubusercontent.com/sigstore/sigstore-rust/fc308a2f0bcef92f10c199c6d75fa72441b329f7/LICENSE",
+        "sha256": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4"
+      }
+    ],
+    "owner_review_required": true
+  },
+  "sigstore-tsa-0.15.1": {
+    "crate_source_revision": "fc308a2f0bcef92f10c199c6d75fa72441b329f7",
+    "license_revision": "fc308a2f0bcef92f10c199c6d75fa72441b329f7",
+    "files": [
+      {
+        "path": "licenses/upstream/sigstore--sigstore-rust--fc308a2f0bce/LICENSE",
+        "url": "https://raw.githubusercontent.com/sigstore/sigstore-rust/fc308a2f0bcef92f10c199c6d75fa72441b329f7/LICENSE",
+        "sha256": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4"
+      }
+    ],
+    "owner_review_required": true
+  },
+  "sigstore-types-0.15.1": {
+    "crate_source_revision": "fc308a2f0bcef92f10c199c6d75fa72441b329f7",
+    "license_revision": "fc308a2f0bcef92f10c199c6d75fa72441b329f7",
+    "files": [
+      {
+        "path": "licenses/upstream/sigstore--sigstore-rust--fc308a2f0bce/LICENSE",
+        "url": "https://raw.githubusercontent.com/sigstore/sigstore-rust/fc308a2f0bcef92f10c199c6d75fa72441b329f7/LICENSE",
+        "sha256": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4"
+      }
+    ],
+    "owner_review_required": true
+  },
+  "sigstore-verify-0.15.1": {
+    "crate_source_revision": "fc308a2f0bcef92f10c199c6d75fa72441b329f7",
+    "license_revision": "fc308a2f0bcef92f10c199c6d75fa72441b329f7",
+    "files": [
+      {
+        "path": "licenses/upstream/sigstore--sigstore-rust--fc308a2f0bce/LICENSE",
+        "url": "https://raw.githubusercontent.com/sigstore/sigstore-rust/fc308a2f0bcef92f10c199c6d75fa72441b329f7/LICENSE",
+        "sha256": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4"
+      }
+    ],
+    "owner_review_required": true
+  },
+  "typify-0.8.0": {
+    "crate_source_revision": "03e51a2785d6f4dc1bbc1b949f9eb99fda5e91a1",
+    "license_revision": "03e51a2785d6f4dc1bbc1b949f9eb99fda5e91a1",
+    "files": [
+      {
+        "path": "licenses/upstream/oxidecomputer--typify--03e51a2785d6/LICENSE",
+        "url": "https://raw.githubusercontent.com/oxidecomputer/typify/03e51a2785d6f4dc1bbc1b949f9eb99fda5e91a1/LICENSE",
+        "sha256": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4"
+      }
+    ],
+    "owner_review_required": true
+  },
+  "typify-impl-0.8.0": {
+    "crate_source_revision": "03e51a2785d6f4dc1bbc1b949f9eb99fda5e91a1",
+    "license_revision": "03e51a2785d6f4dc1bbc1b949f9eb99fda5e91a1",
+    "files": [
+      {
+        "path": "licenses/upstream/oxidecomputer--typify--03e51a2785d6/LICENSE",
+        "url": "https://raw.githubusercontent.com/oxidecomputer/typify/03e51a2785d6f4dc1bbc1b949f9eb99fda5e91a1/LICENSE",
+        "sha256": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4"
+      }
+    ],
+    "owner_review_required": true
+  },
+  "typify-macro-0.8.0": {
+    "crate_source_revision": "03e51a2785d6f4dc1bbc1b949f9eb99fda5e91a1",
+    "license_revision": "03e51a2785d6f4dc1bbc1b949f9eb99fda5e91a1",
+    "files": [
+      {
+        "path": "licenses/upstream/oxidecomputer--typify--03e51a2785d6/LICENSE",
+        "url": "https://raw.githubusercontent.com/oxidecomputer/typify/03e51a2785d6f4dc1bbc1b949f9eb99fda5e91a1/LICENSE",
+        "sha256": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4"
+      }
+    ],
+    "owner_review_required": true
+  },
+  "cms-0.2.3": {
+    "crate_source_revision": "5821a21553509dbd03eae593b0a1fad4e2083d4e",
+    "license_revision": null,
+    "selection": "Apache-2.0 alternative of declared Apache-2.0 OR MIT; cms package and its source directory omit license texts",
+    "files": [
+      {
+        "path": "licenses/upstream/Apache-2.0.txt",
+        "url": "https://www.apache.org/licenses/LICENSE-2.0.txt",
+        "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+      }
+    ],
+    "owner_review_required": true
   }
 }

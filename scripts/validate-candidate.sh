@@ -21,6 +21,8 @@ run_checks() {
   fi
 }
 run_checks cargo test --locked --workspace --exclude sugarbun-python
+# Exercise native OS boundaries on both Linux and macOS, not only JS API grants.
+SUGARBUN_CONFINEMENT=strict cargo run --locked -p sugarbun --example native_confinement
 
 VENV="${VENV:-$(mktemp -d)/venv}"
 python3 -m venv "$VENV"

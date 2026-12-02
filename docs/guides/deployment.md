@@ -8,8 +8,11 @@ kernel permits strict confinement.
 Linux strict mode requires namespace, seccomp and Landlock support. Use a
 kernel/container policy that permits those mechanisms. Compatibility mode is
 an explicit reduction in isolation; it must not be selected silently by a
-service launcher. macOS has a process boundary and watchdog, not the Linux
-kernel policy. Android is for trusted in-process embedding.
+service launcher. macOS strict requires Nono's Seatbelt profile, alongside its
+process boundary and watchdog. Confirm `info` reports `mode: "strict"`,
+`available: true` and `seatbelt: true`; its Linux-only protection fields remain
+false. A pre-existing sandbox can prevent Seatbelt installation, which fails
+before guest execution. Android is for trusted in-process embedding.
 
 ## Linux user-namespace policy
 

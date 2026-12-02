@@ -1,4 +1,4 @@
-//! The default strict policy must be positively exercised, never silently skipped.
+//! Linux/macOS strict policies must be positively exercised, never silently skipped.
 //! These tests deliberately use the watchdog memory mode, so they can run in a
 //! disposable container without a delegated cgroup. Cgroup tests are separate.
 #![cfg(any(target_os = "linux", target_os = "macos"))]
