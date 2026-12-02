@@ -5,11 +5,40 @@ at build time; use its printed version with `sugarbun --version` and `info` when
 reporting problems. Main may have unreleased behavior even while its manifest
 still contains the previous prerelease version.
 
-## Unreleased
+## 0.1.0-rc.2 — unreleased candidate
 
-- Version-matched offline command/topic guides, API references and documentation checks.
-- Stateful Python workers and default-export warm bundles are present after RC1; use one trusted session per stateful worker.
-- Linux kernel confinement and distribution fixes are being integrated for the next release; consult the exact candidate's security and installation pages.
+This version identifies the open-source readiness candidate. It has not been
+tagged or published by this change; consult the release inventory for available
+artifacts. RC1 remains unchanged.
+
+- `sugarbun help` now provides version-matched offline command and topic guides.
+  The rewritten quickstart, API references and packaged docs have executable
+  examples and link checks.
+- Linux workers default to strict seccomp, network-namespace and Landlock
+  confinement. A host without the required features fails before guest execution.
+  Follow the [Linux setup guide](docs/guides/deployment.md); `compat` is an explicit
+  opt-out, not equivalent protection. macOS and Android do not gain these layers.
+- Source and artifact preparation still run in the calling process before the
+  worker starts, outside worker limits; bound untrusted submissions yourself.
+  See [deployment](docs/guides/deployment.md#preparation).
+- DNS cancellation no longer waits indefinitely for the system resolver. File
+  reads are brokered, bounded regular-file operations. Redirects remove
+  authorization and cookies when the origin, including its port, changes.
+- Host callbacks are unchanged: Python runs them inline while the call's
+  timeout keeps counting, and late replies are discarded. Trusted host effects
+  cannot be rolled back. See the [callback contract](docs/guides/host-calls.md).
+- Stateful Python workers and default-export warm bundles are available after
+  RC1. Keep one trusted session per worker and respawn across trust boundaries.
+- Source Python installs now build the bundled CLI; wheels provide `sugarbun`
+  and `python -m sugarbun`. Linux wheels honestly use `linux_*` tags and require
+  distro JavaScriptCore. Native macOS wheels use the system framework. Install
+  artifacts built for the target platform and keep the binding and CLI together.
+- Release artifacts carry offline documentation, dependency notices and target
+  inventories. Public Android binary promotion is blocked pending the recorded
+  engine provenance and maintenance requirements.
+- Four dependency advisories are fixed. Recurring advisory scans, bounded fuzz
+  campaigns, native sanitizer tests, platform checks and exact-candidate artifact
+  gates now support release review. These checks are not a security certification.
 
 ## 0.1.0-rc.1 — 2026-11-25
 
@@ -26,7 +55,7 @@ between prereleases; no silent compatibility or backport promise is made.
 Release notes must identify behavior changes and migration steps. Deploy the
 CLI and binding from the same release, and verify both versions after install.
 
-- Rust/Cargo and Git tags use `0.1.0-rc.1` / `v0.1.0-rc.1`; Python metadata and filenames normalize this to `0.1.0rc1`.
+- Rust/Cargo and the candidate Git tag use `0.1.0-rc.2` / `v0.1.0-rc.2`; Python metadata and filenames normalize this to `0.1.0rc2`. The tag is created only during an approved release.
 - C callers compare the generated header's `SUGARBUN_ABI_VERSION` (currently 5) to `sugarbun_abi_version()` and rebuild on mismatch.
 - Artifact format 1 rejects unknown formats, but recorded producer version and engine target are not compatibility enforcement. Retest stored artifacts on each target engine.
 - The serve JSON-lines protocol is internal and version-coupled. Upgrade clients with the CLI.
