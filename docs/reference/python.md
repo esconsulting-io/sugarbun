@@ -243,7 +243,10 @@ def call(self, export: Optional[str], args: Optional[dict]=None, *, allow_net: O
 Call one export with named ``args``, or with ``export=None`` the
 default export of a bundle loaded with ``toolkit=False``, which gets
 ``args`` as its one argument. ``host_call(name, payload)`` answers the
-guest's host calls; it runs while the call's timeout keeps counting.
+guest's host calls on a bounded background scheduler (eight jobs across
+all workers, no queue). Timeout discards late replies but cannot stop
+arbitrary synchronous host code or undo effects. Callbacks must be
+thread-safe; authorize every operation and make retries idempotent.
 
 ### Worker.kill
 

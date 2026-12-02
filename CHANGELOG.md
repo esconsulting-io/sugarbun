@@ -24,9 +24,11 @@ artifacts. RC1 remains unchanged.
 - DNS cancellation no longer waits indefinitely for the system resolver. File
   reads are brokered, bounded regular-file operations. Redirects remove
   authorization and cookies when the origin, including its port, changes.
-- Host callbacks are unchanged: Python runs them inline while the call's
-  timeout keeps counting, and late replies are discarded. Trusted host effects
-  cannot be rolled back. See the [callback contract](docs/guides/host-calls.md).
+- Owned Rust and Python host callbacks have bounded admission and discard late
+  replies. Python synchronous callbacks run on background threads and must be
+  thread-safe. Trusted host effects cannot be rolled back or forcibly preempted;
+  borrowed Rust/C dispatch remains cooperative. See the
+  [callback contract](docs/guides/host-calls.md).
 - Stateful Python workers and default-export warm bundles are available after
   RC1. Keep one trusted session per worker and respawn across trust boundaries.
 - Source Python installs now build the bundled CLI; wheels provide `sugarbun`
