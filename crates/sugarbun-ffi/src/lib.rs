@@ -802,9 +802,12 @@ pub struct sugarbun_host_reply {
 /// The embedder's side of `sugarbun.hostCall(name, payload)` in the guest.
 /// Called on the thread inside `sugarbun_worker_call` with the call's
 /// `user` pointer; `name` and `payload_json` are valid only during the
-/// callback. It must not block for long: answer with
-/// `sugarbun_host_reply_send`, now or later. The call's timeout keeps
-/// running while the host works.
+/// callback. This is a synchronous dispatch hook: it MUST return promptly.
+/// The supervisor cannot enforce its timeout while this borrowed callback
+/// blocks. Copy inputs and enqueue owned work on a bounded application
+/// executor, then answer with `sugarbun_host_reply_send` later. The application
+/// owns the context lifetime; the library never detaches this callback or
+/// its `user` pointer. Late replies are discarded; host effects are not undone.
 pub type sugarbun_host_fn = Option<
     unsafe extern "C" fn(
         user: *mut std::ffi::c_void,
