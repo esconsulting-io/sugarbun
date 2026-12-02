@@ -79,11 +79,15 @@ fn main() {
             std::ptr::null::<u8>(),
             0,
         ));
+        // A permitted exec must fail the overall probe, not replace it with
+        // a successful process before the remaining assertions run.
+        let argv = [c"/bin/false".as_ptr(), std::ptr::null()];
+        let envp: [*const libc::c_char; 1] = [std::ptr::null()];
         denied(libc::syscall(
             libc::SYS_execve,
-            c"/bin/true".as_ptr(),
-            std::ptr::null::<u8>(),
-            std::ptr::null::<u8>(),
+            c"/bin/false".as_ptr(),
+            argv.as_ptr(),
+            envp.as_ptr(),
         ));
         denied(libc::syscall(libc::SYS_clone, libc::SIGCHLD, 0, 0, 0, 0));
         denied(libc::syscall(libc::SYS_unshare, libc::CLONE_NEWNET));
@@ -102,9 +106,9 @@ fn main() {
         denied(libc::syscall(
             libc::SYS_execveat,
             -1,
-            c"/bin/true".as_ptr(),
-            0,
-            0,
+            c"/bin/false".as_ptr(),
+            argv.as_ptr(),
+            envp.as_ptr(),
             0,
         ));
         denied(libc::syscall(libc::SYS_kill, parent, 0));
@@ -351,9 +355,9 @@ fn main() {
             libc::waitpid(child, std::ptr::null_mut(), 0);
         }
         denied(child);
-        let argv = [c"/usr/bin/true".as_ptr(), std::ptr::null()];
+        let argv = [c"/usr/bin/false".as_ptr(), std::ptr::null()];
         denied(libc::execve(
-            c"/usr/bin/true".as_ptr(),
+            c"/usr/bin/false".as_ptr(),
             argv.as_ptr(),
             [std::ptr::null()].as_ptr(),
         ));
