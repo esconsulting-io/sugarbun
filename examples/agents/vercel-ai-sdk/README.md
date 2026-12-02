@@ -11,7 +11,7 @@ The default model is `openai/gpt-4o-mini`.
 
 ## Setup
 
-You need Node.js (for `npm`), a Rust toolchain, and the sugarbun CLI. On Linux you also need `libjavascriptcoregtk-6.0` and a delegated cgroup; [CONTRIBUTING.md](../../../CONTRIBUTING.md) covers both.
+You need Node.js (for `npm`), a Rust toolchain, and the sugarbun CLI. On Linux you also need `libjavascriptcoregtk-6.0` and optionally a delegated cgroup for stronger resource caps; [CONTRIBUTING.md](../../../CONTRIBUTING.md) covers both.
 
 ```bash
 # from the repository root

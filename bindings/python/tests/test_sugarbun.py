@@ -116,22 +116,39 @@ def test_no_cgroup_falls_back_to_the_watchdog(tool, monkeypatch):
         assert w.memory_limit == "watchdog"
 
 
-def test_gil_is_released_during_run(tool):
-    p = tool("t.js", "export default () => { const t = Date.now(); while (Date.now() - t < 400) {} return 1; }")
-    ticks = []
-    stop = threading.Event()
+def test_gil_is_released_during_run(tool, https_server):
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    import ssl
 
-    def tick():
-        while not stop.is_set():
-            ticks.append(1)
-            time.sleep(0.01)
+    _, ca = https_server
+    tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    tls.load_cert_chain(ca.with_name("leaf.pem"), ca.with_name("leaf.key"))
 
-    th = threading.Thread(target=tick)
-    th.start()
-    assert sugarbun.run(p).value == 1
-    stop.set()
-    th.join()
-    assert len(ticks) > 10, "another Python thread should run while the tool runs"
+    # The guest cannot finish until another Python thread handles its request.
+    # This proves progress during the native wait without assuming a tick rate
+    # from the runner's scheduler (or counting work before/after the call).
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200)
+            self.send_header("Content-Length", "1")
+            self.end_headers()
+            self.wfile.write(b"1")
+
+        def log_message(self, *args):
+            pass
+
+    with HTTPServer(("127.0.0.1", 0), Handler) as server:
+        server.socket = tls.wrap_socket(server.socket, server_side=True)
+        server.timeout = 20
+        host = f"localhost:{server.server_port}"
+        p = tool("t.js", f"export default async () => Number(await (await fetch('https://{host}/')).text());")
+        th = threading.Thread(target=server.handle_request, daemon=True)
+        th.start()
+        try:
+            assert sugarbun.run(p, allow_net=[host], allow_private_net=True, ca_certs=[ca], timeout_s=10).value == 1
+        finally:
+            th.join(timeout=21)
+        assert not th.is_alive(), "the Python request handler did not finish"
 
 
 def test_keyboard_interrupt_kills_the_run(tool, tmp_path):
@@ -159,7 +176,8 @@ def _workers():
     # Match this installation only: other contributors/tests may use a different
     # sugarbun binary on the same machine. ps works on Linux and macOS.
     executable = os.path.realpath(sugarbun._cli(None))
-    out = subprocess.run(["ps", "-axo", "pid=,command="], capture_output=True,
+    # Installed wheel paths can exceed the default Linux ps display width.
+    out = subprocess.run(["ps", "-ww", "-axo", "pid=,command="], capture_output=True,
                          text=True, check=True).stdout
     workers = set()
     for line in out.splitlines():
@@ -273,15 +291,28 @@ def test_cancelling_the_task_kills_the_worker():
 
     async def main():
         task = asyncio.ensure_future(actx.eval("for (;;) {}"))
-        await asyncio.sleep(1.0)
-        assert _workers() - before, "the worker should be running"
-        task.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await task
+        try:
+            deadline = time.monotonic() + 10
+            while not (_workers() - before):
+                if task.done():
+                    task.result()  # Surface a startup error instead of hiding it.
+                    pytest.fail("the infinite guest exited before cancellation")
+                assert time.monotonic() < deadline, "the worker never became observable"
+                await asyncio.sleep(0.05)
+            # Measure cancellation after observed startup, not after an assumed
+            # one-second startup delay on a shared hosted runner.
+            t = time.monotonic()
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            assert time.monotonic() - t < 5
+        finally:
+            if not task.done():
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
 
-    t = time.monotonic()
     asyncio.run(main())
-    assert time.monotonic() - t < 5
     time.sleep(0.2)
     assert not (_workers() - before), "the worker survived cancellation"
 

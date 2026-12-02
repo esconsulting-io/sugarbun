@@ -1,17 +1,15 @@
 #!/usr/bin/env bash
-# Build the Python wheel with the sugarbun CLI inside it, so sugarbun.run()
-# does not depend on PATH. The wheel does not vendor libjavascriptcoregtk;
-# on Linux the distro package is a runtime dependency.
-#
-#   scripts/build-wheel.sh [extra maturin args]
+# Native wheel, bundled CLI, full notices and target-specific SBOM.
 set -euo pipefail
-cd "$(dirname "$0")/.."
-
-BIN_DIR="$PWD/bindings/python/python/sugarbun/_bin"
-cargo build --release -p sugarbun-cli
-mkdir -p "$BIN_DIR"
-cp target/release/sugarbun "$BIN_DIR/sugarbun"
-trap 'rm -rf "$BIN_DIR"' EXIT
-
-cd bindings/python
-maturin build --release "$@"
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}"
+# Keep the old --out/--compatibility interface for the release workflow.
+OUT="$ROOT/dist"
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --out|-o) OUT="$2"; shift 2 ;;
+    --compatibility) [[ "$2" == linux ]] || { echo 'External JSC wheels support only --compatibility linux' >&2; exit 2; }; shift 2 ;;
+    *) echo "Unsupported wheel option: $1 (maturin arguments are fixed by the backend; use --out/-o and --compatibility linux)" >&2; exit 2 ;;
+  esac
+done
+python3 -m build --wheel --outdir "$OUT" "$ROOT/bindings/python"

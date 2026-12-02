@@ -15,7 +15,7 @@ npm ci --ignore-scripts
 
 ## Run
 
-Pass the URL in `--args` and grant its host with `--allow-net`. A page that redirects to another host needs that host too. Commands run from the repository root, with a built `sugarbun` on `PATH`; on Linux a run also needs a delegated cgroup (see [CONTRIBUTING.md](../../CONTRIBUTING.md)).
+Pass the URL in `--args` and grant its host with `--allow-net`. A page that redirects to another host needs that host too. Commands run from the repository root, with a built `sugarbun` on `PATH`; on Linux a run can use a delegated cgroup for kernel resource caps (see [CONTRIBUTING.md](../../CONTRIBUTING.md)).
 
 ```bash
 sugarbun run examples/page-to-markdown/page-to-markdown.ts --allow-net=en.wikipedia.org \
@@ -32,7 +32,7 @@ Pipe it through `jq -r .` for plain Markdown.
 
 | Argument | Default | Meaning |
 | --- | --- | --- |
-| `url` | required | The page to fetch, http or https |
+| `url` | required | The page to fetch, https |
 | `userAgent` | `Mozilla/5.0 (compatible; sugarbun-page-to-markdown/0.1; +https://github.com/esconsulting-io/sugarbun)` | The `User-Agent` header for the request. Some sites refuse unknown agents. |
 
 ```bash

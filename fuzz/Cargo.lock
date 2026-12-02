@@ -3272,7 +3272,7 @@ dependencies = [
 
 [[package]]
 name = "sugarbun"
-version = "0.1.0-rc.1"
+version = "0.1.0-rc.2"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -3316,7 +3316,7 @@ dependencies = [
 
 [[package]]
 name = "sugarbun-sys"
-version = "0.1.0-rc.1"
+version = "0.1.0-rc.2"
 dependencies = [
  "pkg-config",
 ]

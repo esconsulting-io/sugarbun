@@ -21,10 +21,12 @@ trap 'rm -rf "$STAGE"' EXIT
 mkdir -p "$STAGE/$NAME" "$OUT"
 cp "$BIN" "$STAGE/$NAME/sugarbun"
 chmod 755 "$STAGE/$NAME/sugarbun"
-cp "$ROOT/LICENSE" "$ROOT/README.md" "$STAGE/$NAME/"
+python3 "$ROOT/scripts/distribution.py" "$STAGE/$NAME" --target "$TARGET" --package sugarbun-cli --binary "$STAGE/$NAME/sugarbun"
+cp -R "$STAGE/$NAME/_docs/." "$STAGE/$NAME/"
+rm -rf "$STAGE/$NAME/_docs"
 
 OUT="$(cd "$OUT" && pwd)"
-tar -C "$STAGE" -czf "$OUT/$NAME.tar.gz" "$NAME"
+COPYFILE_DISABLE=1 tar -C "$STAGE" -czf "$OUT/$NAME.tar.gz" "$NAME"
 if command -v sha256sum >/dev/null; then
   (cd "$OUT" && sha256sum "$NAME.tar.gz" > "$NAME.tar.gz.sha256")
 else
