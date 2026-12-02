@@ -506,6 +506,13 @@ mod macos {
             unsafe {
                 libc::close(fd);
             }
+            // A close error (including EINTR) must never leave usable inherited
+            // authority. The directory iterator's own fd is already closed.
+            if unsafe { libc::fcntl(fd, libc::F_GETFD) } >= 0
+                || std::io::Error::last_os_error().raw_os_error() != Some(libc::EBADF)
+            {
+                return Err(format!("inherited descriptor {fd} did not close"));
+            }
         }
         let mut caps = nono::CapabilitySet::new()
             .block_network()
