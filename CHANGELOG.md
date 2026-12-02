@@ -9,7 +9,8 @@ still contains the previous prerelease version.
 
 This version identifies the open-source readiness candidate. It has not been
 tagged or published by this change; consult the release inventory for available
-artifacts. RC1 remains unchanged.
+artifacts. RC1's tag and bytes are preserved, but its release is now a draft
+and is withdrawn from distribution ahead of the public launch.
 
 - `sugarbun help` now provides version-matched offline command and topic guides.
   The rewritten quickstart, API references and packaged docs have executable
@@ -51,9 +52,11 @@ artifacts. RC1 remains unchanged.
 
 ## 0.1.0-rc.1 — 2026-11-25
 
-The initial GitHub prerelease contains CLI, Python and Android artifacts. Its
-source and assets are recorded on the
-[release page](https://github.com/esconsulting-io/sugarbun/releases/tag/v0.1.0-rc.1).
+The initial GitHub prerelease contained CLI, Python and Android artifacts.
+Its release was returned to draft on 2 December 2026: the original tag and
+assets are preserved for maintainers, but are no longer offered for download.
+Android engine provenance and redistribution remain unresolved, and the RC1
+Linux wheel tags do not reflect the external JavaScriptCore dependency.
 It does not include later stateful Python APIs or bundled help. Do not use main's
 installation/platform claims as evidence about those original artifacts.
 

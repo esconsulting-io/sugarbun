@@ -3,7 +3,9 @@
 This page describes this source revision, not a promise that every package is
 published. The [GitHub release list](https://github.com/esconsulting-io/sugarbun/releases)
 is the inventory of available archives. Do not infer PyPI availability from a
-GitHub release. The original RC1 predates bundled help and stateful Python APIs.
+GitHub release. The original RC1 predates bundled help and stateful Python APIs
+and has been withdrawn from distribution; its tag and assets are preserved for
+maintainers.
 
 ## Platform and distribution matrix
 
