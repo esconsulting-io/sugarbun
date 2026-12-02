@@ -1,0 +1,909 @@
+{
+  "ast_node-7.0.0": {
+    "crate_source_revision": "9170cd59ebf735925c00cf0fbe615d1feb181431",
+    "license_revision": "3385364c51c1364f55042a267f3278951ff1fa8c",
+    "files": [
+      {
+        "path": "licenses/upstream/swc-project--swc--9170cd59ebf7/LICENSE",
+        "url": "https://raw.githubusercontent.com/swc-project/swc/3385364c51c1364f55042a267f3278951ff1fa8c/LICENSE",
+        "sha256": "d96eba1f1881334d50ffc144276dfa98e147a415e7c591ecdfcb81680361dc91"
+      }
+    ],
+    "owner_review_required": true
+  },
+  "swc_common-26.0.0": {
+    "crate_source_revision": "9170cd59ebf735925c00cf0fbe615d1feb181431",
+    "license_revision": "3385364c51c1364f55042a267f3278951ff1fa8c",
+    "files": [
+      {
+        "path": "licenses/upstream/swc-project--swc--9170cd59ebf7/LICENSE",
+        "url": "https://raw.githubusercontent.com/swc-project/swc/3385364c51c1364f55042a267f3278951ff1fa8c/LICENSE",
+        "sha256": "d96eba1f1881334d50ffc144276dfa98e147a415e7c591ecdfcb81680361dc91"
+      }
+    ],
+    "owner_review_required": true
+  },
+  "swc_ecma_visit-29.0.0": {
+    "crate_source_revision": "9170cd59ebf735925c00cf0fbe615d1feb181431",
+    "license_revision": "3385364c51c1364f55042a267f3278951ff1fa8c",
+    "files": [
+      {
+        "path": "licenses/upstream/swc-project--swc--9170cd59ebf7/LICENSE",
+        "url": "https://raw.githubusercontent.com/swc-project/swc/3385364c51c1364f55042a267f3278951ff1fa8c/LICENSE",
+        "sha256": "d96eba1f1881334d50ffc144276dfa98e147a415e7c591ecdfcb81680361dc91"
+      }
+    ],
+    "owner_review_required": true
+  },
+  "async-scoped-0.9.0": {
+    "crate_source_revision": "15fa11deb2a5d26fbd00d6cf26e97f73763ce2ba",
+    "license_revision": null,
+    "selection": "Apache-2.0 alternative of declared Apache-2.0 OR MIT; upstream distributes no license file",
+    "files": [
+      {
+        "path": "licenses/upstream/Apache-2.0.txt",
+        "url": "https://www.apache.org/licenses/LICENSE-2.0.txt",
+        "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+      }
+    ],
+    "owner_review_required": true
+  },
+  "base-encode-0.3.1": {
+    "crate_source_revision": "41bdeb57488beec4ed63180e848ce1e99fba227d",
+    "license_revision": "f39502f00592de42d3ebd504dd648ebdf24f3fa8",
+    "files": [
+      {
+        "path": "licenses/upstream/janispritzkau--rust-base-encode--41bdeb57488b/LICENSE",
+        "url": "https://raw.githubusercontent.com/janispritzkau/rust-base-encode/f39502f00592de42d3ebd504dd648ebdf24f3fa8/LICENSE",
+        "sha256": "77244d72878245d467fafaf19b7d654687012f40b953ec237686288a3ad89ee6"
+      }
+    ],
+    "owner_review_required": true
+  },
+  "base64-simd-0.8.0": {
+    "crate_source_revision": "d74c030d9dc4f3cae02146d1f497ff62726ef09a",
+    "license_revision": "d74c030d9dc4f3cae02146d1f497ff62726ef09a",
+    "files": [
+      {
+        "path": "licenses/upstream/Nugine--simd--d74c030d9dc4/LICENSE",
+        "url": "https://raw.githubusercontent.com/Nugine/simd/d74c030d9dc4f3cae02146d1f497ff62726ef09a/LICENSE",
+        "sha256": "71674605ec4c087fe9eb534e3e4f9e26eb2e4aabcd76a29fd156c6a844d44b3d"
+      }
+    ],
+    "owner_review_required": false
+  },
+  "vsimd-0.8.0": {
+    "crate_source_revision": "d74c030d9dc4f3cae02146d1f497ff62726ef09a",
+    "license_revision": "d74c030d9dc4f3cae02146d1f497ff62726ef09a",
+    "files": [
+      {
+        "path": "licenses/upstream/Nugine--simd--d74c030d9dc4/LICENSE",
+        "url": "https://raw.githubusercontent.com/Nugine/simd/d74c030d9dc4f3cae02146d1f497ff62726ef09a/LICENSE",
+        "sha256": "71674605ec4c087fe9eb534e3e4f9e26eb2e4aabcd76a29fd156c6a844d44b3d"
+      }
+    ],
+    "owner_review_required": false
+  },
+  "better_scoped_tls-1.0.1": {
+    "crate_source_revision": "832d537695a07e539660096883fab52bb7f10ecf",
+    "license_revision": "3385364c51c1364f55042a267f3278951ff1fa8c",
+    "files": [
+      {
+        "path": "licenses/upstream/swc-project--swc--832d537695a0/LICENSE",
+        "url": "https://raw.githubusercontent.com/swc-project/swc/3385364c51c1364f55042a267f3278951ff1fa8c/LICENSE",
+        "sha256": "d96eba1f1881334d50ffc144276dfa98e147a415e7c591ecdfcb81680361dc91"
+      }
+    ],
+    "owner_review_required": true
+  },
+  "swc_eq_ignore_macros-1.0.1": {
+    "crate_source_revision": "832d537695a07e539660096883fab52bb7f10ecf",
+    "license_revision": "3385364c51c1364f55042a267f3278951ff1fa8c",
+    "files": [
+      {
+        "path": "licenses/upstream/swc-project--swc--832d537695a0/LICENSE",
+        "url": "https://raw.githubusercontent.com/swc-project/swc/3385364c51c1364f55042a267f3278951ff1fa8c/LICENSE",
+        "sha256": "d96eba1f1881334d50ffc144276dfa98e147a415e7c591ecdfcb81680361dc91"
+      }
+    ],
+    "owner_review_required": true
+  },
+  "swc_macros_common-1.0.1": {
+    "crate_source_revision": "832d537695a07e539660096883fab52bb7f10ecf",
+    "license_revision": "3385364c51c1364f55042a267f3278951ff1fa8c",
+    "files": [
+      {
+        "path": "licenses/upstream/swc-project--swc--832d537695a0/LICENSE",
+        "url": "https://raw.githubusercontent.com/swc-project/swc/3385364c51c1364f55042a267f3278951ff1fa8c/LICENSE",
+        "sha256": "d96eba1f1881334d50ffc144276dfa98e147a415e7c591ecdfcb81680361dc91"
+      }
+    ],
+    "owner_review_required": true
+  },
+  "bytes-str-0.2.9": {
+    "crate_source_revision": "19f6487518dbebbc198346bfb979313ef457199e",
+    "license_revision": "19f6487518dbebbc198346bfb979313ef457199e",
+    "files": [
+      {
+        "path": "licenses/upstream/dudykr--ddbase--19f6487518db/LICENSE",
+        "url": "https://raw.githubusercontent.com/dudykr/ddbase/19f6487518dbebbc198346bfb979313ef457199e/LICENSE",
+        "sha256": "58d1e17ffe5109a7ae296caafcadfdbe6a7d176f0bc4ab01e12a689b0499d8bd"
+      }
+    ],
+    "owner_review_required": false
+  },
+  "fast-glob-1.1.2": {
+    "crate_source_revision": "cd1157ebe949c07c2e08ccf7b96f753dfc08e7bd",
+    "license_revision": "cd1157ebe949c07c2e08ccf7b96f753dfc08e7bd",
+    "files": [
+      {
+        "path": "licenses/upstream/oxc-project--fast-glob--cd1157ebe949/LICENSE",
+        "url": "https://raw.githubusercontent.com/oxc-project/fast-glob/cd1157ebe949c07c2e08ccf7b96f753dfc08e7bd/LICENSE",
+        "sha256": "7fb47d7306f9a3ba25b44e7b9a94a300548a46709ed27753e28deac8e868b1cd"
+      }
+    ],
+    "owner_review_required": false
+  },
+  "from_variant-3.0.0": {
+    "crate_source_revision": "00ec64fe9a4da0973f14721d7b6dc1f13cd75413",
+    "license_revision": "3385364c51c1364f55042a267f3278951ff1fa8c",
+    "files": [
+      {
+        "path": "licenses/upstream/swc-project--swc--00ec64fe9a4d/LICENSE",
+        "url": "https://raw.githubusercontent.com/swc-project/swc/3385364c51c1364f55042a267f3278951ff1fa8c/LICENSE",
+        "sha256": "d96eba1f1881334d50ffc144276dfa98e147a415e7c591ecdfcb81680361dc91"
+      }
+    ],
+    "owner_review_required": true
+  },
+  "lazy-regex-proc_macros-3.6.2": {
+    "crate_source_revision": "3263b3380ef7ca68f134340a44da87b34311edb8",
+    "license_revision": "3263b3380ef7ca68f134340a44da87b34311edb8",
+    "files": [
+      {
+        "path": "licenses/upstream/Canop--lazy-regex--3263b3380ef7/LICENSE",
+        "url": "https://raw.githubusercontent.com/Canop/lazy-regex/3263b3380ef7ca68f134340a44da87b34311edb8/LICENSE",
+        "sha256": "89461664ce2aee7d80ea8fba7118fe7abd490d76ba435cf1d81d3128e060711f"
+      }
+    ],
+    "owner_review_required": false
+  },
+  "nodejs-built-in-modules-1.0.0": {
+    "crate_source_revision": "9117efa38fe088325e8a1036a8ddea7f3546c1ac",
+    "license_revision": "9117efa38fe088325e8a1036a8ddea7f3546c1ac",
+    "files": [
+      {
+        "path": "licenses/upstream/oxc-project--nodejs-built-in-modules--9117efa38fe0/LICENSE",
+        "url": "https://raw.githubusercontent.com/oxc-project/nodejs-built-in-modules/9117efa38fe088325e8a1036a8ddea7f3546c1ac/LICENSE",
+        "sha256": "20538257cfb1812d48164a7d11c0008a66b33c01b4debdfa0ec2a104fe00f028"
+      }
+    ],
+    "owner_review_required": false
+  },
+  "oxc-0.155.0": {
+    "crate_source_revision": "73e6b564737a29ecebf428d276421dcc492836df",
+    "license_revision": "73e6b564737a29ecebf428d276421dcc492836df",
+    "files": [
+      {
+        "path": "licenses/upstream/oxc-project--oxc--73e6b564737a/LICENSE",
+        "url": "https://raw.githubusercontent.com/oxc-project/oxc/73e6b564737a29ecebf428d276421dcc492836df/LICENSE",
+        "sha256": "95ced5ecf1133fbf41d409b5555c86c344f83f3b019926057ddbc07cfdcc27b3"
+      }
+    ],
+    "owner_review_required": false
+  },
+  "oxc_allocator-0.155.0": {
+    "crate_source_revision": "73e6b564737a29ecebf428d276421dcc492836df",
+    "license_revision": "73e6b564737a29ecebf428d276421dcc492836df",
+    "files": [
+      {
+        "path": "licenses/upstream/oxc-project--oxc--73e6b564737a/LICENSE",
+        "url": "https://raw.githubusercontent.com/oxc-project/oxc/73e6b564737a29ecebf428d276421dcc492836df/LICENSE",
+        "sha256": "95ced5ecf1133fbf41d409b5555c86c344f83f3b019926057ddbc07cfdcc27b3"
+      }
+    ],
+    "owner_review_required": false
+  },
+  "oxc_ast-0.155.0": {
+    "crate_source_revision": "73e6b564737a29ecebf428d276421dcc492836df",
+    "license_revision": "73e6b564737a29ecebf428d276421dcc492836df",
+    "files": [
+      {
+        "path": "licenses/upstream/oxc-project--oxc--73e6b564737a/LICENSE",
+        "url": "https://raw.githubusercontent.com/oxc-project/oxc/73e6b564737a29ecebf428d276421dcc492836df/LICENSE",
+        "sha256": "95ced5ecf1133fbf41d409b5555c86c344f83f3b019926057ddbc07cfdcc27b3"
+      }
+    ],
+    "owner_review_required": false
+  },
+  "oxc_ast_macros-0.155.0": {
+    "crate_source_revision": "73e6b564737a29ecebf428d276421dcc492836df",
+    "license_revision": "73e6b564737a29ecebf428d276421dcc492836df",
+    "files": [
+      {
+        "path": "licenses/upstream/oxc-project--oxc--73e6b564737a/LICENSE",
+        "url": "https://raw.githubusercontent.com/oxc-project/oxc/73e6b564737a29ecebf428d276421dcc492836df/LICENSE",
+        "sha256": "95ced5ecf1133fbf41d409b5555c86c344f83f3b019926057ddbc07cfdcc27b3"
+      }
+    ],
+    "owner_review_required": false
+  },
+  "oxc_ast_visit-0.155.0": {
+    "crate_source_revision": "73e6b564737a29ecebf428d276421dcc492836df",
+    "license_revision": "73e6b564737a29ecebf428d276421dcc492836df",
+    "files": [
+      {
+        "path": "licenses/upstream/oxc-project--oxc--73e6b564737a/LICENSE",
+        "url": "https://raw.githubusercontent.com/oxc-project/oxc/73e6b564737a29ecebf428d276421dcc492836df/LICENSE",
+        "sha256": "95ced5ecf1133fbf41d409b5555c86c344f83f3b019926057ddbc07cfdcc27b3"
+      }
+    ],
+    "owner_review_required": false
+  },
+  "oxc_codegen-0.155.0": {
+    "crate_source_revision": "73e6b564737a29ecebf428d276421dcc492836df",
+    "license_revision": "73e6b564737a29ecebf428d276421dcc492836df",
+    "files": [
+      {
+        "path": "licenses/upstream/oxc-project--oxc--73e6b564737a/LICENSE",
+        "url": "https://raw.githubusercontent.com/oxc-project/oxc/73e6b564737a29ecebf428d276421dcc492836df/LICENSE",
+        "sha256": "95ced5ecf1133fbf41d409b5555c86c344f83f3b019926057ddbc07cfdcc27b3"
+      }
+    ],
+    "owner_review_required": false
+  },
+  "oxc_compat-0.155.0": {
+    "crate_source_revision": "73e6b564737a29ecebf428d276421dcc492836df",
+    "license_revision": "73e6b564737a29ecebf428d276421dcc492836df",
+    "files": [
+      {
+        "path": "licenses/upstream/oxc-project--oxc--73e6b564737a/LICENSE",
+        "url": "https://raw.githubusercontent.com/oxc-project/oxc/73e6b564737a29ecebf428d276421dcc492836df/LICENSE",
+        "sha256": "95ced5ecf1133fbf41d409b5555c86c344f83f3b019926057ddbc07cfdcc27b3"
+      }
+    ],
+    "owner_review_required": false
+  },
+  "oxc_data_structures-0.155.0": {
+    "crate_source_revision": "73e6b564737a29ecebf428d276421dcc492836df",
+    "license_revision": "73e6b564737a29ecebf428d276421dcc492836df",
+    "files": [
+      {
+        "path": "licenses/upstream/oxc-project--oxc--73e6b564737a/LICENSE",
+        "url": "https://raw.githubusercontent.com/oxc-project/oxc/73e6b564737a29ecebf428d276421dcc492836df/LICENSE",
+        "sha256": "95ced5ecf1133fbf41d409b5555c86c344f83f3b019926057ddbc07cfdcc27b3"
+      }
+    ],
+    "owner_review_required": false
+  },
+  "oxc_diagnostics-0.155.0": {
+    "crate_source_revision": "73e6b564737a29ecebf428d276421dcc492836df",
+    "license_revision": "73e6b564737a29ecebf428d276421dcc492836df",
+    "files": [
+      {
+        "path": "licenses/upstream/oxc-project--oxc--73e6b564737a/LICENSE",
+        "url": "https://raw.githubusercontent.com/oxc-project/oxc/73e6b564737a29ecebf428d276421dcc492836df/LICENSE",
+        "sha256": "95ced5ecf1133fbf41d409b5555c86c344f83f3b019926057ddbc07cfdcc27b3"
+      }
+    ],
+    "owner_review_required": false
+  },
+  "oxc_ecmascript-0.155.0": {
+    "crate_source_revision": "73e6b564737a29ecebf428d276421dcc492836df",
+    "license_revision": "73e6b564737a29ecebf428d276421dcc492836df",
+    "files": [
+      {
+        "path": "licenses/upstream/oxc-project--oxc--73e6b564737a/LICENSE",
+        "url": "https://raw.githubusercontent.com/oxc-project/oxc/73e6b564737a29ecebf428d276421dcc492836df/LICENSE",
+        "sha256": "95ced5ecf1133fbf41d409b5555c86c344f83f3b019926057ddbc07cfdcc27b3"
+      }
+    ],
+    "owner_review_required": false
+  },
+  "oxc_estree-0.155.0": {
+    "crate_source_revision": "73e6b564737a29ecebf428d276421dcc492836df",
+    "license_revision": "73e6b564737a29ecebf428d276421dcc492836df",
+    "files": [
+      {
+        "path": "licenses/upstream/oxc-project--oxc--73e6b564737a/LICENSE",
+        "url": "https://raw.githubusercontent.com/oxc-project/oxc/73e6b564737a29ecebf428d276421dcc492836df/LICENSE",
+        "sha256": "95ced5ecf1133fbf41d409b5555c86c344f83f3b019926057ddbc07cfdcc27b3"
+      }
+    ],
+    "owner_review_required": false
+  },
+  "oxc_isolated_declarations-0.155.0": {
+    "crate_source_revision": "73e6b564737a29ecebf428d276421dcc492836df",
+    "license_revision": "73e6b564737a29ecebf428d276421dcc492836df",
+    "files": [
+      {
+        "path": "licenses/upstream/oxc-project--oxc--73e6b564737a/LICENSE",
+        "url": "https://raw.githubusercontent.com/oxc-project/oxc/73e6b564737a29ecebf428d276421dcc492836df/LICENSE",
+        "sha256": "95ced5ecf1133fbf41d409b5555c86c344f83f3b019926057ddbc07cfdcc27b3"
+      }
+    ],
+    "owner_review_required": false
+  },
+  "oxc_mangler-0.155.0": {
+    "crate_source_revision": "73e6b564737a29ecebf428d276421dcc492836df",
+    "license_revision": "73e6b564737a29ecebf428d276421dcc492836df",
+    "files": [
+      {
+        "path": "licenses/upstream/oxc-project--oxc--73e6b564737a/LICENSE",
+        "url": "https://raw.githubusercontent.com/oxc-project/oxc/73e6b564737a29ecebf428d276421dcc492836df/LICENSE",
+        "sha256": "95ced5ecf1133fbf41d409b5555c86c344f83f3b019926057ddbc07cfdcc27b3"
+      }
+    ],
+    "owner_review_required": false
+  },
+  "oxc_minifier-0.155.0": {
+    "crate_source_revision": "73e6b564737a29ecebf428d276421dcc492836df",
+    "license_revision": "73e6b564737a29ecebf428d276421dcc492836df",
+    "files": [
+      {
+        "path": "licenses/upstream/oxc-project--oxc--73e6b564737a/LICENSE",
+        "url": "https://raw.githubusercontent.com/oxc-project/oxc/73e6b564737a29ecebf428d276421dcc492836df/LICENSE",
+        "sha256": "95ced5ecf1133fbf41d409b5555c86c344f83f3b019926057ddbc07cfdcc27b3"
+      }
+    ],
+    "owner_review_required": false
+  },
+  "oxc_parser-0.155.0": {
+    "crate_source_revision": "73e6b564737a29ecebf428d276421dcc492836df",
+    "license_revision": "73e6b564737a29ecebf428d276421dcc492836df",
+    "files": [
+      {
+        "path": "licenses/upstream/oxc-project--oxc--73e6b564737a/LICENSE",
+        "url": "https://raw.githubusercontent.com/oxc-project/oxc/73e6b564737a29ecebf428d276421dcc492836df/LICENSE",
+        "sha256": "95ced5ecf1133fbf41d409b5555c86c344f83f3b019926057ddbc07cfdcc27b3"
+      }
+    ],
+    "owner_review_required": false
+  },
+  "oxc_regular_expression-0.155.0": {
+    "crate_source_revision": "73e6b564737a29ecebf428d276421dcc492836df",
+    "license_revision": "73e6b564737a29ecebf428d276421dcc492836df",
+    "files": [
+      {
+        "path": "licenses/upstream/oxc-project--oxc--73e6b564737a/LICENSE",
+        "url": "https://raw.githubusercontent.com/oxc-project/oxc/73e6b564737a29ecebf428d276421dcc492836df/LICENSE",
+        "sha256": "95ced5ecf1133fbf41d409b5555c86c344f83f3b019926057ddbc07cfdcc27b3"
+      }
+    ],
+    "owner_review_required": false
+  },
+  "oxc_semantic-0.155.0": {
+    "crate_source_revision": "73e6b564737a29ecebf428d276421dcc492836df",
+    "license_revision": "73e6b564737a29ecebf428d276421dcc492836df",
+    "files": [
+      {
+        "path": "licenses/upstream/oxc-project--oxc--73e6b564737a/LICENSE",
+        "url": "https://raw.githubusercontent.com/oxc-project/oxc/73e6b564737a29ecebf428d276421dcc492836df/LICENSE",
+        "sha256": "95ced5ecf1133fbf41d409b5555c86c344f83f3b019926057ddbc07cfdcc27b3"
+      }
+    ],
+    "owner_review_required": false
+  },
+  "oxc_span-0.155.0": {
+    "crate_source_revision": "73e6b564737a29ecebf428d276421dcc492836df",
+    "license_revision": "73e6b564737a29ecebf428d276421dcc492836df",
+    "files": [
+      {
+        "path": "licenses/upstream/oxc-project--oxc--73e6b564737a/LICENSE",
+        "url": "https://raw.githubusercontent.com/oxc-project/oxc/73e6b564737a29ecebf428d276421dcc492836df/LICENSE",
+        "sha256": "95ced5ecf1133fbf41d409b5555c86c344f83f3b019926057ddbc07cfdcc27b3"
+      }
+    ],
+    "owner_review_required": false
+  },
+  "oxc_str-0.155.0": {
+    "crate_source_revision": "73e6b564737a29ecebf428d276421dcc492836df",
+    "license_revision": "73e6b564737a29ecebf428d276421dcc492836df",
+    "files": [
+      {
+        "path": "licenses/upstream/oxc-project--oxc--73e6b564737a/LICENSE",
+        "url": "https://raw.githubusercontent.com/oxc-project/oxc/73e6b564737a29ecebf428d276421dcc492836df/LICENSE",
+        "sha256": "95ced5ecf1133fbf41d409b5555c86c344f83f3b019926057ddbc07cfdcc27b3"
+      }
+    ],
+    "owner_review_required": false
+  },
+  "oxc_syntax-0.155.0": {
+    "crate_source_revision": "73e6b564737a29ecebf428d276421dcc492836df",
+    "license_revision": "73e6b564737a29ecebf428d276421dcc492836df",
+    "files": [
+      {
+        "path": "licenses/upstream/oxc-project--oxc--73e6b564737a/LICENSE",
+        "url": "https://raw.githubusercontent.com/oxc-project/oxc/73e6b564737a29ecebf428d276421dcc492836df/LICENSE",
+        "sha256": "95ced5ecf1133fbf41d409b5555c86c344f83f3b019926057ddbc07cfdcc27b3"
+      }
+    ],
+    "owner_review_required": false
+  },
+  "oxc_transformer-0.155.0": {
+    "crate_source_revision": "73e6b564737a29ecebf428d276421dcc492836df",
+    "license_revision": "73e6b564737a29ecebf428d276421dcc492836df",
+    "files": [
+      {
+        "path": "licenses/upstream/oxc-project--oxc--73e6b564737a/LICENSE",
+        "url": "https://raw.githubusercontent.com/oxc-project/oxc/73e6b564737a29ecebf428d276421dcc492836df/LICENSE",
+        "sha256": "95ced5ecf1133fbf41d409b5555c86c344f83f3b019926057ddbc07cfdcc27b3"
+      }
+    ],
+    "owner_review_required": false
+  },
+  "oxc_transformer_plugins-0.155.0": {
+    "crate_source_revision": "73e6b564737a29ecebf428d276421dcc492836df",
+    "license_revision": "73e6b564737a29ecebf428d276421dcc492836df",
+    "files": [
+      {
+        "path": "licenses/upstream/oxc-project--oxc--73e6b564737a/LICENSE",
+        "url": "https://raw.githubusercontent.com/oxc-project/oxc/73e6b564737a29ecebf428d276421dcc492836df/LICENSE",
+        "sha256": "95ced5ecf1133fbf41d409b5555c86c344f83f3b019926057ddbc07cfdcc27b3"
+      }
+    ],
+    "owner_review_required": false
+  },
+  "oxc_traverse-0.155.0": {
+    "crate_source_revision": "73e6b564737a29ecebf428d276421dcc492836df",
+    "license_revision": "73e6b564737a29ecebf428d276421dcc492836df",
+    "files": [
+      {
+        "path": "licenses/upstream/oxc-project--oxc--73e6b564737a/LICENSE",
+        "url": "https://raw.githubusercontent.com/oxc-project/oxc/73e6b564737a29ecebf428d276421dcc492836df/LICENSE",
+        "sha256": "95ced5ecf1133fbf41d409b5555c86c344f83f3b019926057ddbc07cfdcc27b3"
+      }
+    ],
+    "owner_review_required": false
+  },
+  "oxc-browserslist-5.0.1": {
+    "crate_source_revision": "a9b49a18042671c91811dc1074e01b9c08331327",
+    "license_revision": "a9b49a18042671c91811dc1074e01b9c08331327",
+    "files": [
+      {
+        "path": "licenses/upstream/oxc-project--oxc-browserslist--a9b49a180426/LICENSE",
+        "url": "https://raw.githubusercontent.com/oxc-project/oxc-browserslist/a9b49a18042671c91811dc1074e01b9c08331327/LICENSE",
+        "sha256": "6fb8065469e053e7193bd6a82616740b2819725fbd12a027aa99534643247cca"
+      }
+    ],
+    "owner_review_required": false
+  },
+  "oxc_index-5.0.0": {
+    "crate_source_revision": "8e09fe324eb6df02f56e4eacdfac958930300380",
+    "license_revision": "8e09fe324eb6df02f56e4eacdfac958930300380",
+    "files": [
+      {
+        "path": "licenses/upstream/oxc-project--oxc-index-vec--8e09fe324eb6/LICENSE",
+        "url": "https://raw.githubusercontent.com/oxc-project/oxc-index-vec/8e09fe324eb6df02f56e4eacdfac958930300380/LICENSE",
+        "sha256": "95ced5ecf1133fbf41d409b5555c86c344f83f3b019926057ddbc07cfdcc27b3"
+      }
+    ],
+    "owner_review_required": false
+  },
+  "oxc_resolver-11.24.3": {
+    "crate_source_revision": "b6a6125c5556ca1ae0e48b479d203e8f06effd10",
+    "license_revision": "b6a6125c5556ca1ae0e48b479d203e8f06effd10",
+    "files": [
+      {
+        "path": "licenses/upstream/oxc-project--oxc-resolver--b6a6125c5556/LICENSE",
+        "url": "https://raw.githubusercontent.com/oxc-project/oxc-resolver/b6a6125c5556ca1ae0e48b479d203e8f06effd10/LICENSE",
+        "sha256": "95ced5ecf1133fbf41d409b5555c86c344f83f3b019926057ddbc07cfdcc27b3"
+      }
+    ],
+    "owner_review_required": false
+  },
+  "par-core-2.0.0": {
+    "crate_source_revision": "d46ef439d30d2b64eb87d4e197929548b51b21be",
+    "license_revision": "d46ef439d30d2b64eb87d4e197929548b51b21be",
+    "files": [
+      {
+        "path": "licenses/upstream/dudykr--ddbase--d46ef439d30d/LICENSE",
+        "url": "https://raw.githubusercontent.com/dudykr/ddbase/d46ef439d30d2b64eb87d4e197929548b51b21be/LICENSE",
+        "sha256": "58d1e17ffe5109a7ae296caafcadfdbe6a7d176f0bc4ab01e12a689b0499d8bd"
+      },
+      {
+        "path": "licenses/upstream/dudykr--ddbase--d46ef439d30d/crates/par-core/LICENSE",
+        "url": "https://raw.githubusercontent.com/dudykr/ddbase/d46ef439d30d2b64eb87d4e197929548b51b21be/crates/par-core/LICENSE",
+        "sha256": "58d1e17ffe5109a7ae296caafcadfdbe6a7d176f0bc4ab01e12a689b0499d8bd"
+      }
+    ],
+    "owner_review_required": false
+  },
+  "rolldown_common-1.2.15": {
+    "crate_source_revision": "89d821ca07cf9ccd84dd92bd3f48af0f579ab21a",
+    "license_revision": "89d821ca07cf9ccd84dd92bd3f48af0f579ab21a",
+    "files": [
+      {
+        "path": "licenses/upstream/rolldown--rolldown--89d821ca07cf/LICENSE",
+        "url": "https://raw.githubusercontent.com/rolldown/rolldown/89d821ca07cf9ccd84dd92bd3f48af0f579ab21a/LICENSE",
+        "sha256": "23ecfff35a5a2e80d92142f75228912c3b1abc4b5a8337a821ff4397e2f9f734"
+      }
+    ],
+    "owner_review_required": false
+  },
+  "rolldown_dev_common-1.2.15": {
+    "crate_source_revision": "89d821ca07cf9ccd84dd92bd3f48af0f579ab21a",
+    "license_revision": "89d821ca07cf9ccd84dd92bd3f48af0f579ab21a",
+    "files": [
+      {
+        "path": "licenses/upstream/rolldown--rolldown--89d821ca07cf/LICENSE",
+        "url": "https://raw.githubusercontent.com/rolldown/rolldown/89d821ca07cf9ccd84dd92bd3f48af0f579ab21a/LICENSE",
+        "sha256": "23ecfff35a5a2e80d92142f75228912c3b1abc4b5a8337a821ff4397e2f9f734"
+      }
+    ],
+    "owner_review_required": false
+  },
+  "rolldown_devtools-1.2.15": {
+    "crate_source_revision": "89d821ca07cf9ccd84dd92bd3f48af0f579ab21a",
+    "license_revision": "89d821ca07cf9ccd84dd92bd3f48af0f579ab21a",
+    "files": [
+      {
+        "path": "licenses/upstream/rolldown--rolldown--89d821ca07cf/LICENSE",
+        "url": "https://raw.githubusercontent.com/rolldown/rolldown/89d821ca07cf9ccd84dd92bd3f48af0f579ab21a/LICENSE",
+        "sha256": "23ecfff35a5a2e80d92142f75228912c3b1abc4b5a8337a821ff4397e2f9f734"
+      }
+    ],
+    "owner_review_required": false
+  },
+  "rolldown_devtools_action-1.2.15": {
+    "crate_source_revision": "89d821ca07cf9ccd84dd92bd3f48af0f579ab21a",
+    "license_revision": "89d821ca07cf9ccd84dd92bd3f48af0f579ab21a",
+    "files": [
+      {
+        "path": "licenses/upstream/rolldown--rolldown--89d821ca07cf/LICENSE",
+        "url": "https://raw.githubusercontent.com/rolldown/rolldown/89d821ca07cf9ccd84dd92bd3f48af0f579ab21a/LICENSE",
+        "sha256": "23ecfff35a5a2e80d92142f75228912c3b1abc4b5a8337a821ff4397e2f9f734"
+      }
+    ],
+    "owner_review_required": false
+  },
+  "rolldown_ecmascript-1.2.15": {
+    "crate_source_revision": "89d821ca07cf9ccd84dd92bd3f48af0f579ab21a",
+    "license_revision": "89d821ca07cf9ccd84dd92bd3f48af0f579ab21a",
+    "files": [
+      {
+        "path": "licenses/upstream/rolldown--rolldown--89d821ca07cf/LICENSE",
+        "url": "https://raw.githubusercontent.com/rolldown/rolldown/89d821ca07cf9ccd84dd92bd3f48af0f579ab21a/LICENSE",
+        "sha256": "23ecfff35a5a2e80d92142f75228912c3b1abc4b5a8337a821ff4397e2f9f734"
+      }
+    ],
+    "owner_review_required": false
+  },
+  "rolldown_ecmascript_utils-1.2.15": {
+    "crate_source_revision": "89d821ca07cf9ccd84dd92bd3f48af0f579ab21a",
+    "license_revision": "89d821ca07cf9ccd84dd92bd3f48af0f579ab21a",
+    "files": [
+      {
+        "path": "licenses/upstream/rolldown--rolldown--89d821ca07cf/LICENSE",
+        "url": "https://raw.githubusercontent.com/rolldown/rolldown/89d821ca07cf9ccd84dd92bd3f48af0f579ab21a/LICENSE",
+        "sha256": "23ecfff35a5a2e80d92142f75228912c3b1abc4b5a8337a821ff4397e2f9f734"
+      }
+    ],
+    "owner_review_required": false
+  },
+  "rolldown_error-1.2.15": {
+    "crate_source_revision": "89d821ca07cf9ccd84dd92bd3f48af0f579ab21a",
+    "license_revision": "89d821ca07cf9ccd84dd92bd3f48af0f579ab21a",
+    "files": [
+      {
+        "path": "licenses/upstream/rolldown--rolldown--89d821ca07cf/LICENSE",
+        "url": "https://raw.githubusercontent.com/rolldown/rolldown/89d821ca07cf9ccd84dd92bd3f48af0f579ab21a/LICENSE",
+        "sha256": "23ecfff35a5a2e80d92142f75228912c3b1abc4b5a8337a821ff4397e2f9f734"
+      }
+    ],
+    "owner_review_required": false
+  },
+  "rolldown_fs-1.2.15": {
+    "crate_source_revision": "89d821ca07cf9ccd84dd92bd3f48af0f579ab21a",
+    "license_revision": "89d821ca07cf9ccd84dd92bd3f48af0f579ab21a",
+    "files": [
+      {
+        "path": "licenses/upstream/rolldown--rolldown--89d821ca07cf/LICENSE",
+        "url": "https://raw.githubusercontent.com/rolldown/rolldown/89d821ca07cf9ccd84dd92bd3f48af0f579ab21a/LICENSE",
+        "sha256": "23ecfff35a5a2e80d92142f75228912c3b1abc4b5a8337a821ff4397e2f9f734"
+      }
+    ],
+    "owner_review_required": false
+  },
+  "rolldown_plugin-1.2.15": {
+    "crate_source_revision": "89d821ca07cf9ccd84dd92bd3f48af0f579ab21a",
+    "license_revision": "89d821ca07cf9ccd84dd92bd3f48af0f579ab21a",
+    "files": [
+      {
+        "path": "licenses/upstream/rolldown--rolldown--89d821ca07cf/LICENSE",
+        "url": "https://raw.githubusercontent.com/rolldown/rolldown/89d821ca07cf9ccd84dd92bd3f48af0f579ab21a/LICENSE",
+        "sha256": "23ecfff35a5a2e80d92142f75228912c3b1abc4b5a8337a821ff4397e2f9f734"
+      }
+    ],
+    "owner_review_required": false
+  },
+  "rolldown_plugin_asset_module-1.2.15": {
+    "crate_source_revision": "89d821ca07cf9ccd84dd92bd3f48af0f579ab21a",
+    "license_revision": "89d821ca07cf9ccd84dd92bd3f48af0f579ab21a",
+    "files": [
+      {
+        "path": "licenses/upstream/rolldown--rolldown--89d821ca07cf/LICENSE",
+        "url": "https://raw.githubusercontent.com/rolldown/rolldown/89d821ca07cf9ccd84dd92bd3f48af0f579ab21a/LICENSE",
+        "sha256": "23ecfff35a5a2e80d92142f75228912c3b1abc4b5a8337a821ff4397e2f9f734"
+      }
+    ],
+    "owner_review_required": false
+  },
+  "rolldown_plugin_chunk_import_map-1.2.15": {
+    "crate_source_revision": "89d821ca07cf9ccd84dd92bd3f48af0f579ab21a",
+    "license_revision": "89d821ca07cf9ccd84dd92bd3f48af0f579ab21a",
+    "files": [
+      {
+        "path": "licenses/upstream/rolldown--rolldown--89d821ca07cf/LICENSE",
+        "url": "https://raw.githubusercontent.com/rolldown/rolldown/89d821ca07cf9ccd84dd92bd3f48af0f579ab21a/LICENSE",
+        "sha256": "23ecfff35a5a2e80d92142f75228912c3b1abc4b5a8337a821ff4397e2f9f734"
+      }
+    ],
+    "owner_review_required": false
+  },
+  "rolldown_plugin_copy_module-1.2.15": {
+    "crate_source_revision": "89d821ca07cf9ccd84dd92bd3f48af0f579ab21a",
+    "license_revision": "89d821ca07cf9ccd84dd92bd3f48af0f579ab21a",
+    "files": [
+      {
+        "path": "licenses/upstream/rolldown--rolldown--89d821ca07cf/LICENSE",
+        "url": "https://raw.githubusercontent.com/rolldown/rolldown/89d821ca07cf9ccd84dd92bd3f48af0f579ab21a/LICENSE",
+        "sha256": "23ecfff35a5a2e80d92142f75228912c3b1abc4b5a8337a821ff4397e2f9f734"
+      }
+    ],
+    "owner_review_required": false
+  },
+  "rolldown_plugin_data_url-1.2.15": {
+    "crate_source_revision": "89d821ca07cf9ccd84dd92bd3f48af0f579ab21a",
+    "license_revision": "89d821ca07cf9ccd84dd92bd3f48af0f579ab21a",
+    "files": [
+      {
+        "path": "licenses/upstream/rolldown--rolldown--89d821ca07cf/LICENSE",
+        "url": "https://raw.githubusercontent.com/rolldown/rolldown/89d821ca07cf9ccd84dd92bd3f48af0f579ab21a/LICENSE",
+        "sha256": "23ecfff35a5a2e80d92142f75228912c3b1abc4b5a8337a821ff4397e2f9f734"
+      }
+    ],
+    "owner_review_required": false
+  },
+  "rolldown_plugin_hmr-1.2.15": {
+    "crate_source_revision": "89d821ca07cf9ccd84dd92bd3f48af0f579ab21a",
+    "license_revision": "89d821ca07cf9ccd84dd92bd3f48af0f579ab21a",
+    "files": [
+      {
+        "path": "licenses/upstream/rolldown--rolldown--89d821ca07cf/LICENSE",
+        "url": "https://raw.githubusercontent.com/rolldown/rolldown/89d821ca07cf9ccd84dd92bd3f48af0f579ab21a/LICENSE",
+        "sha256": "23ecfff35a5a2e80d92142f75228912c3b1abc4b5a8337a821ff4397e2f9f734"
+      }
+    ],
+    "owner_review_required": false
+  },
+  "rolldown_plugin_lazy_compilation-1.2.15": {
+    "crate_source_revision": "89d821ca07cf9ccd84dd92bd3f48af0f579ab21a",
+    "license_revision": "89d821ca07cf9ccd84dd92bd3f48af0f579ab21a",
+    "files": [
+      {
+        "path": "licenses/upstream/rolldown--rolldown--89d821ca07cf/LICENSE",
+        "url": "https://raw.githubusercontent.com/rolldown/rolldown/89d821ca07cf9ccd84dd92bd3f48af0f579ab21a/LICENSE",
+        "sha256": "23ecfff35a5a2e80d92142f75228912c3b1abc4b5a8337a821ff4397e2f9f734"
+      }
+    ],
+    "owner_review_required": false
+  },
+  "rolldown_plugin_oxc_runtime-1.2.15": {
+    "crate_source_revision": "89d821ca07cf9ccd84dd92bd3f48af0f579ab21a",
+    "license_revision": "89d821ca07cf9ccd84dd92bd3f48af0f579ab21a",
+    "files": [
+      {
+        "path": "licenses/upstream/rolldown--rolldown--89d821ca07cf/LICENSE",
+        "url": "https://raw.githubusercontent.com/rolldown/rolldown/89d821ca07cf9ccd84dd92bd3f48af0f579ab21a/LICENSE",
+        "sha256": "23ecfff35a5a2e80d92142f75228912c3b1abc4b5a8337a821ff4397e2f9f734"
+      }
+    ],
+    "owner_review_required": false
+  },
+  "rolldown_plugin_utils-1.2.15": {
+    "crate_source_revision": "89d821ca07cf9ccd84dd92bd3f48af0f579ab21a",
+    "license_revision": "89d821ca07cf9ccd84dd92bd3f48af0f579ab21a",
+    "files": [
+      {
+        "path": "licenses/upstream/rolldown--rolldown--89d821ca07cf/LICENSE",
+        "url": "https://raw.githubusercontent.com/rolldown/rolldown/89d821ca07cf9ccd84dd92bd3f48af0f579ab21a/LICENSE",
+        "sha256": "23ecfff35a5a2e80d92142f75228912c3b1abc4b5a8337a821ff4397e2f9f734"
+      }
+    ],
+    "owner_review_required": false
+  },
+  "rolldown_resolver-1.2.15": {
+    "crate_source_revision": "89d821ca07cf9ccd84dd92bd3f48af0f579ab21a",
+    "license_revision": "89d821ca07cf9ccd84dd92bd3f48af0f579ab21a",
+    "files": [
+      {
+        "path": "licenses/upstream/rolldown--rolldown--89d821ca07cf/LICENSE",
+        "url": "https://raw.githubusercontent.com/rolldown/rolldown/89d821ca07cf9ccd84dd92bd3f48af0f579ab21a/LICENSE",
+        "sha256": "23ecfff35a5a2e80d92142f75228912c3b1abc4b5a8337a821ff4397e2f9f734"
+      }
+    ],
+    "owner_review_required": false
+  },
+  "rolldown_sourcemap-1.2.15": {
+    "crate_source_revision": "89d821ca07cf9ccd84dd92bd3f48af0f579ab21a",
+    "license_revision": "89d821ca07cf9ccd84dd92bd3f48af0f579ab21a",
+    "files": [
+      {
+        "path": "licenses/upstream/rolldown--rolldown--89d821ca07cf/LICENSE",
+        "url": "https://raw.githubusercontent.com/rolldown/rolldown/89d821ca07cf9ccd84dd92bd3f48af0f579ab21a/LICENSE",
+        "sha256": "23ecfff35a5a2e80d92142f75228912c3b1abc4b5a8337a821ff4397e2f9f734"
+      }
+    ],
+    "owner_review_required": false
+  },
+  "rolldown_std_utils-1.2.15": {
+    "crate_source_revision": "89d821ca07cf9ccd84dd92bd3f48af0f579ab21a",
+    "license_revision": "89d821ca07cf9ccd84dd92bd3f48af0f579ab21a",
+    "files": [
+      {
+        "path": "licenses/upstream/rolldown--rolldown--89d821ca07cf/LICENSE",
+        "url": "https://raw.githubusercontent.com/rolldown/rolldown/89d821ca07cf9ccd84dd92bd3f48af0f579ab21a/LICENSE",
+        "sha256": "23ecfff35a5a2e80d92142f75228912c3b1abc4b5a8337a821ff4397e2f9f734"
+      }
+    ],
+    "owner_review_required": false
+  },
+  "rolldown_tracing-1.2.15": {
+    "crate_source_revision": "89d821ca07cf9ccd84dd92bd3f48af0f579ab21a",
+    "license_revision": "89d821ca07cf9ccd84dd92bd3f48af0f579ab21a",
+    "files": [
+      {
+        "path": "licenses/upstream/rolldown--rolldown--89d821ca07cf/LICENSE",
+        "url": "https://raw.githubusercontent.com/rolldown/rolldown/89d821ca07cf9ccd84dd92bd3f48af0f579ab21a/LICENSE",
+        "sha256": "23ecfff35a5a2e80d92142f75228912c3b1abc4b5a8337a821ff4397e2f9f734"
+      }
+    ],
+    "owner_review_required": false
+  },
+  "rolldown_utils-1.2.15": {
+    "crate_source_revision": "89d821ca07cf9ccd84dd92bd3f48af0f579ab21a",
+    "license_revision": "89d821ca07cf9ccd84dd92bd3f48af0f579ab21a",
+    "files": [
+      {
+        "path": "licenses/upstream/rolldown--rolldown--89d821ca07cf/LICENSE",
+        "url": "https://raw.githubusercontent.com/rolldown/rolldown/89d821ca07cf9ccd84dd92bd3f48af0f579ab21a/LICENSE",
+        "sha256": "23ecfff35a5a2e80d92142f75228912c3b1abc4b5a8337a821ff4397e2f9f734"
+      }
+    ],
+    "owner_review_required": false
+  },
+  "string_wizard-1.2.15": {
+    "crate_source_revision": "89d821ca07cf9ccd84dd92bd3f48af0f579ab21a",
+    "license_revision": "89d821ca07cf9ccd84dd92bd3f48af0f579ab21a",
+    "files": [
+      {
+        "path": "licenses/upstream/rolldown--rolldown--89d821ca07cf/LICENSE",
+        "url": "https://raw.githubusercontent.com/rolldown/rolldown/89d821ca07cf9ccd84dd92bd3f48af0f579ab21a/LICENSE",
+        "sha256": "23ecfff35a5a2e80d92142f75228912c3b1abc4b5a8337a821ff4397e2f9f734"
+      }
+    ],
+    "owner_review_required": false
+  },
+  "string_enum-1.0.2": {
+    "crate_source_revision": "0ce4fd737e260c0cbfffcfdb19f269a9cc221ef4",
+    "license_revision": "3385364c51c1364f55042a267f3278951ff1fa8c",
+    "files": [
+      {
+        "path": "licenses/upstream/swc-project--swc--0ce4fd737e26/LICENSE",
+        "url": "https://raw.githubusercontent.com/swc-project/swc/3385364c51c1364f55042a267f3278951ff1fa8c/LICENSE",
+        "sha256": "d96eba1f1881334d50ffc144276dfa98e147a415e7c591ecdfcb81680361dc91"
+      }
+    ],
+    "owner_review_required": true
+  },
+  "swc_atoms-10.0.0": {
+    "crate_source_revision": "e71dcb9bb768797cb9d13bdaf1560651ed3ffbc3",
+    "license_revision": "3385364c51c1364f55042a267f3278951ff1fa8c",
+    "files": [
+      {
+        "path": "licenses/upstream/swc-project--swc--e71dcb9bb768/LICENSE",
+        "url": "https://raw.githubusercontent.com/swc-project/swc/3385364c51c1364f55042a267f3278951ff1fa8c/LICENSE",
+        "sha256": "d96eba1f1881334d50ffc144276dfa98e147a415e7c591ecdfcb81680361dc91"
+      }
+    ],
+    "owner_review_required": true
+  },
+  "swc_ecma_ast-29.0.2": {
+    "crate_source_revision": "40a63cf37e34509ea1cea386149fb919cc30287f",
+    "license_revision": "3385364c51c1364f55042a267f3278951ff1fa8c",
+    "files": [
+      {
+        "path": "licenses/upstream/swc-project--swc--40a63cf37e34/LICENSE",
+        "url": "https://raw.githubusercontent.com/swc-project/swc/3385364c51c1364f55042a267f3278951ff1fa8c/LICENSE",
+        "sha256": "d96eba1f1881334d50ffc144276dfa98e147a415e7c591ecdfcb81680361dc91"
+      }
+    ],
+    "owner_review_required": true
+  },
+  "swc_ecma_parser-46.1.2": {
+    "crate_source_revision": "f468fb619805d28a02641e181cf9dcb6b4191f9c",
+    "license_revision": "3385364c51c1364f55042a267f3278951ff1fa8c",
+    "files": [
+      {
+        "path": "licenses/upstream/swc-project--swc--f468fb619805/LICENSE",
+        "url": "https://raw.githubusercontent.com/swc-project/swc/3385364c51c1364f55042a267f3278951ff1fa8c/LICENSE",
+        "sha256": "d96eba1f1881334d50ffc144276dfa98e147a415e7c591ecdfcb81680361dc91"
+      }
+    ],
+    "owner_review_required": true
+  },
+  "swc_ecma_transforms_base-50.0.3": {
+    "crate_source_revision": "f468fb619805d28a02641e181cf9dcb6b4191f9c",
+    "license_revision": "3385364c51c1364f55042a267f3278951ff1fa8c",
+    "files": [
+      {
+        "path": "licenses/upstream/swc-project--swc--f468fb619805/LICENSE",
+        "url": "https://raw.githubusercontent.com/swc-project/swc/3385364c51c1364f55042a267f3278951ff1fa8c/LICENSE",
+        "sha256": "d96eba1f1881334d50ffc144276dfa98e147a415e7c591ecdfcb81680361dc91"
+      }
+    ],
+    "owner_review_required": true
+  },
+  "swc_ecma_utils-35.1.0": {
+    "crate_source_revision": "d8bb6cb4e05f09876c6c6adc443940ef9856193e",
+    "license_revision": "3385364c51c1364f55042a267f3278951ff1fa8c",
+    "files": [
+      {
+        "path": "licenses/upstream/swc-project--swc--d8bb6cb4e05f/LICENSE",
+        "url": "https://raw.githubusercontent.com/swc-project/swc/3385364c51c1364f55042a267f3278951ff1fa8c/LICENSE",
+        "sha256": "d96eba1f1881334d50ffc144276dfa98e147a415e7c591ecdfcb81680361dc91"
+      }
+    ],
+    "owner_review_required": true
+  },
+  "swc_visit-2.0.2": {
+    "crate_source_revision": "59a9a43a8d6c826de58766a111c459af68828ab1",
+    "license_revision": "3385364c51c1364f55042a267f3278951ff1fa8c",
+    "files": [
+      {
+        "path": "licenses/upstream/swc-project--swc--59a9a43a8d6c/LICENSE",
+        "url": "https://raw.githubusercontent.com/swc-project/swc/3385364c51c1364f55042a267f3278951ff1fa8c/LICENSE",
+        "sha256": "d96eba1f1881334d50ffc144276dfa98e147a415e7c591ecdfcb81680361dc91"
+      }
+    ],
+    "owner_review_required": true
+  },
+  "ts-rs-12.0.1": {
+    "crate_source_revision": "7182ad8289596097235406b715fa04506443b4ad",
+    "license_revision": "7182ad8289596097235406b715fa04506443b4ad",
+    "files": [
+      {
+        "path": "licenses/upstream/Aleph-Alpha--ts-rs--7182ad828959/LICENSE",
+        "url": "https://raw.githubusercontent.com/Aleph-Alpha/ts-rs/7182ad8289596097235406b715fa04506443b4ad/LICENSE",
+        "sha256": "db7f7f8e7236a2d0b41b855b2501b7b913caebbcda6ce498637a304ad1706ce1"
+      }
+    ],
+    "owner_review_required": false
+  },
+  "ts-rs-macros-12.0.1": {
+    "crate_source_revision": "7182ad8289596097235406b715fa04506443b4ad",
+    "license_revision": "7182ad8289596097235406b715fa04506443b4ad",
+    "files": [
+      {
+        "path": "licenses/upstream/Aleph-Alpha--ts-rs--7182ad828959/LICENSE",
+        "url": "https://raw.githubusercontent.com/Aleph-Alpha/ts-rs/7182ad8289596097235406b715fa04506443b4ad/LICENSE",
+        "sha256": "db7f7f8e7236a2d0b41b855b2501b7b913caebbcda6ce498637a304ad1706ce1"
+      }
+    ],
+    "owner_review_required": false
+  },
+  "typedmap-0.6.0": {
+    "crate_source_revision": "0168ea19785b159589adc2619bc6cac66bf9974f",
+    "license_revision": null,
+    "selection": "Apache-2.0 alternative of declared Apache-2.0 OR MIT; upstream distributes no license file",
+    "files": [
+      {
+        "path": "licenses/upstream/Apache-2.0.txt",
+        "url": "https://www.apache.org/licenses/LICENSE-2.0.txt",
+        "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+      }
+    ],
+    "owner_review_required": true
+  }
+}

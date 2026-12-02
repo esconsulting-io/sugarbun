@@ -13,7 +13,19 @@ if [[ $# -ne 4 ]]; then
   exit 2
 fi
 STAGE_IN="$1" VERSION="$2" TARGET="$3" OUT="$4"
-NAME="sugarbun-$VERSION-$TARGET"
+if [[ "${SUGARBUN_ANDROID_INTERNAL:-}" != 1 || ! -f "$STAGE_IN/INTERNAL-ONLY" ]]; then
+  echo 'Android public redistribution is blocked: exact source/license and security maintenance review required (scripts/android-engine.json)' >&2
+  exit 2
+fi
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+python3 - "$STAGE_IN/engine-provenance.json" "$ROOT/scripts/android-engine.json" <<'PYTHON'
+import json, sys
+with open(sys.argv[1]) as staged, open(sys.argv[2]) as pinned:
+    evidence, expected = json.load(staged), json.load(pinned)
+if evidence != expected or evidence.get('public_redistribution') is not False:
+    raise SystemExit('Android stage does not match the pinned internal-only provenance')
+PYTHON
+NAME="sugarbun-internal-$VERSION-$TARGET"
 
 STAGE="$(mktemp -d)"
 trap 'rm -rf "$STAGE"' EXIT
@@ -23,7 +35,7 @@ cp -a "$STAGE_IN"/. "$STAGE/$NAME/"
 find "$STAGE/$NAME" -type d -empty -delete || true
 
 OUT="$(cd "$OUT" && pwd)"
-tar -C "$STAGE" -czf "$OUT/$NAME.tar.gz" "$NAME"
+COPYFILE_DISABLE=1 tar -C "$STAGE" -czf "$OUT/$NAME.tar.gz" "$NAME"
 if command -v sha256sum >/dev/null; then
   (cd "$OUT" && sha256sum "$NAME.tar.gz" > "$NAME.tar.gz.sha256")
 else
