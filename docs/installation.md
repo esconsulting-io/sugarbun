@@ -62,7 +62,10 @@ Follow the [scoped Linux deployment setup](guides/deployment.md#linux-user-names
 which installs the binary at `/usr/local/bin/sugarbun`, authorizes only that path
 and checks `info`. The strict confinement probe must report available with all
 three layers active. No compatibility fallback is selected for this tutorial.
-macOS uses its documented process/watchdog boundary and can continue directly.
+macOS strict mode additionally requires its Nono/Seatbelt policy to install.
+Run `sugarbun info` and confirm it reports `seatbelt: true` before continuing.
+An already-sandboxed launcher can prevent policy installation; see the
+[deployment guidance](guides/deployment.md).
 
 After that host setup:
 

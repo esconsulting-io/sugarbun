@@ -3,8 +3,8 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}"
-# Preparation has production resource limits incompatible with ASan shadow memory.
-# Build a matching ordinary helper; only the calling native boundary is instrumented.
+# Keep a matching ordinary CLI available if a test launches an execution worker.
+# ASan instruments the calling native boundary; preparation still runs in-process.
 helper_target="$PWD/target/security-helper"
 CARGO_TARGET_DIR="$helper_target" RUSTFLAGS="" cargo build --locked -p sugarbun-cli
 export SUGARBUN_CLI="$helper_target/debug/sugarbun"
