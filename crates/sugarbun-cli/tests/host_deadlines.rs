@@ -64,6 +64,7 @@ fn hostile_fixture(flood: bool) {
     protocol::read_frame::<_, Init>(&mut socket, 64 << 20)
         .unwrap()
         .unwrap();
+    protocol::write_frame(&mut socket, &WorkerMsg::Ready {}, &[]).unwrap();
     let (load, _) = protocol::read_frame::<_, ParentMsg>(&mut socket, 64 << 20)
         .unwrap()
         .unwrap();
