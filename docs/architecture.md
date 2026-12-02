@@ -29,9 +29,9 @@ Untrusted evaluation uses two processes for either file. The parent applies the 
 
 Bundling is not inside the guest. It needs the source tree, which is the opposite of what the worker should see. `sugarbun bundle` is that prepare step with no worker afterwards.
 
-There is no in-process evaluation. `eval`, Python's `Context`, and C `sugarbun_eval` go through the same supervisor and worker as `run`. [Security](security.md#why-this-is-a-second-process) explains why the OS limits cannot move in-process with a Python host.
+On Linux and macOS there is no in-process evaluation; Android is the in-process exception (see [Android](android.md)). `eval`, Python's `Context`, and C `sugarbun_eval` go through the same supervisor and worker as `run`. [Security](security.md#why-this-is-a-second-process) explains why the OS limits cannot move in-process with a Python host.
 
-There is no daemon shared by callers. A warm process that evaluated each tool in-process would share the fate of every tool. What does exist is a warm worker: one worker process kept for one bundle, with a fresh global context per call, which a host pools however it likes (below).
+There is no daemon shared by callers. A warm process that evaluated each tool in-process would share the fate of every tool. What does exist is a warm worker: one worker process kept for one bundle, with a fresh global context per call by default (stateful mode retains one within a trusted session), which a host pools however it likes (below).
 
 ## Toolkits and warm workers
 
@@ -55,11 +55,11 @@ sugarbun run tools.sugar --export get_forecast --allow-net=api.open-meteo.com --
   worker: prelude calls mod[export](...args)
 
 sugarbun serve        one warm worker
-  parent                               worker (same leaf or watchdog, group, empty env, fd 3)
+  parent                               worker (same leaf or watchdog, group, minimal env, fd 3)
   Init {mode: warm}             ->
   Load {hash} + code            ->     bind to hash (refuse any other); load-time grants stay in the parent
                                 <-     Loaded
-  Call {export, args, grants}   ->     new JSC context, prelude, bundle, call
+  Call {export, args, grants}   ->     new JSC context by default; stateful retains it
   fetch frames, this call's grants <->
   HostCall {id, name} + payload <-     sugarbun.hostCall(name, payload)
     host's handler answers
@@ -68,13 +68,13 @@ sugarbun serve        one warm worker
   deadline passed / crash / OOM:  SIGKILL the group, reap, worker gone
 ```
 
-The pieces live in `crates/sugarbun/src/toolkit/` (the inspector, argument mapping, the net-grant intersection), `warm.rs` (`WarmWorker`: spawn, load, call, close), `worker/mod.rs` (the warm loop and `evaluate`, shared with one-shot runs), and `supervisor.rs` (`worker_command` and `FetchServer`, shared by both). `sugarbun serve` is a thin JSON-lines front end over `WarmWorker` (a stdin thread answers `host_result` lines while a call runs); the Python `Worker` drives it, and the C ABI wraps `WarmWorker` directly. The call loop waits on one channel that carries both the worker's frames and the host handler's answers, so one deadline covers fetches and host calls alike. A warm worker is spawned from a thread that waits for it to exit, because `PR_SET_PDEATHSIG` fires when the forking thread exits.
+The pieces live in `crates/sugarbun/src/toolkit/` (the inspector, argument mapping, per-field grant replacement), `warm.rs` (`WarmWorker`: spawn, load, call, close), `worker/mod.rs` (the warm loop and `evaluate`, shared with one-shot runs), and `supervisor.rs` (`worker_command` and `FetchServer`, shared by both). `sugarbun serve` is a thin JSON-lines front end over `WarmWorker` (a stdin thread answers `host_result` lines while a call runs); the Python `Worker` drives it, and the C ABI wraps `WarmWorker` directly. The call loop waits on one channel that carries both the worker's frames and the host handler's answers, so one deadline covers fetches and host calls alike. A warm worker is spawned from a thread that waits for it to exit, because `PR_SET_PDEATHSIG` fires when the forking thread exits.
 
 ## Crates
 
 ```
-crates/sugarbun-sys     FFI only. Unsafe lives here.
-crates/sugarbun         Safe Rust engine. No CLI parsing. Bundling, permissions, fetch proxy, toolkits, warm workers.
+crates/sugarbun-sys     Low-level platform FFI bindings; unsafe also exists in engine/process/ABI adapters.
+crates/sugarbun         Engine and supervisor. No CLI parsing. Bundling, permissions, fetch proxy, toolkits, warm workers.
 crates/sugarbun-cli     The sugarbun binary. Supervisor, worker, flags. stdout is the JSON return value.
 crates/sugarbun-ffi     C ABI over the engine. cbindgen header.
 bindings/python         PyO3 + maturin over the CLI: run, eval, bundle, inspect, Worker, and asyncio forms.
@@ -106,16 +106,16 @@ The Linux backend does not call `JSEvaluateScript`, which WebKitGTK treats as no
 
 The public API is synchronous. The main entry points are in `crates/sugarbun/src/lib.rs`: `bundle(entry)` returns a `BundleArtifact`, and `run(path, &Grants, &Limits, args_json)` returns a `RunOutput` with the JSON value. `Grants` and `Limits` are in `permissions.rs`.
 
-`bundle` prepares a `.sugar` artifact and does not sandbox anything. `run` looks at the extension. `.ts`, `.js`, `.mjs`, and `.cjs` bundle on the fly and then evaluate. `.sugar` parses the artifact and evaluates `code`. Anything else is an error.
+`bundle` prepares a `.sugar` artifact without evaluating guest code; preparation has a separate host-side trust boundary. `run` looks at the extension. `.ts`, `.js`, `.mjs`, and `.cjs` bundle on the fly and then evaluate. `.sugar` parses the artifact and evaluates `code`. Anything else is an error.
 
-Preparing a source file (`prepare/`):
+Preparing a source file (`prepare/`, in the bounded helper):
 
 1. Check the lockfile (`https` registry tarballs with integrity only) and that `node_modules` exists when `package.json` declares dependencies. Run no package manager.
 2. Bundle with rolldown to one script and a source map. The resolve hook confines reads to the project root and rejects Node core imports. rolldown's async API runs on a current-thread runtime confined to this step.
 3. Run the SWC pass for Node globals, and wrap the ESM output as a classic script. Errors produce no script and, for `bundle`, no file.
 4. Return the artifact and the metadata: hash, sugarbun version, engine target, source map. `bundle` stops here. `run` continues into the worker with that script.
 
-Running a `.sugar` file:
+Validating a `.sugar` file (native parsing/checking in the bounded helper):
 
 1. Parse the JSON. Refuse a `format` this sugarbun does not know.
 2. Run the SWC pass on `code`. Reject on error. Do not re-bundle, do not install, and do not compare a hash.
@@ -150,7 +150,7 @@ Startup sequence for `run`:
 2. Source: lockfile check, confined bundle, both Node checks. Stop on failure. Do not fork.
 3. `.sugar`: parse, refuse an unknown format, run the SWC pass on `code`.
 4. Create the supervisor channel: a socketpair. The worker inherits one end as fd 3. It is not stdout or stderr.
-5. Fork. The child and the parent both call `setpgid`, so the worker is in its own process group before either side proceeds. On Linux the child joins its cgroup v2 leaf (`memory.max`, `memory.swap.max=0`, `cpu.max`) under `SUGARBUN_CGROUP` before exec. It sets `RLIMIT_CORE=0` and, on Linux, `PR_SET_PDEATHSIG`, then execs the same binary as `--worker` with an empty environment. With no `SUGARBUN_CGROUP`, the parent watches the worker's memory instead and sets `RLIMIT_CPU` on one-shot runs.
+5. Fork. The child and the parent both call `setpgid`, so the worker is in its own process group before either side proceeds. On Linux the child joins its cgroup v2 leaf (`memory.max`, `memory.swap.max=0`, `cpu.max`) under `SUGARBUN_CGROUP` before exec. It sets `RLIMIT_CORE=0` and, on Linux, `PR_SET_PDEATHSIG`, then execs the same binary as `--worker` with an environment cleared except fixed HOME=/nonexistent and the internal confinement setting. With no `SUGARBUN_CGROUP`, the parent watches the worker's memory instead and sets `RLIMIT_CPU` on one-shot runs.
 6. The parent waits with the timeout and, at the same time, serves `fetch` frames. For each one it enforces the allowlist, redirects, address checks, and body caps, then performs the HTTP and writes the response. Both output pipes are drained continuously under their caps.
 7. On expiry the parent sends `SIGKILL` to the process group, closes the channel, and aborts every request still in flight. SIGTERM, SIGINT, or SIGHUP to the CLI does the same, then reaps the worker and removes its leaf.
 8. The parent returns the JSON value and the exit status. A partial result from a killed worker is a failure, not a result.
@@ -177,7 +177,7 @@ The header is `crates/sugarbun-ffi/include/sugarbun.h`, generated by cbindgen an
 
 The GIL is released while a worker runs. Cancelling an asyncio task, or Ctrl-C on a blocking call, sends SIGTERM to the CLI, which kills the worker's process group. Errors map to exception classes by exit code, and a missing CLI raises `CliNotFoundError`.
 
-On Linux the wheel is manylinux. It ships the CLI and does not vendor `libjavascriptcoregtk`. The sdist does not compile WebKit.
+Linux wheels use platform-specific linux_* tags, ship the CLI and require distro JavaScriptCore; they are not portable manylinux wheels. The sdist builds the CLI and extension but does not compile WebKit. See [installation](installation.md).
 
 ## fetch between parent and worker
 
@@ -192,7 +192,7 @@ fetch()                         read a frame
   job pump resolves it
 ```
 
-- **Channel.** One socketpair created before the fork. The worker inherits one end as fd 3. The worker's environment stays empty, so the channel is a fixed inherited descriptor rather than a path passed in an environment variable.
+- **Channel.** One socketpair created before the fork. The worker inherits one end as fd 3. The worker's environment is cleared then sets HOME=/nonexistent and the internal confinement mode, so the channel is a fixed inherited descriptor rather than a path passed in an environment variable.
 - **Framing.** A 4-byte big-endian length, then a 4-byte big-endian header length, a JSON header, and the raw body. The parent refuses a frame over the body cap plus 64 KiB before reading it, and stops serving that worker.
 - **Messages.** The worker sends `fetch` and `abort`. The parent follows redirects and rechecks each one, so the worker sees only the final response, in one frame.
 - **HTTP client.** Blocking (ureq with rustls), one parent thread and one agent per request, so an abort, the deadline, or the worker exiting shuts that connection down.

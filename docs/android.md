@@ -1,5 +1,13 @@
 # Android
 
+**Experimental internal embedding only.** The pinned engine is based on old
+WebKitGTK 2.26.4; the Maven version is not its upstream security version.
+Public Android binary redistribution is blocked pending maintained engine
+provenance, complete notices/corresponding-source obligations and native
+validation. `scripts/android-engine.json` records the packaging decision.
+This is in-process execution without enforced grants or a verified heap cap;
+do not use it as a hostile-code sandbox.
+
 `libsugarbun.so` is the C ABI (`crates/sugarbun-ffi/include/sugarbun.h`) built for Android. It links `libjsc.so`. There is no `sugarbun` CLI in this build, and there is no worker subprocess.
 
 Linux and macOS are unchanged: a worker process, `cgroup` or `watchdog`, and `fetch` through the parent.
@@ -17,7 +25,7 @@ Do not build WebKit for this. The prebuilt is the Maven Central AAR that [jectiv
 | Min API | 24 |
 | ABIs in the AAR | `arm64-v8a`, `armeabi-v7a`, `x86`, `x86_64` |
 | Page size | 16 KiB (`Align` 0x4000) on the 64-bit libraries |
-| License | JavaScriptCore is BSD-2-Clause. The AAR ships no license file. See `NOTICE` in the tarball. ICU is linked into `libjsc.so`. |
+| License | Mixed upstream JavaScriptCore/WebKit/ICU licensing; the AAR lacks complete notices. Public redistribution is blocked; do not treat a short NOTICE as complete compliance. |
 
 `scripts/build-android.sh` downloads that AAR, checks its SHA-256, and links the `jni/<abi>/libjsc.so` inside it. The `.so` is not committed.
 
@@ -71,11 +79,11 @@ The ABI version stays 5. `sugarbun_jsc_heap_symbols` is a new function; old call
 Android NDK r27b and a Rust toolchain that can read `rust-toolchain.toml` (1.99.1). The script downloads the NDK into `$HOME/android-ndk` when `SUGARBUN_ANDROID_NDK` and `ANDROID_NDK_HOME` are unset.
 
 ```bash
-scripts/build-android.sh
+SUGARBUN_ANDROID_INTERNAL=1 scripts/build-android.sh
 # or one triple:
-scripts/build-android.sh aarch64-linux-android
+SUGARBUN_ANDROID_INTERNAL=1 scripts/build-android.sh aarch64-linux-android
 # optional 32-bit:
-scripts/build-android.sh armv7-linux-androideabi
+SUGARBUN_ANDROID_INTERNAL=1 scripts/build-android.sh armv7-linux-androideabi
 ```
 
 Defaults are `aarch64-linux-android` and `x86_64-linux-android`. API 24 (`SUGARBUN_ANDROID_API`). Output is `dist/sugarbun-<version>-<target>.tar.gz` and a `.sha256` file.
