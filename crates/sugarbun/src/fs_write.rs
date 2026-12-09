@@ -10,7 +10,7 @@
 //! operation is an `*at` call on that pinned directory. A symlink anywhere
 //! below a grant is refused, even one that points back inside it. `..` is
 //! refused rather than normalized. Every directory written to must be on an
-//! approved local filesystem (see [`crate::permissions::check_local_fs`]).
+//! approved local filesystem (see `permissions::check_local_fs`).
 
 use std::ffi::{CStr, CString, OsStr, OsString};
 use std::fs::File;
