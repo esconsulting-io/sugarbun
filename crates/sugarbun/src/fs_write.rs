@@ -657,20 +657,36 @@ fn not_regular() -> io::Error {
 /// or FIFO: Linux pins the inode with `O_PATH`, checks it, then reopens the
 /// checked inode. Elsewhere the non-blocking open precedes the type check,
 /// as for reads. Returns the file and its metadata.
+/// The symlink error for a link, the not-a-regular-file error for anything
+/// else that is not a regular file.
+fn refuse_irregular(st: &libc::stat) -> io::Result<()> {
+    if is_type(st, libc::S_IFLNK) {
+        return Err(symlink_refused());
+    }
+    if !is_type(st, libc::S_IFREG) {
+        return Err(not_regular());
+    }
+    Ok(())
+}
+
 fn open_regular(dir: &File, name: &OsStr, flags: libc::c_int) -> io::Result<(File, libc::stat)> {
     let c = cstr(name)?;
     #[cfg(target_os = "linux")]
     let first = libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC;
     #[cfg(not(target_os = "linux"))]
     let first = flags | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
+    // Without O_PATH the open below is a real open, so refuse FIFOs and
+    // devices before touching them. The fstat after the open still decides.
+    #[cfg(not(target_os = "linux"))]
+    if let Some(st) = lstat_at(dir, &c)? {
+        refuse_irregular(&st)?;
+    }
     // SAFETY: as in open_subdir.
     let fd = unsafe { libc::openat(dir.as_raw_fd(), c.as_ptr(), first) };
     if fd < 0 {
         let e = io::Error::last_os_error();
-        if let Ok(Some(st)) = lstat_at(dir, &c)
-            && is_type(&st, libc::S_IFLNK)
-        {
-            return Err(symlink_refused());
+        if let Ok(Some(st)) = lstat_at(dir, &c) {
+            refuse_irregular(&st)?;
         }
         return Err(e);
     }
@@ -681,12 +697,7 @@ fn open_regular(dir: &File, name: &OsStr, flags: libc::c_int) -> io::Result<(Fil
         return Err(io::Error::last_os_error());
     }
     // Linux O_PATH|O_NOFOLLOW opens a symlink itself rather than failing.
-    if is_type(&st, libc::S_IFLNK) {
-        return Err(symlink_refused());
-    }
-    if !is_type(&st, libc::S_IFREG) {
-        return Err(not_regular());
-    }
+    refuse_irregular(&st)?;
     #[cfg(target_os = "linux")]
     let file = {
         use std::os::unix::fs::OpenOptionsExt;
