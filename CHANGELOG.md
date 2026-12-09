@@ -12,6 +12,16 @@ tagged or published by this change; consult the release inventory for available
 artifacts. RC1's tag and bytes are preserved, but its release is now a draft
 and is withdrawn from distribution ahead of the public launch.
 
+- New `--allow-write=PATH[,PATH...]` grant with parent-brokered
+  `sugarbun.writeText`, `writeBytes`, `appendText`, `appendBytes`,
+  `insertLines` (also needs `--allow-read`), `mkdir`, `remove` and `rename`.
+  Grants name a directory or a single file; broad grants such as `/`,
+  one-level paths, home, system trees and parents of the working directory are
+  refused. Symlinks below a grant are never followed, new files are 0644 and
+  directories 0755, and the worker's kernel confinement is unchanged. Each run
+  may make 1024 write operations and write `--max-write-mb` MiB (default 16).
+  Available as `allow_write` in `serve`, `allow_write`/`max_write_mb` in Python,
+  and `write_prefixes`/`max_write_mb` in the C ABI, whose version is now 6.
 - `sugarbun help` now provides version-matched offline command and topic guides.
   The rewritten quickstart, API references and packaged docs have executable
   examples and link checks.
@@ -68,7 +78,7 @@ Release notes must identify behavior changes and migration steps. Deploy the
 CLI and binding from the same release, and verify both versions after install.
 
 - Rust/Cargo and the candidate Git tag use `0.1.0-rc.2` / `v0.1.0-rc.2`; Python metadata and filenames normalize this to `0.1.0rc2`. The tag is created only during an approved release.
-- C callers compare the generated header's `SUGARBUN_ABI_VERSION` (currently 5) to `sugarbun_abi_version()` and rebuild on mismatch.
+- C callers compare the generated header's `SUGARBUN_ABI_VERSION` (currently 6) to `sugarbun_abi_version()` and rebuild on mismatch.
 - Artifact format 1 rejects unknown formats, but recorded producer version and engine target are not compatibility enforcement. Retest stored artifacts on each target engine.
 - The serve JSON-lines protocol is internal and version-coupled. Upgrade clients with the CLI.
 - Worker timeouts/crashes require respawn; retries of operations with side effects need application idempotency.

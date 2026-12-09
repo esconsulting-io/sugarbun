@@ -785,3 +785,34 @@ fn read_grants_can_be_replaced_revoked_and_restored_without_replacing_worker() {
         }
     }
 }
+
+#[test]
+fn write_grants_can_be_replaced_and_revoked_per_call() {
+    let t = Tool::new();
+    std::fs::create_dir_all(t.path().join("a")).unwrap();
+    std::fs::create_dir_all(t.path().join("b")).unwrap();
+    t.file(
+        "write.ts",
+        "export default (path) => { try { sugarbun.writeText(path, 'x', {mode:'overwrite'}); return 'ok'; } catch(e) { return e.name; } }",
+    );
+    let mut s = Serve::start(&t.path(), &[]);
+    let r = s.send(json!({"op":"load", "path":"write.ts", "toolkit":false, "allow_write":[t.path().join("a")]}));
+    assert_eq!(r["ok"], true, "{r}");
+    for (path, grant, expected) in [
+        ("a/f", None, "ok"),
+        ("a/f", Some(json!([])), "PermissionDenied"),
+        ("b/f", Some(json!([t.path().join("b")])), "ok"),
+        ("b/f", None, "PermissionDenied"),
+    ] {
+        let mut req = json!({"op":"call", "args":path});
+        if let Some(g) = grant {
+            req["allow_write"] = g;
+        }
+        let r = s.send(req);
+        assert_eq!(r["ok"], true, "{r}");
+        assert_eq!(r["value"], json!(expected), "{path}: {r}");
+    }
+    let r = s.send(json!({"op":"call", "args":"a/f", "allow_write":["/tmp"]}));
+    assert_eq!(r["ok"], false, "{r}");
+    assert!(r["error"].as_str().unwrap().contains("too broad"), "{r}");
+}

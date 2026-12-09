@@ -361,12 +361,7 @@ call sugarbun_eval or sugarbun_run_export, which run in-process"
         if limits.memory_mb == 0 || limits.cpus == 0 {
             return Err(Error::Usage("limits must be positive".into()));
         }
-        if limits.max_body_mb == 0 || limits.max_body_mb > crate::permissions::MAX_BODY_MB_LIMIT {
-            return Err(Error::Usage(format!(
-                "the body cap must be between 1 and {} MiB",
-                crate::permissions::MAX_BODY_MB_LIMIT
-            )));
-        }
+        limits.check_mib_caps()?;
         if options.max_stdout_bytes < 16 || options.max_stderr_bytes < 16 {
             return Err(Error::Usage(
                 "the stdout and stderr caps must be at least 16 bytes".into(),
@@ -634,6 +629,7 @@ call sugarbun_eval or sugarbun_run_export, which run in-process"
         }
         let tools = artifact.tools.clone();
         grants.canonical_read_prefixes()?;
+        grants.canonical_write_grants()?;
         net::Client::new(grants).map_err(Error::Usage)?;
         if let Some(b) = &mut self.bound {
             if b.hash == artifact.hash {
@@ -796,6 +792,7 @@ call sugarbun_eval or sugarbun_run_export, which run in-process"
             .ok_or_else(|| Error::Usage("load a bundle before calling it".into()))?;
         let grants = overrides.apply(&bound.grants);
         let prefixes = grants.canonical_read_prefixes()?;
+        let write_grants = grants.canonical_write_grants()?;
         let env = grants
             .env_names
             .iter()
@@ -828,6 +825,12 @@ call sugarbun_eval or sugarbun_run_export, which run in-process"
             let why = self.death_reason(&format!("sending the call failed: {e}"));
             return Err(self.fail_dead(why));
         }
+        let write_scope = Arc::new(crate::fs_write::WriteScope {
+            grants: write_grants,
+            read_prefixes: prefixes.clone(),
+            max_file_bytes: max_body,
+            budget: crate::fs_write::WriteBudget::new(self.options.limits.max_write_bytes()),
+        });
         let mut server = FetchServer::new(self.writer.clone(), grants, client, deadline, max_body);
         let mut host_calls: std::collections::HashSet<u32> = std::collections::HashSet::new();
         let outcome = loop {
@@ -850,6 +853,19 @@ call sugarbun_eval or sugarbun_run_export, which run in-process"
                         deadline,
                     ) {
                         break Err("file read capacity exhausted".to_string());
+                    }
+                }
+                Ok(Event::Frame(WorkerMsg::Write { id, path, op }, body)) => {
+                    if !crate::supervisor::serve_write(
+                        self.writer.clone(),
+                        id,
+                        op,
+                        path,
+                        body,
+                        write_scope.clone(),
+                        deadline,
+                    ) {
+                        break Err("file task capacity exhausted".to_string());
                     }
                 }
                 Ok(Event::Frame(WorkerMsg::HostCall { id, name }, body)) => {

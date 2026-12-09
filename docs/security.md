@@ -129,13 +129,46 @@ XFS, Btrfs, ZFS, F2FS, EROFS and SquashFS; macOS accepts APFS, HFS and tmpfs.
 Network/FUSE and unrecognized filesystems are rejected. On macOS, opening
 precedes the file-type check, so granted directories must not be writable by
 untrusted actors able to create device nodes. Reads use the body cap (default 1 MiB).
-There is no write, delete or directory listing API.
+There is no directory listing API.
 
 At most eight file-read tasks are admitted process-wide, with no unbounded
 queue. A blocked filesystem read can retain its slot until the OS returns;
 the caller can time out, and saturation fails closed. Even a rejected remote
 path may stall during path resolution before filesystem validation. This is a
 host admission bound, not a claim that arbitrary kernel I/O can be interrupted.
+
+## File writes
+
+`--allow-write` does not change the worker's kernel policy: Landlock and
+Seatbelt still deny it every filesystem write. Each write is a request to the
+parent, which checks the grant and performs it as its own user, so OS
+permissions, read-only mounts and quotas still apply. Grants are canonicalized
+when they are set up; broad grants (`/`, one-level paths, home and its parents,
+parents of the working directory, system trees, the executable's directory and
+unsupported filesystems) are refused.
+
+The parent opens the grant by walking from `/` with `O_NOFOLLOW`, then each
+directory below it relative to its open parent, and performs the final
+operation with an `*at` call on that pinned directory. `..` and every symlink
+below a grant are refused; `remove` deletes a symlink itself, never its target.
+New files are created with `O_EXCL`; overwrite and `insertLines` write a temp
+file and rename it over the target, so readers never see a partial file and a
+hard link to the old inode (perhaps outside the grant) keeps its contents.
+Append writes in place and therefore refuses files with more than one hard
+link; another local process could still add a link after that check. On Linux,
+existing files are checked through an `O_PATH` descriptor before being opened;
+on macOS, as for reads, the non-blocking open precedes the type check.
+
+Residual risks: a write admitted before the call deadline can finish after it
+(the reply is dropped); a write already in progress cannot be cancelled. If the
+parent is killed during overwrite or `insertLines`, a hidden
+`.NAME.sugarbun-*` temp file can remain. Overwrite keeps permission bits but
+not ownership when the parent does not own the file. Concurrent writers are
+last-writer-wins; there is no locking. A recursive remove that exhausts the
+operation budget (1024 per run) can leave a partially removed tree. Writes
+share the eight-task file admission bound with reads; each run also has a byte
+budget (`--max-write-mb`, default 16 MiB). Warm-call write-grant replacement,
+like reads, governs subsequent admissions only.
 
 Warm-call read-grant replacement applies only to subsequent broker admissions.
 Already admitted reads retain their admission-time prefix snapshot; previously
