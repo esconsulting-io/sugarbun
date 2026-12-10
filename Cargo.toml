@@ -19,7 +19,7 @@ version = "0.1.0-rc.2"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/esconsulting-io/sugarbun"
-rust-version = "1.99"
+rust-version = "1.97"
 
 [workspace.dependencies]
 sugarbun-sys = { path = "crates/sugarbun-sys", version = "0.1.0-rc.2" }

@@ -76,7 +76,7 @@ The ABI version stays 5. `sugarbun_jsc_heap_symbols` is a new function; old call
 
 ## Build
 
-Android NDK r27b and a Rust toolchain that can read `rust-toolchain.toml` (1.99.1). The script downloads the NDK into `$HOME/android-ndk` when `SUGARBUN_ANDROID_NDK` and `ANDROID_NDK_HOME` are unset.
+Android NDK r27b and a Rust toolchain that can read `rust-toolchain.toml` (1.99.1; the minimum supported Rust version is 1.97). The script downloads the NDK into `$HOME/android-ndk` when `SUGARBUN_ANDROID_NDK` and `ANDROID_NDK_HOME` are unset.
 
 ```bash
 SUGARBUN_ANDROID_INTERNAL=1 scripts/build-android.sh

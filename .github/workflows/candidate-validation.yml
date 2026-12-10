@@ -127,10 +127,32 @@ jobs:
           rustup target add aarch64-linux-android x86_64-linux-android
           env -u ANDROID_NDK_HOME scripts/build-android.sh
 
+  msrv:
+    name: Minimum supported Rust (1.97)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ inputs.candidate }}
+          persist-credentials: false
+      - name: Linux prerequisites
+        run: sudo apt-get update && sudo apt-get install -y libjavascriptcoregtk-6.0-dev
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: candidate-msrv
+      - name: Check the workspace on the declared rust-version
+        env:
+          RUSTUP_TOOLCHAIN: '1.97.0'
+        run: |
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+          grep -qx 'rust-version = "1.97"' Cargo.toml
+          cargo check --locked --workspace --all-targets
+
   required:
     name: Candidate validated
     if: always()
-    needs: [platform, debian, android, workflows]
+    needs: [platform, debian, android, msrv, workflows]
     runs-on: ubuntu-24.04
     steps:
       - name: Fail closed on skipped or failed checks
@@ -138,5 +160,6 @@ jobs:
           PLATFORM: ${{ needs.platform.result }}
           DEBIAN: ${{ needs.debian.result }}
           ANDROID: ${{ needs.android.result }}
+          MSRV: ${{ needs.msrv.result }}
           WORKFLOWS: ${{ needs.workflows.result }}
-        run: test "$PLATFORM" = success && test "$DEBIAN" = success && test "$ANDROID" = success && test "$WORKFLOWS" = success
+        run: test "$PLATFORM" = success && test "$DEBIAN" = success && test "$ANDROID" = success && test "$MSRV" = success && test "$WORKFLOWS" = success
