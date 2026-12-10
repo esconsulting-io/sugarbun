@@ -7,9 +7,9 @@ still contains the previous prerelease version.
 
 ## 0.1.0-rc.3 — unreleased candidate
 
-This candidate adds file writes to the 0.1.0-rc.2 tag (2 December 2026). It has
-not been tagged or published by this change; consult the release inventory for
-available artifacts.
+This candidate adds file writes, and bytes and streams for host calls, to the
+0.1.0-rc.2 tag (2 December 2026). It has not been tagged or published by this
+change; consult the release inventory for available artifacts.
 
 - New `--allow-write=PATH[,PATH...]` grant with parent-brokered
   `sugarbun.writeText`, `writeBytes`, `appendText`, `appendBytes`,
@@ -26,6 +26,20 @@ available artifacts.
   `--max-write-mb` MiB (default 16). Available as `allow_write` in `serve`,
   `allow_write`/`max_write_mb` in Python, and `write_prefixes`/`max_write_mb`
   in the C ABI, whose version is now 6.
+- Host calls carry bytes. `sugarbun.hostCall(name, payload, bytes)` attaches
+  a `Uint8Array`, `ArrayBuffer` or typed array, and the new
+  `sugarbun.hostCallBytes` resolves with `{ value, bytes }` when the host
+  answers with bytes; JSON and bytes together fit `--max-body-mb`. The new
+  `sugarbun.hostStream(name, payload)` gives a `writable`, a `readable` and a
+  `result` for data past the body cap, in 64 KiB chunks with four chunks of
+  credit per direction. Python handlers take a third `data` parameter and
+  return `HostAnswer(value, data)`; `Worker.call(host_stream=...)` serves
+  streams through `HostStream`. Rust adds `HostHandler::call_bytes` and
+  `stream`, `HostReply::send_bytes`, `HostStream`, and
+  `HostExecutor::with_bytes`/`with_streams`. `serve` carries both as base64
+  lines. Existing JSON host calls and handlers are unchanged; hosts that do
+  not opt in refuse bytes and streams. The C ABI does not deliver them yet.
+  New example: [onnx-squeezenet](examples/onnx-squeezenet/README.md).
 
 ## 0.1.0-rc.2 — tagged 2 December 2026
 

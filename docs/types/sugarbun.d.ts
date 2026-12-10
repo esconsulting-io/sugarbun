@@ -23,5 +23,18 @@ declare namespace sugarbun {
   function remove(path: string, options?: { recursive?: boolean }): void;
   /** Needs --allow-write on directories covering both paths. Fails with AlreadyExists unless `overwrite`. */
   function rename(from: string, to: string, options?: { overwrite?: boolean }): void;
-  function hostCall(name: string, payload: unknown): Promise<unknown>;
+  /** Bytes a host call or stream accepts: copied, any view's own range only. */
+  type HostBytes = Uint8Array | ArrayBuffer | ArrayBufferView;
+  /** Warm worker calls with a host handler only. JSON and bytes together fit --max-body-mb. Rejects if the host answers with bytes. */
+  function hostCall(name: string, payload?: unknown, bytes?: HostBytes): Promise<unknown>;
+  /** As hostCall, and resolves with the host's bytes too (empty when it sent none). */
+  function hostCallBytes(name: string, payload?: unknown, bytes?: HostBytes): Promise<{ value: unknown; bytes: Uint8Array }>;
+  /** A two-way byte stream with the host, in chunks of at most 64 KiB with four chunks of credit per direction. Not limited by --max-body-mb. The host's JSON answer settles `result`, ends `readable` and fails further writes. */
+  interface HostStream {
+    readonly writable: WritableStream<HostBytes | string>;
+    readonly readable: ReadableStream<Uint8Array>;
+    readonly result: Promise<unknown>;
+  }
+  /** Warm worker calls with a host handler only; shares the eight in-flight host calls. */
+  function hostStream(name: string, payload?: unknown): HostStream;
 }

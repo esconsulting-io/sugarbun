@@ -1477,24 +1477,44 @@
 
   // ---------------------------------------------------------------- sugarbun
 
-  // Host calls: a named request with a JSON payload, answered by the
-  // embedder's callback. What the names mean is the embedder's business.
+  // Host calls: a named request with a JSON payload (and optionally one
+  // binary attachment), answered by the embedder's callback. What the names
+  // mean is the embedder's business.
+  const STREAM_CHUNK = 64 * 1024;
+  const STREAM_WINDOW = 4;
   const hostPending = new Map();
-  function hostCall(name, payload = null) {
+
+  function hostJson(payload) {
     const json = JSON.stringify(payload === undefined ? null : payload);
-    if (json === undefined) return Promise.reject(new TypeError("the host call payload has no JSON form"));
+    if (json === undefined) throw new TypeError("the host call payload has no JSON form");
+    return json;
+  }
+
+  function hostRequest(name, payload, bytes, wantBytes) {
     let id;
     try {
-      id = H.hostSend(String(name), json);
+      const json = hostJson(payload);
+      const u8 = bytes === undefined || bytes === null ? undefined : toU8(bytes, "bytes");
+      id = H.hostSend(String(name), json, u8);
     } catch (e) {
       return Promise.reject(e);
     }
-    return new Promise((resolve, reject) => hostPending.set(id, { resolve, reject }));
+    return new Promise((resolve, reject) => hostPending.set(id, { resolve, reject, wantBytes }));
   }
-  function settleHost(id, ok, text) {
+
+  // Resolves to the host's JSON answer. A host that answers with bytes
+  // rejects it: use hostCallBytes to receive them.
+  const hostCall = (name, payload = null, bytes = undefined) =>
+    hostRequest(name, payload, bytes, false);
+  // Resolves to { value, bytes }; bytes is empty when the host sent none.
+  const hostCallBytes = (name, payload = null, bytes = undefined) =>
+    hostRequest(name, payload, bytes, true);
+
+  function settleHost(id, ok, text, bytes) {
     const p = hostPending.get(id);
     if (!p) return;
     hostPending.delete(id);
+    if (p.stream) p.stream.finish(ok, text);
     if (!ok) {
       p.reject(new Error(text));
       return;
@@ -1506,7 +1526,133 @@
       p.reject(new TypeError("the host answered with invalid JSON"));
       return;
     }
-    p.resolve(value);
+    if (p.wantBytes) {
+      p.resolve({ value, bytes: bytes === undefined ? new Uint8Array(0) : bytes });
+    } else if (bytes !== undefined) {
+      p.reject(new TypeError("the host answered with bytes; use sugarbun.hostCallBytes to receive them"));
+    } else {
+      p.resolve(value);
+    }
+  }
+
+  // A host stream: bytes flow both ways in chunks of at most STREAM_CHUNK,
+  // each direction limited to STREAM_WINDOW unacknowledged chunks, and the
+  // host's final JSON answer settles `result`. The answer also ends the
+  // readable side and fails further writes.
+  function hostStream(name, payload = null) {
+    const json = hostJson(payload);
+    const S = webStreams();
+    const id = H.streamOpen(String(name), json);
+
+    let credit = STREAM_WINDOW;
+    let creditWaiters = [];
+    let finished = false;
+    let failure = null;
+    const inbox = [];
+    let pullWaiter = null;
+    const ended = () => failure || new TypeError("the host already answered this stream");
+
+    let resolveResult, rejectResult;
+    const result = new Promise((resolve, reject) => {
+      resolveResult = resolve;
+      rejectResult = reject;
+    });
+
+    const control = {
+      credit(n) {
+        credit += n;
+        while (credit > 0 && creditWaiters.length > 0) {
+          credit--;
+          creditWaiters.shift().resolve();
+        }
+      },
+      chunk(u8) {
+        if (pullWaiter) {
+          const w = pullWaiter;
+          pullWaiter = null;
+          w(u8);
+        } else {
+          inbox.push(u8);
+        }
+      },
+      finish(ok, text) {
+        finished = true;
+        if (!ok) failure = new Error(text);
+        const waiters = creditWaiters;
+        creditWaiters = [];
+        for (const w of waiters) w.reject(ended());
+        if (pullWaiter) {
+          const w = pullWaiter;
+          pullWaiter = null;
+          w(null);
+        }
+      },
+    };
+
+    function takeCredit() {
+      if (finished) return Promise.reject(ended());
+      if (credit > 0) {
+        credit--;
+        return Promise.resolve();
+      }
+      return new Promise((resolve, reject) => creditWaiters.push({ resolve, reject }));
+    }
+
+    const writable = new S.WritableStream({
+      async write(chunk) {
+        const u8 = typeof chunk === "string" ? utf8(chunk) : toU8(chunk, "chunk");
+        for (let off = 0; off < u8.length; off += STREAM_CHUNK) {
+          await takeCredit();
+          H.streamChunk(id, u8.slice(off, off + STREAM_CHUNK));
+        }
+      },
+      close() {
+        if (!finished) H.streamEnd(id);
+      },
+      abort() {
+        if (!finished) H.streamAbort(id);
+      },
+    });
+
+    // highWaterMark 0: a chunk leaves the inbox only when the guest reads,
+    // and only then is its credit returned to the host.
+    const readable = new S.ReadableStream({
+      pull(controller) {
+        const deliver = (u8) => {
+          if (u8 === null) {
+            if (failure) controller.error(failure);
+            else controller.close();
+            return;
+          }
+          controller.enqueue(u8);
+          if (!finished) H.streamCredit(id, 1);
+        };
+        if (inbox.length > 0) return deliver(inbox.shift());
+        if (finished) return deliver(null);
+        return new Promise((resolve) => {
+          pullWaiter = (u8) => {
+            deliver(u8);
+            resolve();
+          };
+        });
+      },
+      cancel() {
+        if (!finished) H.streamAbort(id);
+      },
+    }, { highWaterMark: 0 });
+
+    hostPending.set(id, { resolve: resolveResult, reject: rejectResult, wantBytes: false, stream: control });
+    return Object.freeze({ writable, readable, result });
+  }
+
+  function streamChunk(id, u8) {
+    const p = hostPending.get(id);
+    if (p && p.stream) p.stream.chunk(u8);
+  }
+
+  function streamCredit(id, n) {
+    const p = hostPending.get(id);
+    if (p && p.stream) p.stream.credit(n);
   }
 
   function writeMode(opts) {
@@ -1557,6 +1703,8 @@
       H.rename(String(from), String(to), flag(opts, "overwrite"));
     },
     hostCall,
+    hostCallBytes,
+    hostStream,
   });
   define(G, "sugarbun", sugarbun);
 
@@ -1627,7 +1775,10 @@
       }
       const staleHost = [...hostPending.values()];
       hostPending.clear();
-      for (const p of staleHost) p.reject(stale);
+      for (const p of staleHost) {
+        if (p.stream) p.stream.finish(false, stale.message);
+        p.reject(stale);
+      }
     },
     finishEval(value) {
       report(value);
@@ -1637,6 +1788,8 @@
     },
     settleFetch,
     settleHost,
+    streamChunk,
+    streamCredit,
     fireTimer,
   };
 })

@@ -43,6 +43,16 @@ pub const MAX_HOST_CALLS_IN_FLIGHT: usize = 8;
 /// The longest host-call name.
 pub const MAX_HOST_CALL_NAME: usize = 128;
 
+/// The largest chunk either side sends on a `sugarbun.hostStream`.
+pub const STREAM_CHUNK: usize = 64 * 1024;
+
+/// How many chunks each direction of a host stream may have unacknowledged.
+/// Both sides start with this much credit; the receiver returns one credit
+/// per chunk it consumes. A sender that goes past its credit breaks the
+/// protocol, so each stream holds at most this many chunks in memory per
+/// direction.
+pub const STREAM_WINDOW: u32 = 4;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Mode {
@@ -106,9 +116,34 @@ pub enum WorkerMsg {
         url: String,
         headers: Vec<(String, String)>,
     },
-    /// `sugarbun.hostCall(name, payload)`: the body is the payload as JSON.
-    /// The parent answers with [`ParentMsg::HostResult`] for the same id.
-    HostCall { id: u32, name: String },
+    /// `sugarbun.hostCall(name, payload, bytes?)`: the body is the payload
+    /// as JSON followed by `bin` bytes of binary attachment. The parent
+    /// answers with [`ParentMsg::HostResult`] for the same id.
+    HostCall {
+        id: u32,
+        name: String,
+        #[serde(default)]
+        bin: usize,
+    },
+    /// `sugarbun.hostStream(name, payload)`: the body is the payload as
+    /// JSON. The id shares the host-call admission budget and is settled by
+    /// [`ParentMsg::HostResult`].
+    #[serde(rename = "stream_open")]
+    StreamOpen { id: u32, name: String },
+    /// One chunk (at most [`STREAM_CHUNK`] bytes, the body) of a stream the
+    /// guest writes. Spends one credit.
+    #[serde(rename = "stream_chunk")]
+    StreamChunk { id: u32 },
+    /// The guest closed its writable side: no more chunks.
+    #[serde(rename = "stream_end")]
+    StreamEnd { id: u32 },
+    /// The guest aborted its writable side or cancelled its readable side.
+    #[serde(rename = "stream_abort")]
+    StreamAbort { id: u32 },
+    /// The guest consumed `n` chunks the host sent and grants that much
+    /// more credit.
+    #[serde(rename = "stream_credit")]
+    StreamCredit { id: u32, n: u32 },
     /// Answer to [`ParentMsg::Load`]. `error` is set when the worker refused.
     Loaded { hash: String, error: Option<String> },
     /// Answer to [`ParentMsg::Call`]. The body is `value_len` bytes of value
@@ -164,11 +199,27 @@ pub enum ParentMsg {
     Aborted {
         id: u32,
     },
-    /// Answer to [`WorkerMsg::HostCall`]. The body is the result as JSON
-    /// when `ok`, else the error message.
+    /// Answer to [`WorkerMsg::HostCall`] or [`WorkerMsg::StreamOpen`]. The
+    /// body is the result as JSON followed by `bin` bytes of binary answer
+    /// when `ok`, else the error message. For a stream it also closes the
+    /// guest's readable side after the chunks already sent.
     HostResult {
         id: u32,
         ok: bool,
+        #[serde(default)]
+        bin: usize,
+    },
+    /// One chunk (the body) the host sends on a stream. Spends one credit.
+    #[serde(rename = "stream_chunk")]
+    StreamChunk {
+        id: u32,
+    },
+    /// The host consumed `n` chunks the guest wrote and grants that much
+    /// more credit.
+    #[serde(rename = "stream_credit")]
+    StreamCredit {
+        id: u32,
+        n: u32,
     },
     /// Warm worker: bind to this bundle (code in the body). A worker bound
     /// to another hash refuses.
