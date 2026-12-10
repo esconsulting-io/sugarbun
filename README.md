@@ -210,7 +210,10 @@ host-side handler. Keep credentials in your application and expose a narrow
 operation—for example, the authenticated customer's order status. The handler
 must validate the operation, payload and session; callback code remains trusted
 host code with its own deadlines and side effects. Follow the complete
-[authorized host-operation example](docs/guides/host-calls.md).
+[authorized host-operation example](docs/guides/host-calls.md). Host calls can
+also carry bytes, such as a `Float32Array` tensor, and `sugarbun.hostStream`
+moves larger data in chunks; the [SqueezeNet example](examples/onnx-squeezenet/README.md)
+runs ONNX inference in the host this way.
 
 ## Reuse a worker when it makes sense
 

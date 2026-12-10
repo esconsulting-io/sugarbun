@@ -58,6 +58,71 @@ also bound database/network time, result size and concurrency, redact errors,
 and make retry behavior explicit. Host network clients need their own outbound
 policy; guest fetch grants do not constrain callback code.
 
+## Bytes and streams
+
+A host call may carry binary data next to its JSON payload, in both
+directions. In Python, a handler with a third parameter receives the guest's
+bytes, and returning `sugarbun.HostAnswer(value, data)` answers with bytes,
+which the guest reads through `sugarbun.hostCallBytes`. A two-parameter
+handler keeps working: a guest call that attaches bytes is refused with an
+error instead.
+
+```python
+import array
+import sugarbun
+
+SOURCE = """
+export async function double(values: number[]) {
+  const { value, bytes } = await sugarbun.hostCallBytes(
+    "double", { n: values.length }, new Float32Array(values));
+  return { value, out: Array.from(new Float32Array(bytes.buffer)) };
+}
+export async function total(parts: number) {
+  const s = sugarbun.hostStream("total", null);
+  const w = s.writable.getWriter();
+  for (let i = 0; i < parts; i++) await w.write(new Uint8Array(100_000).fill(1));
+  await w.close();
+  return await s.result;
+}
+"""
+
+def host_call(name, payload, data=None):
+    if name != "double" or data is None or len(data) != 4 * payload["n"]:
+        raise PermissionError("operation denied")
+    floats = array.array("f", data)
+    return sugarbun.HostAnswer({"n": len(floats)}, array.array("f", (2 * x for x in floats)).tobytes())
+
+def host_stream(name, payload, stream):
+    if name != "total":
+        raise PermissionError("stream denied")
+    return sum(len(chunk) for chunk in stream)
+
+if __name__ == "__main__":
+    with sugarbun.Worker.spawn() as worker:
+        worker.load_source(SOURCE)
+        r = worker.call("double", {"values": [1.5, 2]}, host_call=host_call, timeout_s=5)
+        assert r.value == {"value": {"n": 2}, "out": [3.0, 4.0]}
+        r = worker.call("total", {"parts": 30}, host_stream=host_stream, timeout_s=10)
+        assert r.value == 3_000_000  # past the 1 MiB body cap
+```
+
+A stream carries data that is larger than the body cap or arrives in pieces.
+Iterating a `HostStream` yields the guest's chunks (at most 64 KiB each), and
+`write(data)` sends bytes to the guest's `readable`. The handler's return
+value settles the guest's `result`. Each direction holds at most four chunks
+waiting, so a slow handler slows the guest instead of buffering everything. A
+`host_stream` handler runs on the same eight-job scheduler as host calls and
+holds its slot until it returns.
+
+In Rust, implement `HostHandler::call_bytes` and `HostHandler::stream`, or use
+`HostExecutor::with_bytes` and `with_streams`. `HostStream` is `Send + Sync`,
+so one thread can `recv` while another `send`s, and `finish` answers it. The
+C ABI does not deliver bytes or streams yet: a guest call that uses them is
+refused, and JSON host calls are unchanged.
+
+[The SqueezeNet example](../../examples/onnx-squeezenet/README.md) uses both to
+run ONNX inference in the host for a sandboxed tool.
+
 ## Deadlines and cancellation
 
 Payloads and replies must be JSON and fit the body limit; at most eight host

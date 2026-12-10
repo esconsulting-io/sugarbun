@@ -20,6 +20,29 @@
 //! {"op":"close"}
 //! ```
 //!
+//! Binary data travels as standard base64. A host call made with bytes
+//! (`sugarbun.hostCall(name, payload, bytes)`) carries `"bytes":"<base64>"`
+//! in its `host_call` line, and a `host_result` may carry `"bytes"` too.
+//!
+//! A `sugarbun.hostStream(name, payload)` opens with
+//! `{"host_stream":{"id":2,"name":"...","payload":{...}}}`. Then, until the
+//! `host_result` for that id:
+//!
+//! ```text
+//! {"stream_chunk":{"id":2,"data":"<base64>"}}   the guest wrote a chunk
+//! {"op":"stream_ack","id":2}                    the host consumed one
+//! {"stream_end":{"id":2}}                       the guest closed its side
+//! {"stream_error":{"id":2,"error":"..."}}       the guest aborted the stream
+//! {"op":"stream_chunk","id":2,"data":"<base64>"}  the host sends a chunk
+//! {"stream_credit":{"id":2,"n":1}}              the host may send one more
+//! ```
+//!
+//! Each direction starts with four chunks of credit (`STREAM_WINDOW`) and a
+//! chunk decodes to at most 64 KiB. serve sends no more `stream_chunk` lines
+//! than the host has acknowledged plus four; a host that sends past its
+//! credit gets a `stream_error` and the chunk is dropped. The `host_result`
+//! is delivered after the host's chunks before it.
+//!
 //! Grants: `load` takes `allow_net`, `allow_env`, `allow_read`, `allow_write`,
 //! `allow_private_net`, `allow_private_hosts`, and `ca_certs`; a missing key
 //! grants nothing. A
@@ -35,12 +58,16 @@
 use std::collections::HashMap;
 use std::io::{BufRead, Write};
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as B64;
 use serde_json::{Value, json};
 use sugarbun::permissions::{GrantOverrides, NetGrant};
-use sugarbun::warm::{HostReply, WarmWorker, WorkerOptions};
+use sugarbun::protocol::{STREAM_CHUNK, STREAM_WINDOW};
+use sugarbun::warm::{HostHandler, HostReply, HostStream, WarmWorker, WorkerOptions};
 use sugarbun::{Error, Grants, Limits, RunConfig};
 
 fn line(v: &str) -> std::io::Result<()> {
@@ -217,10 +244,195 @@ fn load(w: &mut WarmWorker, req: &Value) -> Result<String, Error> {
     Ok(json!({ "ok": true, "hash": artifact.hash, "tools": w.tools() }).to_string())
 }
 
-type Pending = Arc<Mutex<HashMap<u64, HostReply>>>;
+/// What a `host_result` line answers.
+enum Waiting {
+    Call(HostReply),
+    /// The stream's writer thread, which sends queued chunks and then the
+    /// answer, in that order.
+    Stream(mpsc::Sender<Out>),
+}
+
+/// Work for a stream's writer thread.
+enum Out {
+    Chunk(Vec<u8>),
+    Finish(std::result::Result<Value, String>),
+}
+
+/// The host side of one open stream, as the stdin thread sees it.
+struct Live {
+    /// Chunks the host sent that are not yet passed to the worker.
+    queued: Arc<AtomicU32>,
+    /// One message per `stream_ack`.
+    acks: mpsc::Sender<()>,
+    /// The writer thread's queue.
+    out: mpsc::Sender<Out>,
+}
+
+type Pending = Arc<Mutex<HashMap<u64, Waiting>>>;
+type Streams = Arc<Mutex<HashMap<u64, Live>>>;
+
+struct ServeHost<'a> {
+    pending: &'a Pending,
+    streams: &'a Streams,
+    next_id: &'a mut u64,
+}
+
+impl ServeHost<'_> {
+    fn id(&mut self) -> u64 {
+        let id = *self.next_id;
+        *self.next_id += 1;
+        id
+    }
+}
+
+impl HostHandler for ServeHost<'_> {
+    fn call(&mut self, name: &str, payload: Value, reply: HostReply) {
+        let id = self.id();
+        self.pending
+            .lock()
+            .unwrap()
+            .insert(id, Waiting::Call(reply));
+        let _ = line(
+            &json!({ "host_call": { "id": id, "name": name, "payload": payload } }).to_string(),
+        );
+    }
+
+    fn call_bytes(&mut self, name: &str, payload: Value, bytes: Vec<u8>, reply: HostReply) {
+        let id = self.id();
+        self.pending
+            .lock()
+            .unwrap()
+            .insert(id, Waiting::Call(reply));
+        let msg = json!({ "host_call": {
+            "id": id, "name": name, "payload": payload, "bytes": B64.encode(&bytes),
+        } });
+        let _ = line(&msg.to_string());
+    }
+
+    fn stream(&mut self, name: &str, payload: Value, stream: HostStream) {
+        let id = self.id();
+        let stream = Arc::new(stream);
+        let (out_tx, out_rx) = mpsc::channel::<Out>();
+        let (ack_tx, ack_rx) = mpsc::channel::<()>();
+        let queued = Arc::new(AtomicU32::new(0));
+        self.streams.lock().unwrap().insert(
+            id,
+            Live {
+                queued: queued.clone(),
+                acks: ack_tx,
+                out: out_tx.clone(),
+            },
+        );
+        self.pending
+            .lock()
+            .unwrap()
+            .insert(id, Waiting::Stream(out_tx));
+        let _ = line(
+            &json!({ "host_stream": { "id": id, "name": name, "payload": payload } }).to_string(),
+        );
+
+        // Guest to host: pass chunks on while the host has acknowledged
+        // enough of them.
+        let reader = stream.clone();
+        std::thread::spawn(move || {
+            let mut unacked = 0u32;
+            loop {
+                while unacked >= STREAM_WINDOW {
+                    match ack_rx.recv_timeout(Duration::from_millis(50)) {
+                        Ok(()) => unacked -= 1,
+                        Err(mpsc::RecvTimeoutError::Timeout) if !reader.is_cancelled() => {}
+                        _ => return,
+                    }
+                }
+                while ack_rx.try_recv().is_ok() {
+                    unacked = unacked.saturating_sub(1);
+                }
+                let msg = match reader.recv() {
+                    Ok(Some(chunk)) => {
+                        unacked += 1;
+                        json!({ "stream_chunk": { "id": id, "data": B64.encode(&chunk) } })
+                    }
+                    Ok(None) => {
+                        let _ = line(&json!({ "stream_end": { "id": id } }).to_string());
+                        return;
+                    }
+                    Err(e) => {
+                        // A call that ended, or a stream the host answered,
+                        // needs no error line.
+                        if !reader.is_cancelled() && !reader.is_finished() {
+                            let _ = line(
+                                &json!({ "stream_error": { "id": id, "error": e } }).to_string(),
+                            );
+                        }
+                        return;
+                    }
+                };
+                let _ = line(&msg.to_string());
+            }
+        });
+
+        // Host to guest: send queued chunks as the guest takes them, then
+        // the answer.
+        std::thread::spawn(move || {
+            let mut failed = false;
+            while let Ok(out) = out_rx.recv() {
+                match out {
+                    Out::Chunk(data) => {
+                        queued.fetch_sub(1, Ordering::SeqCst);
+                        if failed {
+                            continue;
+                        }
+                        match stream.send(&data) {
+                            Ok(()) => {
+                                let msg = json!({ "stream_credit": { "id": id, "n": 1 } });
+                                let _ = line(&msg.to_string());
+                            }
+                            Err(e) => {
+                                failed = true;
+                                if !stream.is_cancelled() && !stream.is_finished() {
+                                    let msg = json!({ "stream_error": { "id": id, "error": e } });
+                                    let _ = line(&msg.to_string());
+                                }
+                            }
+                        }
+                    }
+                    Out::Finish(result) => {
+                        stream.finish(result);
+                        return;
+                    }
+                }
+            }
+        });
+    }
+}
+
+fn host_result(v: &Value) -> std::result::Result<(Value, Vec<u8>), String> {
+    if v.get("ok").and_then(Value::as_bool) != Some(true) {
+        return Err(v
+            .get("error")
+            .and_then(Value::as_str)
+            .unwrap_or("the host call failed")
+            .to_string());
+    }
+    let value = v.get("value").cloned().unwrap_or(Value::Null);
+    let bytes = match v.get("bytes") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::String(b)) => B64
+            .decode(b)
+            .map_err(|e| format!("the host's bytes are not base64: {e}"))?,
+        Some(_) => return Err("the host's bytes must be a base64 string".into()),
+    };
+    Ok((value, bytes))
+}
 
 /// The answer line, and whether the worker is still alive.
-fn call(w: &mut WarmWorker, req: &Value, pending: &Pending, next_id: &mut u64) -> (String, bool) {
+fn call(
+    w: &mut WarmWorker,
+    req: &Value,
+    pending: &Pending,
+    streams: &Streams,
+    next_id: &mut u64,
+) -> (String, bool) {
     let parsed = (|| {
         let export = match req.get("export") {
             None | Some(Value::Null) => None,
@@ -239,13 +451,10 @@ fn call(w: &mut WarmWorker, req: &Value, pending: &Pending, next_id: &mut u64) -
         Ok(p) => p,
         Err(e) => return (failure(&e, &[], true), true),
     };
-    let mut handler = |name: &str, payload: Value, reply: HostReply| {
-        let id = *next_id;
-        *next_id += 1;
-        pending.lock().unwrap().insert(id, reply);
-        let _ = line(
-            &json!({ "host_call": { "id": id, "name": name, "payload": payload } }).to_string(),
-        );
+    let mut handler = ServeHost {
+        pending,
+        streams,
+        next_id,
     };
     let result = match export {
         Some(export) => {
@@ -255,8 +464,9 @@ fn call(w: &mut WarmWorker, req: &Value, pending: &Pending, next_id: &mut u64) -
         None => w.call_default(req.get("args"), &grants, timeout, Some(&mut handler)),
     };
     // Unanswered host calls of this call answer with an error, which a
-    // finished call ignores.
+    // finished call ignores. Dropping a stream's writer channel ends it.
     pending.lock().unwrap().clear();
+    streams.lock().unwrap().clear();
     match result {
         Ok(out) => {
             let stderr = serde_json::to_string(&String::from_utf8_lossy(&out.stderr))
@@ -274,33 +484,76 @@ fn call(w: &mut WarmWorker, req: &Value, pending: &Pending, next_id: &mut u64) -
     }
 }
 
-/// Read stdin on a thread: `host_result` lines answer pending host calls
-/// at once (a call is running then), everything else goes to the main loop.
-fn read_requests(pending: Pending) -> mpsc::Receiver<String> {
+/// Read stdin on a thread: `host_result` and stream lines are handled at
+/// once (a call is running then), everything else goes to the main loop.
+fn read_requests(pending: Pending, streams: Streams) -> mpsc::Receiver<String> {
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
         for req in std::io::stdin().lock().lines() {
             let Ok(req) = req else { break };
-            if let Ok(v) = serde_json::from_str::<Value>(&req)
-                && v.get("op").and_then(Value::as_str) == Some("host_result")
-            {
-                let id = v.get("id").and_then(Value::as_u64).unwrap_or(0);
-                if let Some(reply) = pending.lock().unwrap().remove(&id) {
-                    let result = if v.get("ok").and_then(Value::as_bool) == Some(true) {
-                        Ok(v.get("value").cloned().unwrap_or(Value::Null))
-                    } else {
-                        Err(v
-                            .get("error")
-                            .and_then(Value::as_str)
-                            .unwrap_or("the host call failed")
-                            .to_string())
-                    };
-                    reply.send(result);
+            let op = serde_json::from_str::<Value>(&req).ok().and_then(|v| {
+                let op = v.get("op").and_then(Value::as_str)?.to_string();
+                Some((op, v))
+            });
+            match op {
+                Some((op, v)) if op == "host_result" => {
+                    let id = v.get("id").and_then(Value::as_u64).unwrap_or(0);
+                    let waiting = pending.lock().unwrap().remove(&id);
+                    match waiting {
+                        Some(Waiting::Call(reply)) => reply.send_bytes(host_result(&v)),
+                        Some(Waiting::Stream(out)) => {
+                            streams.lock().unwrap().remove(&id);
+                            let result = host_result(&v).and_then(|(value, bytes)| {
+                                if bytes.is_empty() {
+                                    Ok(value)
+                                } else {
+                                    Err("a stream's answer cannot carry bytes; send them as chunks"
+                                        .into())
+                                }
+                            });
+                            let _ = out.send(Out::Finish(result));
+                        }
+                        None => {}
+                    }
                 }
-                continue;
-            }
-            if tx.send(req).is_err() {
-                break;
+                Some((op, v)) if op == "stream_ack" => {
+                    let id = v.get("id").and_then(Value::as_u64).unwrap_or(0);
+                    if let Some(live) = streams.lock().unwrap().get(&id) {
+                        let _ = live.acks.send(());
+                    }
+                }
+                Some((op, v)) if op == "stream_chunk" => {
+                    let id = v.get("id").and_then(Value::as_u64).unwrap_or(0);
+                    let streams = streams.lock().unwrap();
+                    let Some(live) = streams.get(&id) else {
+                        continue;
+                    };
+                    let data = v.get("data").and_then(Value::as_str).map(|d| B64.decode(d));
+                    let error = match data {
+                        Some(Ok(d)) if d.len() <= STREAM_CHUNK => {
+                            if live.queued.fetch_add(1, Ordering::SeqCst) >= STREAM_WINDOW {
+                                live.queued.fetch_sub(1, Ordering::SeqCst);
+                                Some("the host sent a chunk past its stream credit".to_string())
+                            } else {
+                                let _ = live.out.send(Out::Chunk(d));
+                                None
+                            }
+                        }
+                        Some(Ok(_)) => Some(format!(
+                            "a stream chunk must decode to at most {STREAM_CHUNK} bytes"
+                        )),
+                        _ => Some("a stream chunk needs base64 \"data\"".to_string()),
+                    };
+                    if let Some(e) = error {
+                        let _ =
+                            line(&json!({ "stream_error": { "id": id, "error": e } }).to_string());
+                    }
+                }
+                _ => {
+                    if tx.send(req).is_err() {
+                        break;
+                    }
+                }
             }
         }
     });
@@ -326,7 +579,8 @@ pub fn serve(limits: &Limits, config: &RunConfig, stateful: bool) -> Result<Exit
         .to_string(),
     )?;
     let pending: Pending = Arc::new(Mutex::new(HashMap::new()));
-    let requests = read_requests(pending.clone());
+    let streams: Streams = Arc::new(Mutex::new(HashMap::new()));
+    let requests = read_requests(pending.clone(), streams.clone());
     let mut next_id = 1u64;
     for req in requests {
         if req.trim().is_empty() {
@@ -348,7 +602,7 @@ pub fn serve(limits: &Limits, config: &RunConfig, stateful: bool) -> Result<Exit
                 Ok(a) => (a, true),
                 Err(e) => (failure(&e, &[], w.alive()), w.alive()),
             },
-            Some("call") => call(&mut w, &req, &pending, &mut next_id),
+            Some("call") => call(&mut w, &req, &pending, &streams, &mut next_id),
             Some("close") => break,
             _ => (
                 failure(

@@ -36,3 +36,4 @@ for example in pydantic-ai-codemode swapi-graph-agent; do
     run_checks uv run --locked pytest -q &&
     uv run --locked python ../../../scripts/security/check-traceparent.py)
 done
+(cd examples/onnx-squeezenet && uv sync --locked -q && run_checks uv run --locked pytest -q)

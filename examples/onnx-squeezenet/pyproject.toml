@@ -1,0 +1,28 @@
+[project]
+name = "onnx-squeezenet"
+version = "0.1.0"
+description = "Image classification with SqueezeNet: a sandboxed sugarbun tool sends bytes and tensors to the host's ONNX Runtime"
+license = { text = "MIT" }
+requires-python = ">=3.10"
+dependencies = [
+    "numpy>=2",
+    "onnxruntime>=1.20",
+    "pillow>=11",
+    "sugarbun",
+]
+
+[dependency-groups]
+# `onnx` builds the stand-in model the offline tests use.
+dev = ["pytest>=8", "onnx>=1.17"]
+
+[tool.uv]
+package = false
+
+[tool.uv.sources]
+# The sugarbun Python package from this repository, built from source with
+# maturin (needs a Rust toolchain). It does not include the sugarbun CLI;
+# see README.md for SUGARBUN_CLI.
+sugarbun = { path = "../../bindings/python" }
+
+[tool.pytest.ini_options]
+pythonpath = ["."]

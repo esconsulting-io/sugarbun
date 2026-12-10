@@ -15,7 +15,7 @@ of JSON). Named toolkit exports receive arguments by parameter name.
 | `sugarbun.env.get(name)` | Yes, and it only sees granted names |
 | `sugarbun.readText(path)`, `sugarbun.readBytes(path)` | Yes, and only under a granted prefix |
 | `sugarbun.writeText`, `writeBytes`, `appendText`, `appendBytes`, `insertLines`, `mkdir`, `remove`, `rename` | Yes, and only under an `--allow-write` grant. The parent performs each write; see [file writes](#file-writes) |
-| `sugarbun.hostCall(name, payload)` | On a warm worker call with a host handler; rejects everywhere else |
+| `sugarbun.hostCall(name, payload, bytes?)`, `sugarbun.hostCallBytes(name, payload, bytes?)`, `sugarbun.hostStream(name, payload)` | On a warm worker call with a host handler; rejects everywhere else. See [host calls](#host-calls-bytes-and-streams) |
 | `crypto`, `CryptoKey`, `SubtleCrypto` | Yes. Host global, not a Node module |
 | `setTimeout`, `clearTimeout`, `setInterval`, `clearInterval` | Yes, on the worker's job pump, bounded by the run deadline. A throw in a callback fails the run |
 | `queueMicrotask`, `atob`, `btoa`, `structuredClone` | Yes |
@@ -32,6 +32,49 @@ of JSON). Named toolkit exports receive arguments by parameter name.
 | `self`, `WorkerGlobalScope`, `location`, `EventTarget`, `Event` | No. sugarbun does not present itself as a web worker |
 
 Bodies: `Response.body` and `Request.body` are `ReadableStream`s. A body is single-use, `clone()` tees it, and a `ReadableStream` request body is read to the end in the worker under the body cap. A body crosses the parent/worker channel whole, so a streamed response (such as server-sent events) arrives all at once.
+
+## Host calls, bytes and streams
+
+`sugarbun.hostCall(name, payload)` sends a JSON payload to the embedder's
+handler and resolves with its JSON answer. A third argument attaches binary
+data: a `Uint8Array`, an `ArrayBuffer`, or any typed array or `DataView` (only
+the view's own bytes are sent, copied). A `Float32Array` crosses as its raw
+little-endian floats, with no JSON encoding.
+
+```ts
+const pixels = new Float32Array(3 * 224 * 224);
+const { value, bytes } = await sugarbun.hostCallBytes(
+  "onnx.infer", { model: "squeezenet", shape: [1, 3, 224, 224], dtype: "float32" }, pixels);
+const scores = new Float32Array(bytes.buffer, bytes.byteOffset, bytes.byteLength / 4);
+```
+
+`hostCallBytes` takes the same arguments and resolves with `{ value, bytes }`,
+where `bytes` is a `Uint8Array` (empty when the host sent none). Plain
+`hostCall` rejects an answer that carries bytes, so existing code never sees a
+changed result. The payload's JSON and the bytes together must fit
+`--max-body-mb` in each direction.
+
+`sugarbun.hostStream(name, payload)` returns `{ writable, readable, result }`
+for data that is larger than the body cap or arrives in pieces:
+
+```ts
+const s = sugarbun.hostStream("audio.classify", { sampleRate: 16000 });
+const w = s.writable.getWriter();
+for (const block of blocks) await w.write(block);  // each write waits for credit
+await w.close();
+for await (const chunk of s.readable) { /* the host's chunks, as Uint8Array */ }
+return await s.result;  // the host's JSON answer
+```
+
+Writes accept the same byte types as `hostCall`, or a string (sent as UTF-8),
+and are split into chunks of at most 64 KiB. Each direction may have four
+chunks unacknowledged: a `write()` waits while the host is four chunks behind,
+and the host waits while the tool has not read. The host's answer settles
+`result`, ends `readable` after the chunks already sent, and makes later
+writes reject. `writer.abort()` or `readable.cancel()` tells the host the tool
+gave up. A stream counts against the eight host calls that may be in flight,
+and the call's deadline covers it. Streams left open when a call ends are
+closed with it.
 
 ## File writes
 

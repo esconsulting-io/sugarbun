@@ -81,6 +81,7 @@ fn hostile_fixture(flood: bool) {
             &WorkerMsg::HostCall {
                 id,
                 name: "operation".into(),
+                bin: 0,
             },
             b"{}",
         )

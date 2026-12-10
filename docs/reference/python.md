@@ -239,16 +239,21 @@ or with ``toolkit=False`` a default-export module.
 ### Worker.call
 
 ```python
-def call(self, export: Optional[str], args: Optional[dict]=None, *, allow_net: Optional[Iterable[str]]=None, allow_env: Optional[Iterable[str]]=None, allow_read: Optional[Iterable[PathLike]]=None, allow_write: Optional[Iterable[PathLike]]=None, allow_private_net: Optional[bool]=None, ca_certs: Optional[Iterable[PathLike]]=None, allow_private_hosts: Optional[Iterable[str]]=None, timeout_s: float=30, host_call: Optional[Callable[[str, Any], Any]]=None) -> CallResult
+def call(self, export: Optional[str], args: Optional[dict]=None, *, allow_net: Optional[Iterable[str]]=None, allow_env: Optional[Iterable[str]]=None, allow_read: Optional[Iterable[PathLike]]=None, allow_write: Optional[Iterable[PathLike]]=None, allow_private_net: Optional[bool]=None, ca_certs: Optional[Iterable[PathLike]]=None, allow_private_hosts: Optional[Iterable[str]]=None, timeout_s: float=30, host_call: Optional[Callable[..., Any]]=None, host_stream: Optional[Callable[[str, Any, HostStream], Any]]=None) -> CallResult
 ```
 
 Call one export with named ``args``, or with ``export=None`` the
 default export of a bundle loaded with ``toolkit=False``, which gets
 ``args`` as its one argument. ``host_call(name, payload)`` answers the
 guest's host calls on a bounded background scheduler (eight jobs across
-all workers, no queue). Timeout discards late replies but cannot stop
-arbitrary synchronous host code or undo effects. Callbacks must be
-thread-safe; authorize every operation and make retries idempotent.
+all workers, no queue). A guest call that attaches bytes calls
+``host_call(name, payload, data)`` instead, so give the handler a third
+parameter to accept them; return :class:`HostAnswer` to answer with
+bytes. ``host_stream(name, payload, stream)`` serves the guest's
+``sugarbun.hostStream`` on the same scheduler; see :class:`HostStream`.
+Timeout discards late replies but cannot stop arbitrary synchronous
+host code or undo effects. Callbacks must be thread-safe; authorize
+every operation and make retries idempotent.
 
 ### Worker.kill
 
@@ -299,8 +304,12 @@ async def load_source(self, source: str, *, name: str='toolkit.ts', allow_net: O
 ### AsyncWorker.call
 
 ```python
-async def call(self, export: Optional[str], args: Optional[dict]=None, *, allow_net: Optional[Iterable[str]]=None, allow_env: Optional[Iterable[str]]=None, allow_read: Optional[Iterable[PathLike]]=None, allow_write: Optional[Iterable[PathLike]]=None, allow_private_net: Optional[bool]=None, ca_certs: Optional[Iterable[PathLike]]=None, allow_private_hosts: Optional[Iterable[str]]=None, timeout_s: float=30, host_call=None) -> CallResult
+async def call(self, export: Optional[str], args: Optional[dict]=None, *, allow_net: Optional[Iterable[str]]=None, allow_env: Optional[Iterable[str]]=None, allow_read: Optional[Iterable[PathLike]]=None, allow_write: Optional[Iterable[PathLike]]=None, allow_private_net: Optional[bool]=None, ca_certs: Optional[Iterable[PathLike]]=None, allow_private_hosts: Optional[Iterable[str]]=None, timeout_s: float=30, host_call=None, host_stream=None) -> CallResult
 ```
+
+As :meth:`Worker.call`. ``host_call`` may be async; a
+``host_stream`` handler is synchronous and runs on a scheduler thread,
+so it does not block the event loop.
 
 ### AsyncWorker.kill
 
@@ -339,6 +348,84 @@ wall_ms: float
 ```
 
 From sending the call to its result, timed by the supervisor.
+
+## HostAnswer
+
+```python
+class HostAnswer
+```
+
+A host-call answer that carries bytes as well as JSON.
+
+Return it from a ``host_call`` handler to answer the guest's
+``sugarbun.hostCallBytes`` with ``{value, bytes}``. A plain
+``sugarbun.hostCall`` rejects an answer that carries bytes. JSON and bytes
+together must fit ``max_body_mb``.
+
+```python
+value: Any = None
+```
+
+```python
+data: bytes = b''
+```
+
+## HostStream
+
+```python
+class HostStream
+```
+
+The host's end of one ``sugarbun.hostStream(name, payload)``.
+
+Iterate it (or call :meth:`read`) for the chunks the guest writes, as
+``bytes`` of at most 64 KiB; iteration ends when the guest closes its
+writable side. :meth:`write` sends bytes to the guest's readable side and
+blocks while the guest has not read enough of what was already sent.
+Both raise :class:`StreamError` when the guest aborts the stream or the
+call ends. The ``host_stream`` handler's return value (JSON) settles the
+guest's ``result``; an exception rejects it.
+
+Reads and writes are flow-controlled: at most four chunks wait in each
+direction, so a slow handler slows the guest rather than growing memory.
+
+### HostStream.__init__
+
+```python
+def __init__(self, id_: int, name: str, payload: Any, send: Callable[[bytes], None], active: threading.Event)
+```
+
+### HostStream.cancelled
+
+```python
+def cancelled(self) -> bool
+```
+
+True once the guest call has ended.
+
+### HostStream.read
+
+```python
+def read(self, timeout: Optional[float]=None) -> Optional[bytes]
+```
+
+The next chunk, or ``None`` once the guest closed its side.
+
+### HostStream.write
+
+```python
+def write(self, data: Union[bytes, bytearray, memoryview]) -> None
+```
+
+Send bytes to the guest, in chunks of at most 64 KiB.
+
+## StreamError
+
+```python
+class StreamError(Exception)
+```
+
+The guest aborted a host stream, or the call ended.
 
 ## Context
 
