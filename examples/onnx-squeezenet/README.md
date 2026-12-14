@@ -26,6 +26,9 @@ uv run python classify.py ~/Pictures/cat.jpg --top 3
 uv run python classify.py ~/Pictures/cat.jpg --top 3 --stream
 ```
 
+It needs Python 3.11 or newer. Current `onnxruntime` releases publish no wheels for
+Intel Macs, so the example does not install there.
+
 Each call prints the top classes with their probabilities. The worker may read
 only the folders of the images you pass.
 

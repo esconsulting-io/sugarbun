@@ -270,7 +270,8 @@ impl HostHandler for HostExecutor {
         let job_slot = slot.clone();
         Self::spawn(
             move || {
-                if let Some(reply) = job_slot.lock().unwrap().take()
+                let taken = job_slot.lock().unwrap().take();
+                if let Some(reply) = taken
                     && !reply.is_cancelled()
                 {
                     handler(&name, payload, reply);
@@ -303,7 +304,8 @@ impl HostHandler for HostExecutor {
         let job_slot = slot.clone();
         Self::spawn(
             move || {
-                if let Some(reply) = job_slot.lock().unwrap().take()
+                let taken = job_slot.lock().unwrap().take();
+                if let Some(reply) = taken
                     && !reply.is_cancelled()
                 {
                     handler(&name, payload, bytes, reply);
@@ -330,7 +332,8 @@ impl HostHandler for HostExecutor {
         let job_slot = slot.clone();
         Self::spawn(
             move || {
-                if let Some(stream) = job_slot.lock().unwrap().take()
+                let taken = job_slot.lock().unwrap().take();
+                if let Some(stream) = taken
                     && !stream.is_cancelled()
                 {
                     handler(&name, payload, stream);

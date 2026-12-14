@@ -36,4 +36,9 @@ for example in pydantic-ai-codemode swapi-graph-agent; do
     run_checks uv run --locked pytest -q &&
     uv run --locked python ../../../scripts/security/check-traceparent.py)
 done
-(cd examples/onnx-squeezenet && uv sync --locked -q && run_checks uv run --locked pytest -q)
+# onnxruntime publishes no wheels for Intel Macs.
+if [ "$(uname -sm)" = "Darwin x86_64" ]; then
+  echo "examples/onnx-squeezenet: skipped (no onnxruntime wheels for Intel macOS)"
+else
+  (cd examples/onnx-squeezenet && uv sync --locked -q && run_checks uv run --locked pytest -q)
+fi
