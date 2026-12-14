@@ -73,8 +73,13 @@ const FILE_GRANT_ONLY: &str = "a single-file write grant allows only overwrite, 
 /// remove counts each entry it deletes.
 pub const MAX_WRITE_OPS_PER_RUN: u64 = 1024;
 
-/// Deepest directory nesting a recursive remove descends into.
-const MAX_REMOVE_DEPTH: usize = 64;
+/// Deepest level below its grant that a write path may name, and the deepest
+/// nesting a recursive remove descends into. Every tree the guest can build
+/// is therefore one it can also remove.
+pub const MAX_DEPTH: usize = 64;
+
+/// Longest write path, in bytes. Longer paths are refused before any work.
+const MAX_PATH_BYTES: usize = 4096;
 
 /// Per-run write budget: operation count and total bytes of data written.
 #[derive(Debug)]
@@ -156,22 +161,81 @@ const SYSTEM_TREES: &[&str] = &[
     "/Applications",
     "/private/etc",
     "/private/var/db",
+    // macOS resolves /var to /private/var, so the /var entries above never
+    // match a canonical macOS path on their own.
+    "/private/var/log",
+    "/private/var/root",
+    "/private/var/run",
+    "/private/var/spool",
+    "/private/var/mail",
+    "/root",
+    "/run",
+    "/var/run",
+    "/var/spool",
+    "/var/mail",
+    "/nix",
+];
+
+/// Directories that hold whole disks or other users' trees. Each one, and
+/// every directory up to `levels` below it, is refused; deeper is allowed.
+/// `/private/var/folders/xx/yyyy` is one user's temp and cache area, so only
+/// its own subdirectories (such as `T/job`) may be granted.
+const CONTAINER_ROOTS: &[(&str, usize)] = &[
+    ("/Volumes", 1),
+    ("/mnt", 1),
+    ("/media", 2),
+    ("/home", 1),
+    ("/Users", 1),
+    ("/private/var/folders", 2),
 ];
 
 /// The places a write grant may not cover. Injected so tests do not depend on
 /// the test process's own home, working directory or executable.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Refusals {
-    pub home: Option<PathBuf>,
+    /// `$HOME` and the account's home from the password database, when they
+    /// differ. Both are refused so an unset or edited `$HOME` loses nothing.
+    pub homes: Vec<PathBuf>,
     pub cwd: Option<PathBuf>,
     pub exe_dir: Option<PathBuf>,
+}
+
+/// The effective user's home directory from the password database.
+fn passwd_home() -> Option<PathBuf> {
+    let mut buf = vec![0 as libc::c_char; 16 * 1024];
+    let mut pw: libc::passwd = unsafe { std::mem::zeroed() };
+    let mut out: *mut libc::passwd = std::ptr::null_mut();
+    // SAFETY: every pointer refers to a live, writable buffer of the size
+    // given; `pw_dir` points into `buf`, which outlives the copy below.
+    let r = unsafe {
+        libc::getpwuid_r(
+            libc::geteuid(),
+            &mut pw,
+            buf.as_mut_ptr(),
+            buf.len(),
+            &mut out,
+        )
+    };
+    if r != 0 || out.is_null() || pw.pw_dir.is_null() {
+        return None;
+    }
+    let dir = unsafe { CStr::from_ptr(pw.pw_dir) }.to_bytes();
+    (!dir.is_empty()).then(|| PathBuf::from(OsStr::from_bytes(dir)))
 }
 
 impl Refusals {
     pub(crate) fn current() -> Self {
         let canon = |p: Option<PathBuf>| p.and_then(|p| std::fs::canonicalize(p).ok());
+        let mut homes: Vec<PathBuf> = [
+            canon(std::env::var_os("HOME").map(PathBuf::from)),
+            canon(passwd_home()),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        homes.dedup();
         Refusals {
-            home: canon(std::env::var_os("HOME").map(PathBuf::from)),
+            homes,
             cwd: canon(std::env::current_dir().ok()),
             exe_dir: canon(
                 std::env::current_exe()
@@ -197,7 +261,16 @@ impl Refusals {
         {
             return Some("is a system directory");
         }
-        if self.home.as_deref().is_some_and(|h| h.starts_with(p)) {
+        for (root, levels) in CONTAINER_ROOTS {
+            if let Ok(below) = p.strip_prefix(root)
+                && below.components().count() <= *levels
+            {
+                return Some(
+                    "too broad: it holds whole disks or other users' files; grant a directory further down",
+                );
+            }
+        }
+        if self.homes.iter().any(|h| h.starts_with(p)) {
             return Some("covers the home directory; grant a directory inside it");
         }
         if self
@@ -273,7 +346,7 @@ pub fn perform(
             let (dir, name) = target.file_entry()?;
             overwrite(&dir, &name, data).map(|()| None)
         }
-        WriteOp::Mkdir { recursive } => mkdir(&target, *recursive).map(|()| None),
+        WriteOp::Mkdir { recursive } => mkdir(&target, *recursive, &scope.budget).map(|()| None),
         WriteOp::Append => {
             scope.budget.take_bytes(data.len())?;
             let (dir, name) = target.file_entry()?;
@@ -338,6 +411,12 @@ fn resolve<'g>(path: &str, grants: &'g [WriteGrant]) -> io::Result<Target<'g>> {
             "path must be a non-empty string without NUL",
         ));
     }
+    if path.len() > MAX_PATH_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("write paths may be at most {MAX_PATH_BYTES} bytes"),
+        ));
+    }
     let p = Path::new(path);
     let mut abs = if p.is_absolute() {
         PathBuf::from("/")
@@ -356,26 +435,89 @@ fn resolve<'g>(path: &str, grants: &'g [WriteGrant]) -> io::Result<Target<'g>> {
             }
         }
     }
-    let grant = grants
-        .iter()
-        .filter(|g| match g.kind {
-            GrantKind::Dir => abs.starts_with(&g.path),
-            GrantKind::File => abs == g.path,
-        })
-        .max_by_key(|g| g.path.components().count())
+    let (grant, rel) = lexical_match(&abs, grants)
+        .or_else(|| alias_match(&abs, grants))
         .ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 "write path is outside granted paths",
             )
         })?;
+    if rel.len() > MAX_DEPTH {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("write paths may be at most {MAX_DEPTH} levels below their grant"),
+        ));
+    }
+    Ok(Target { grant, rel })
+}
+
+/// The most specific grant that `abs` names as written, and the components
+/// below it.
+fn lexical_match<'g>(
+    abs: &Path,
+    grants: &'g [WriteGrant],
+) -> Option<(&'g WriteGrant, Vec<OsString>)> {
+    let grant = grants
+        .iter()
+        .filter(|g| match g.kind {
+            GrantKind::Dir => abs.starts_with(&g.path),
+            GrantKind::File => abs == g.path,
+        })
+        .max_by_key(|g| g.path.components().count())?;
     let rel = abs
         .strip_prefix(&grant.path)
-        .map_err(|_| io::Error::other("grant prefix mismatch"))?
+        .ok()?
         .components()
         .map(|c| c.as_os_str().to_owned())
         .collect();
-    Ok(Target { grant, rel })
+    Some((grant, rel))
+}
+
+/// For a path that reaches a grant through an alias above it (macOS `/tmp`
+/// is `/private/tmp`, or a symlinked working directory), the grant and the
+/// components below it. Only a prefix that resolves to a grant itself
+/// counts, so a symlink below a grant is still refused when the walk reaches
+/// it. Grants are canonical, so the lexical match covers every other case.
+/// At most `MAX_DEPTH + 1` prefixes are resolved.
+fn alias_match<'g>(
+    abs: &Path,
+    grants: &'g [WriteGrant],
+) -> Option<(&'g WriteGrant, Vec<OsString>)> {
+    let comps: Vec<&OsStr> = abs
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(n) => Some(n),
+            _ => None,
+        })
+        .collect();
+    let n = comps.len();
+    let prefix = |k: usize| -> PathBuf {
+        let mut p = PathBuf::from("/");
+        p.extend(&comps[..k]);
+        p
+    };
+    for k in (n.saturating_sub(MAX_DEPTH).max(1)..=n).rev() {
+        let Ok(canon) = std::fs::canonicalize(prefix(k)) else {
+            continue;
+        };
+        if let Some(g) = grants
+            .iter()
+            .find(|g| g.kind == GrantKind::Dir && g.path == canon)
+        {
+            return Some((g, comps[k..].iter().map(|c| c.to_os_string()).collect()));
+        }
+        if k + 1 == n
+            && let Some(g) = grants.iter().find(|g| {
+                g.kind == GrantKind::File
+                    && g.path.parent() == Some(canon.as_path())
+                    && g.path.file_name() == Some(comps[n - 1])
+            })
+        {
+            return Some((g, Vec::new()));
+        }
+    }
+    None
 }
 
 impl Target<'_> {
@@ -537,12 +679,21 @@ fn create_new(dir: &File, name: &OsStr, data: &[u8], mode: libc::mode_t) -> io::
 /// Replace `name` atomically: write a sibling temp file, then rename it over
 /// the target. A reader sees the old file or the new one, never a mix, and a
 /// hard link to the old inode (perhaps from outside the grant) is untouched.
-/// The existing file's permission bits carry over; ownership does not.
+/// The existing file's read/write/execute bits carry over; setuid, setgid,
+/// sticky and ownership do not.
+///
+/// A rename only needs write access to the directory, so an existing file
+/// is first opened for writing (without truncating it): the kernel's own
+/// check then refuses a read-only, immutable or append-only file, or one the
+/// parent may not write, exactly as an in-place write would.
 fn overwrite(dir: &File, name: &OsStr, data: &[u8]) -> io::Result<()> {
     let c = cstr(name)?;
     let mode = match lstat_at(dir, &c)? {
         None => FILE_MODE,
-        Some(st) if is_type(&st, libc::S_IFREG) => st.st_mode & 0o7777,
+        Some(st) if is_type(&st, libc::S_IFREG) => {
+            drop(open_regular(dir, name, libc::O_WRONLY)?);
+            st.st_mode & 0o777
+        }
         Some(st) if is_type(&st, libc::S_IFLNK) => return Err(symlink_refused()),
         Some(_) => {
             return Err(io::Error::new(
@@ -587,7 +738,9 @@ fn overwrite(dir: &File, name: &OsStr, data: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
-fn mkdir(target: &Target<'_>, recursive: bool) -> io::Result<()> {
+/// Each directory created takes one write operation; `perform` has already
+/// taken the first.
+fn mkdir(target: &Target<'_>, recursive: bool, budget: &WriteBudget) -> io::Result<()> {
     if target.grant.kind == GrantKind::File {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
@@ -603,6 +756,7 @@ fn mkdir(target: &Target<'_>, recursive: bool) -> io::Result<()> {
         };
     }
     let n = target.rel.len();
+    let mut first_create = true;
     for (i, c) in target.rel.iter().enumerate() {
         let last = i + 1 == n;
         match open_subdir(&dir, c) {
@@ -613,6 +767,9 @@ fn mkdir(target: &Target<'_>, recursive: bool) -> io::Result<()> {
             Ok(d) => dir = d,
             Err(e) if e.kind() == io::ErrorKind::NotFound && (recursive || last) => {
                 check_local_fs(&dir)?;
+                if !std::mem::take(&mut first_create) {
+                    budget.take_op()?;
+                }
                 let cs = cstr(c)?;
                 // SAFETY: plain syscall relative to a pinned directory fd.
                 let created = unsafe { libc::mkdirat(dir.as_raw_fd(), cs.as_ptr(), DIR_MODE) } == 0;
@@ -872,15 +1029,80 @@ fn list_dir(dir: &File) -> io::Result<Vec<OsString>> {
     Ok(names)
 }
 
+/// Which mount an open directory is on: its device and, where the kernel
+/// reports it, its mount ID. Two bind mounts of one filesystem share a
+/// device but not a mount ID; Btrfs subvolumes are the reverse.
+#[derive(Debug, Clone, Copy)]
+struct MountKey {
+    dev: u64,
+    mnt_id: Option<u64>,
+}
+
+impl MountKey {
+    fn of(dir: &File) -> io::Result<MountKey> {
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: plain syscall on an owned fd.
+        if unsafe { libc::fstat(dir.as_raw_fd(), &mut st) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(MountKey {
+            dev: st.st_dev as u64,
+            mnt_id: mount_id(dir),
+        })
+    }
+
+    fn same_mount(&self, other: &MountKey) -> bool {
+        match (self.mnt_id, other.mnt_id) {
+            (Some(a), Some(b)) => a == b,
+            _ => self.dev == other.dev,
+        }
+    }
+}
+
+#[cfg(any(all(target_os = "linux", target_env = "gnu"), target_os = "android"))]
+fn mount_id(dir: &File) -> Option<u64> {
+    let mut stx: libc::statx = unsafe { std::mem::zeroed() };
+    // SAFETY: an empty path with AT_EMPTY_PATH describes the open fd itself.
+    let r = unsafe {
+        libc::statx(
+            dir.as_raw_fd(),
+            c"".as_ptr(),
+            libc::AT_EMPTY_PATH,
+            libc::STATX_MNT_ID,
+            &mut stx,
+        )
+    };
+    (r == 0 && stx.stx_mask & libc::STATX_MNT_ID != 0).then_some(stx.stx_mnt_id)
+}
+
+#[cfg(not(any(all(target_os = "linux", target_env = "gnu"), target_os = "android")))]
+fn mount_id(_dir: &File) -> Option<u64> {
+    None
+}
+
 /// Remove everything inside the directory `name` (opened without following
 /// symlinks), depth first. Each removed entry takes one write operation.
-fn empty_tree(parent: &File, name: &OsStr, depth: usize, budget: &WriteBudget) -> io::Result<()> {
-    if depth >= MAX_REMOVE_DEPTH {
+/// Like `rm --one-file-system`, it never descends into another mount: a
+/// directory on a different mount than `mount` stops the removal.
+fn empty_tree(
+    parent: &File,
+    name: &OsStr,
+    depth: usize,
+    mount: &MountKey,
+    budget: &WriteBudget,
+) -> io::Result<()> {
+    if depth >= MAX_DEPTH {
         return Err(io::Error::other(format!(
-            "directory tree is deeper than {MAX_REMOVE_DEPTH} levels"
+            "directory tree is deeper than {MAX_DEPTH} levels"
         )));
     }
     let dir = open_subdir(parent, name)?;
+    if !MountKey::of(&dir)?.same_mount(mount) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "a recursive remove does not cross into another mounted filesystem",
+        ));
+    }
     check_local_fs(&dir)?;
     for child in list_dir(&dir)? {
         budget.take_op()?;
@@ -888,7 +1110,7 @@ fn empty_tree(parent: &File, name: &OsStr, depth: usize, budget: &WriteBudget) -
         match lstat_at(&dir, &c)? {
             None => {}
             Some(st) if is_type(&st, libc::S_IFDIR) => {
-                empty_tree(&dir, &child, depth + 1, budget)?;
+                empty_tree(&dir, &child, depth + 1, mount, budget)?;
                 rmdir_at(&dir, &c)?;
             }
             Some(_) => unlink_file_at(&dir, &c)?,
@@ -906,7 +1128,7 @@ fn remove(dir: &File, name: &OsStr, recursive: bool, budget: &WriteBudget) -> io
     }
     match rmdir_at(dir, &c) {
         Err(e) if recursive && e.kind() == io::ErrorKind::DirectoryNotEmpty => {
-            empty_tree(dir, name, 0, budget)?;
+            empty_tree(dir, name, 0, &MountKey::of(dir)?, budget)?;
             rmdir_at(dir, &c)
         }
         Err(e) if e.kind() == io::ErrorKind::DirectoryNotEmpty => Err(io::Error::new(
@@ -1239,7 +1461,7 @@ mod tests {
     #[test]
     fn broad_grants_are_refused() {
         let r = Refusals {
-            home: Some("/home/ada".into()),
+            homes: vec!["/home/ada".into()],
             cwd: Some("/home/ada/work/proj".into()),
             exe_dir: Some("/srv/tools/sugarbun/bin".into()),
         };
@@ -1518,5 +1740,211 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(error_name(&e), "QuotaExceededError");
+    }
+
+    #[test]
+    fn mkdir_charges_each_directory_and_depth_is_capped() {
+        let t = Tree::new();
+        let g = t.grants();
+        let ten = (0..10).map(|_| "d").collect::<Vec<_>>().join("/");
+        perform(
+            &WriteOp::Mkdir { recursive: true },
+            &t.p(&format!("out/{ten}")),
+            b"",
+            &g,
+        )
+        .unwrap();
+        assert_eq!(
+            g.budget.ops.load(Ordering::Acquire),
+            10,
+            "one op per created directory"
+        );
+        // Existing directories along the way are free; only new ones count.
+        perform(
+            &WriteOp::Mkdir { recursive: true },
+            &t.p(&format!("out/{ten}/e")),
+            b"",
+            &g,
+        )
+        .unwrap();
+        assert_eq!(g.budget.ops.load(Ordering::Acquire), 11);
+
+        // A recursive mkdir can no longer run past the op budget.
+        let g = t.grants();
+        g.budget
+            .ops
+            .store(MAX_WRITE_OPS_PER_RUN - 3, Ordering::Release);
+        let e = perform(
+            &WriteOp::Mkdir { recursive: true },
+            &t.p("out/q/q/q/q/q"),
+            b"",
+            &g,
+        )
+        .unwrap_err();
+        assert_eq!(error_name(&e), "QuotaExceededError");
+
+        // The deepest path the guest may name is one it can also remove.
+        let g = t.grants();
+        let deepest = (0..MAX_DEPTH).map(|_| "z").collect::<Vec<_>>().join("/");
+        perform(
+            &WriteOp::Mkdir { recursive: true },
+            &t.p(&format!("out/{deepest}")),
+            b"",
+            &g,
+        )
+        .unwrap();
+        for op in [
+            WriteOp::Mkdir { recursive: true },
+            WriteOp::Create,
+            WriteOp::Remove { recursive: true },
+        ] {
+            let e = perform(&op, &t.p(&format!("out/{deepest}/z")), b"", &g).unwrap_err();
+            assert_eq!(error_name(&e), "TypeError", "{op:?}");
+        }
+        perform(&WriteOp::Remove { recursive: true }, &t.p("out/z"), b"", &g).unwrap();
+        assert!(!t.root.join("out/z").exists());
+
+        let long = format!("out/{}", "x".repeat(MAX_PATH_BYTES));
+        let e = perform(&WriteOp::Create, &t.p(&long), b"", &g).unwrap_err();
+        assert_eq!(error_name(&e), "TypeError");
+    }
+
+    #[test]
+    fn overwrite_needs_write_access_to_the_file_and_drops_setuid() {
+        let t = Tree::new();
+        let g = t.grants();
+        std::fs::write(t.root.join("out/tool"), "old").unwrap();
+        std::fs::set_permissions(
+            t.root.join("out/tool"),
+            std::fs::Permissions::from_mode(0o6755),
+        )
+        .unwrap();
+        perform(&WriteOp::Overwrite, &t.p("out/tool"), b"new", &g).unwrap();
+        assert_eq!(
+            mode_of(&t.p("out/tool")),
+            0o755,
+            "setuid and setgid are dropped"
+        );
+
+        if unsafe { libc::geteuid() } == 0 {
+            return; // root bypasses DAC
+        }
+        std::fs::write(t.root.join("out/ro.txt"), "a\n").unwrap();
+        std::fs::set_permissions(
+            t.root.join("out/ro.txt"),
+            std::fs::Permissions::from_mode(0o444),
+        )
+        .unwrap();
+        for op in [WriteOp::Overwrite, WriteOp::Insert { line: 1 }] {
+            let e = perform(&op, &t.p("out/ro.txt"), b"x", &g).unwrap_err();
+            assert_eq!(error_name(&e), "PermissionDenied", "{op:?}");
+        }
+        assert_eq!(std::fs::read(t.root.join("out/ro.txt")).unwrap(), b"a\n");
+        assert_eq!(mode_of(&t.p("out/ro.txt")), 0o444);
+    }
+
+    #[test]
+    fn disk_and_user_containers_are_refused_but_their_depths_are_not() {
+        let r = Refusals {
+            homes: vec!["/home/ada".into(), "/var/lib/ada".into()],
+            ..Refusals::default()
+        };
+        for p in [
+            "/private/var/log/asl",
+            "/private/var/root/x",
+            "/root/work",
+            "/run/user/1000",
+            "/var/spool/cron",
+            "/Volumes/Backup",
+            "/mnt/c",
+            "/media/ada",
+            "/media/ada/usb",
+            "/home/bob",
+            "/Users/Shared",
+            "/private/var/folders/ab",
+            "/private/var/folders/ab/cd",
+        ] {
+            assert!(r.refusal(Path::new(p)).is_some(), "{p} should be refused");
+        }
+        for p in [
+            "/Volumes/Backup/proj",
+            "/mnt/c/work",
+            "/media/ada/usb/out",
+            "/home/bob/shared",
+            "/private/var/folders/ab/cd/T/job",
+        ] {
+            assert_eq!(r.refusal(Path::new(p)), None, "{p} should be allowed");
+        }
+        // Every listed home is refused, not only $HOME.
+        let r = Refusals {
+            homes: vec!["/srv/a/home".into(), "/opt2/b/home".into()],
+            ..Refusals::default()
+        };
+        assert!(r.refusal(Path::new("/opt2/b/home")).is_some());
+        assert!(r.refusal(Path::new("/opt2/b")).is_some());
+    }
+
+    #[test]
+    fn aliases_above_a_grant_resolve_but_symlinks_below_it_do_not() {
+        let t = Tree::new();
+        let g = t.grants();
+        std::os::unix::fs::symlink(t.root.join("out"), t.root.join("alias")).unwrap();
+        perform(&WriteOp::Create, &t.p("alias/a.txt"), b"hi", &g).unwrap();
+        assert_eq!(std::fs::read(t.root.join("out/a.txt")).unwrap(), b"hi");
+        perform(
+            &WriteOp::Mkdir { recursive: true },
+            &t.p("alias/sub/deeper"),
+            b"",
+            &g,
+        )
+        .unwrap();
+        assert!(t.root.join("out/sub/deeper").is_dir());
+        perform(
+            &WriteOp::Rename {
+                to: t.p("out/b.txt"),
+                overwrite: false,
+            },
+            &t.p("alias/a.txt"),
+            b"",
+            &g,
+        )
+        .unwrap();
+        assert!(t.root.join("out/b.txt").exists());
+
+        // A link below the grant stays refused, however the grant is named.
+        std::os::unix::fs::symlink(t.root.join("out/sub"), t.root.join("out/inner")).unwrap();
+        for p in ["alias/inner/x", "out/inner/x"] {
+            let e = perform(&WriteOp::Create, &t.p(p), b"", &g).unwrap_err();
+            assert_eq!(error_name(&e), "PermissionDenied", "{p}");
+        }
+        // An alias that lands inside a grant, not on it, is not a grant.
+        std::os::unix::fs::symlink(t.root.join("out/sub"), t.root.join("side")).unwrap();
+        let e = perform(&WriteOp::Create, &t.p("side/x"), b"", &g).unwrap_err();
+        assert_eq!(error_name(&e), "PermissionDenied");
+
+        // Single-file grants resolve through an alias of their directory.
+        std::fs::write(t.root.join("one.json"), "{}").unwrap();
+        let g = scope(vet_grants(&[t.root.join("one.json")], &Refusals::default()).unwrap());
+        std::os::unix::fs::symlink(&t.root, t.root.join("out/up")).unwrap();
+        let via = t
+            .root
+            .join("out/up/one.json")
+            .to_string_lossy()
+            .into_owned();
+        perform(&WriteOp::Overwrite, &via, b"[]", &g).unwrap();
+        assert_eq!(std::fs::read(t.root.join("one.json")).unwrap(), b"[]");
+    }
+
+    #[test]
+    fn mount_keys_prefer_mount_ids_over_devices() {
+        let k = |dev, mnt_id| MountKey { dev, mnt_id };
+        assert!(k(1, Some(7)).same_mount(&k(2, Some(7))), "Btrfs subvolume");
+        assert!(!k(1, Some(7)).same_mount(&k(1, Some(8))), "bind mount");
+        assert!(k(1, None).same_mount(&k(1, Some(8))));
+        assert!(!k(1, None).same_mount(&k(2, None)));
+        let t = Tree::new();
+        let a = MountKey::of(&open_dir_path(&t.root).unwrap()).unwrap();
+        let b = MountKey::of(&open_dir_path(&t.root.join("out")).unwrap()).unwrap();
+        assert!(a.same_mount(&b));
     }
 }

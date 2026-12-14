@@ -17,9 +17,13 @@ and is withdrawn from distribution ahead of the public launch.
   `insertLines` (also needs `--allow-read`), `mkdir`, `remove` and `rename`.
   Grants name a directory or a single file; broad grants such as `/`,
   one-level paths, home, system trees and parents of the working directory are
-  refused. Symlinks below a grant are never followed, new files are 0644 and
-  directories 0755, and the worker's kernel confinement is unchanged. Each run
-  may make 1024 write operations and write `--max-write-mb` MiB (default 16).
+  refused, as are whole disks and other users' trees (`/Volumes/NAME`,
+  `/mnt/NAME`, `/home/USER`). Symlinks below a grant are never followed, new
+  files are 0644 and directories 0755, overwrite needs write access to the file
+  itself and drops setuid/setgid, write paths are capped at 64 levels below
+  their grant, and a recursive remove never crosses a mount point, and the worker's kernel confinement is unchanged. Each run
+  may make 1024 write operations (a recursive `mkdir` counts each directory it
+  creates) and write `--max-write-mb` MiB (default 16).
   Available as `allow_write` in `serve`, `allow_write`/`max_write_mb` in Python,
   and `write_prefixes`/`max_write_mb` in the C ABI, whose version is now 6.
 - `sugarbun help` now provides version-matched offline command and topic guides.

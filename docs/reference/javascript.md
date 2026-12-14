@@ -42,17 +42,19 @@ own sandbox never gains filesystem access.
 
 | Call | Behavior |
 | --- | --- |
-| `writeText(path, text, {mode})`, `writeBytes(path, data, {mode})` | `mode: "create"` (default) fails with `AlreadyExists` if the path exists. `"overwrite"` replaces a regular file atomically (temp file and rename), keeping its permission bits, or creates it |
+| `writeText(path, text, {mode})`, `writeBytes(path, data, {mode})` | `mode: "create"` (default) fails with `AlreadyExists` if the path exists. `"overwrite"` replaces a regular file atomically (temp file and rename), or creates it. The parent must be able to write the existing file itself, not just its directory, so a read-only file is refused. The read, write and execute bits carry over; setuid, setgid and sticky do not |
 | `appendText(path, text)`, `appendBytes(path, data)` | Appends in place, creating the file if missing. A file with more than one hard link is refused |
 | `insertLines(path, line, text)` | Inserts `text` before 1-based `line`; `line` = line count + 1 appends. Keeps the file's `\n` or `\r\n` endings. Returns `{ lines }`, the new line count. Needs `--allow-read` on the file as well, works on UTF-8 files up to the body cap, and replaces the file atomically |
-| `mkdir(path, {recursive})` | Creates a directory; `recursive` creates missing parents and accepts an existing directory |
-| `remove(path, {recursive})` | Removes a file, a symlink (never its target) or an empty directory; `recursive` removes a tree. A granted directory itself cannot be removed |
+| `mkdir(path, {recursive})` | Creates a directory; `recursive` creates missing parents and accepts an existing directory. Each directory created counts as one write operation |
+| `remove(path, {recursive})` | Removes a file, a symlink (never its target) or an empty directory; `recursive` removes a tree but stops at another mounted filesystem, like `rm --one-file-system`. A granted directory itself cannot be removed |
 | `rename(from, to, {overwrite})` | Renames or moves within directory grants (both paths must be covered). Fails with `AlreadyExists` unless `overwrite`. No cross-filesystem copy |
 
 New files are mode `0644` and new directories `0755`; the umask does not
-apply. Paths may be relative to the working directory or absolute. `..` is
-refused, and so is any symlink below a grant, even one pointing back inside
-it. A grant on a single file allows only overwrite, append and `insertLines`
+apply. Paths may be relative to the working directory or absolute, at most
+4096 bytes and at most 64 levels below their grant. A path may reach a grant
+through a symlink above it (on macOS, `/tmp/job` for a grant that resolved to
+`/private/tmp/job`). `..` is refused, and so is any symlink below a grant,
+even one pointing back inside it. A grant on a single file allows only overwrite, append and `insertLines`
 on that file.
 
 Errors carry these names: `PermissionDenied` (outside the grants, a symlink,
@@ -62,8 +64,9 @@ arguments, not a regular file, not UTF-8), `RangeError` (bad line),
 `Error` (for example a non-empty directory or a cross-device rename).
 
 Each run (each call on a warm worker) may make at most 1024 write operations
-and write at most `--max-write-mb` MiB (default 16). A recursive remove
-counts each entry it deletes.
+and write at most `--max-write-mb` MiB (default 16). A recursive `mkdir`
+counts each directory it creates, and a recursive remove each entry it
+deletes.
 
 ## Compatibility and migration
 

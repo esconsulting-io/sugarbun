@@ -21,10 +21,15 @@ HTTPS is supported. HTTP URLs fail. Fetch request/response bodies default to
 Write grants are checked when the run (or warm load/call) starts. The path
 must exist and be a directory or a regular file. These are refused, with no
 override: `/` and any path one level below it (such as `/tmp` or `/home`),
-your home directory and its parents, parents of the working directory, system
-trees (`/etc`, `/usr`, `/var/lib`, `/System`, `/Library` and similar), the
-directory holding the `sugarbun` executable, and filesystems that reads also
-reject. A write grant does not grant reads; `insertLines` needs both.
+your home directory and its parents (both `$HOME` and the account's home in
+the password database), parents of the working directory, system trees
+(`/etc`, `/usr`, `/var/lib`, `/var/log`, `/run`, `/root`, `/System`,
+`/Library`, their macOS `/private/...` forms and similar), whole disks and
+other users' trees (`/Volumes/NAME`, `/mnt/NAME`, `/media/USER/NAME`,
+`/home/USER`, `/Users/USER`, and the top two levels of macOS
+`/private/var/folders`), the directory holding the `sugarbun` executable, and
+filesystems that reads also reject. Directories further down, such as
+`/Volumes/NAME/project` or your own temp directory, can be granted. A write grant does not grant reads; `insertLines` needs both.
 
 Allowing a hostname does not make its API read-only. Code can send secrets to
 an allowed endpoint, invoke write operations, or follow allowed redirects.
