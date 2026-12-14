@@ -5,27 +5,34 @@ at build time; use its printed version with `sugarbun --version` and `info` when
 reporting problems. Main may have unreleased behavior even while its manifest
 still contains the previous prerelease version.
 
-## 0.1.0-rc.2 — unreleased candidate
+## 0.1.0-rc.3 — unreleased candidate
 
-This version identifies the open-source readiness candidate. It has not been
-tagged or published by this change; consult the release inventory for available
-artifacts. RC1's tag and bytes are preserved, but its release is now a draft
-and is withdrawn from distribution ahead of the public launch.
+This candidate adds file writes to the 0.1.0-rc.2 tag (2 December 2026). It has
+not been tagged or published by this change; consult the release inventory for
+available artifacts.
 
 - New `--allow-write=PATH[,PATH...]` grant with parent-brokered
   `sugarbun.writeText`, `writeBytes`, `appendText`, `appendBytes`,
   `insertLines` (also needs `--allow-read`), `mkdir`, `remove` and `rename`.
-  Grants name a directory or a single file; broad grants such as `/`,
-  one-level paths, home, system trees and parents of the working directory are
-  refused, as are whole disks and other users' trees (`/Volumes/NAME`,
-  `/mnt/NAME`, `/home/USER`). Symlinks below a grant are never followed, new
-  files are 0644 and directories 0755, overwrite needs write access to the file
-  itself and drops setuid/setgid, write paths are capped at 64 levels below
-  their grant, and a recursive remove never crosses a mount point, and the worker's kernel confinement is unchanged. Each run
-  may make 1024 write operations (a recursive `mkdir` counts each directory it
-  creates) and write `--max-write-mb` MiB (default 16).
-  Available as `allow_write` in `serve`, `allow_write`/`max_write_mb` in Python,
-  and `write_prefixes`/`max_write_mb` in the C ABI, whose version is now 6.
+  Grants name a directory or a single file. Broad grants are refused: `/`,
+  one-level paths, home, system trees, parents of the working directory, and
+  whole disks or other users' trees (`/Volumes/NAME`, `/mnt/NAME`,
+  `/home/USER`). Symlinks below a grant are never followed, and the worker's
+  kernel confinement is unchanged. New files are 0644 and directories 0755.
+  Overwrite needs write access to the file itself and drops setuid/setgid.
+  Write paths are capped at 64 levels below their grant, and a recursive
+  remove never crosses a mount point. Each run may make 1024 write operations
+  (a recursive `mkdir` counts each directory it creates) and write
+  `--max-write-mb` MiB (default 16). Available as `allow_write` in `serve`,
+  `allow_write`/`max_write_mb` in Python, and `write_prefixes`/`max_write_mb`
+  in the C ABI, whose version is now 6.
+
+## 0.1.0-rc.2 — tagged 2 December 2026
+
+This version identifies the open-source readiness candidate. Its tag predates
+file writes; consult the release inventory for available artifacts. RC1's tag and bytes are preserved, but its release is now a draft
+and is withdrawn from distribution ahead of the public launch.
+
 - `sugarbun help` now provides version-matched offline command and topic guides.
   The rewritten quickstart, API references and packaged docs have executable
   examples and link checks.
