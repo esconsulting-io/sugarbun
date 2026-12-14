@@ -73,7 +73,9 @@ have acknowledged. `stream_end` means the guest closed its side;
 refused. Your `stream_chunk` lines go to the guest; start with four chunks of
 credit and send one more per `stream_credit`. A chunk past your credit is
 dropped with a `stream_error`. The `host_result` is delivered after your chunks
-before it, ends the guest's readable side, and may not carry bytes.
+before it, ends the guest's readable side, and may not carry bytes. A call
+opens at most two streams. serve prints no line about a stream after the
+call's final result.
 
 A command failure returns `ok:false`, `exit_code`, `error`, `stderr`, `alive`.
 When alive is false the process exits; respawn rather than reusing it. EOF closes

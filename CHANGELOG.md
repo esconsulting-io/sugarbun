@@ -39,6 +39,12 @@ change; consult the release inventory for available artifacts.
   `HostExecutor::with_bytes`/`with_streams`. `serve` carries both as base64
   lines. Existing JSON host calls and handlers are unchanged; hosts that do
   not opt in refuse bytes and streams. The C ABI does not deliver them yet.
+  A call may open at most two streams, and stream handlers get their own
+  eight process-wide slots in `HostExecutor` and Python, so a guest that
+  leaves streams open cannot starve host calls. The parent refuses an
+  oversized body on a message whose body size the protocol fixes (a stream
+  chunk, credit or end) before allocating it, and caps the body bytes
+  waiting in each warm worker's event queue.
   New example: [onnx-squeezenet](examples/onnx-squeezenet/README.md).
 
 ## 0.1.0-rc.2 — tagged 2 December 2026

@@ -97,6 +97,8 @@ struct State {
     capture: Option<HeadTail>,
     /// The `pending` ids that are host calls rather than fetches.
     host_calls: HashSet<u32>,
+    /// The `host_calls` ids that are streams.
+    streams: HashSet<u32>,
     reads: Rc<mpsc::Receiver<(ParentMsg, Vec<u8>)>>,
 }
 
@@ -235,6 +237,7 @@ fn evaluate(
         max_body: job.max_body,
         capture: job.capture.map(|cap| HeadTail::new(cap.max(2))),
         host_calls: HashSet::new(),
+        streams: HashSet::new(),
         reads: rx.reads.clone(),
     }));
 
@@ -443,6 +446,7 @@ fn warm_stateful(
         max_body: protocol::MAX_BODY,
         capture: None,
         host_calls: HashSet::new(),
+        streams: HashSet::new(),
         reads: rx.reads.clone(),
     }));
 
@@ -493,6 +497,7 @@ fn warm_stateful(
                     s.pending.clear();
                     s.aborted.clear();
                     s.host_calls.clear();
+                    s.streams.clear();
                     s.timers.clear();
                     s.live_timers.clear();
                 }
@@ -701,7 +706,11 @@ fn pump(
                 if !release(state, id) {
                     continue;
                 }
-                state.borrow_mut().host_calls.remove(&id);
+                {
+                    let mut s = state.borrow_mut();
+                    s.host_calls.remove(&id);
+                    s.streams.remove(&id);
+                }
                 if bin > body.len() {
                     eprintln!("sugarbun worker: a host answer is shorter than its bytes");
                     unsafe { libc::_exit(EXIT_INTERNAL) }
@@ -1300,6 +1309,12 @@ fn install_host(ctx: &Context, host: &Value<'_>, state: &Rc<RefCell<State>>) {
                 protocol::MAX_HOST_CALLS_IN_FLIGHT
             )));
         }
+        if stream && s.streams.len() >= protocol::MAX_STREAMS_IN_FLIGHT {
+            return Err(Throw::type_error(format!(
+                "at most {} host streams may be open in one call",
+                protocol::MAX_STREAMS_IN_FLIGHT
+            )));
+        }
         let id = s.next_id.get();
         s.next_id.set(id.wrapping_add(1).max(1));
         let sent = if stream {
@@ -1317,6 +1332,9 @@ fn install_host(ctx: &Context, host: &Value<'_>, state: &Rc<RefCell<State>>) {
         sent.map_err(|e| Throw::type_error(format!("the channel to the host failed: {e}")))?;
         s.pending.insert(id);
         s.host_calls.insert(id);
+        if stream {
+            s.streams.insert(id);
+        }
         Ok(id)
     }
 

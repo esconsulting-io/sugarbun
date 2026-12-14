@@ -250,7 +250,8 @@ all workers, no queue). A guest call that attaches bytes calls
 ``host_call(name, payload, data)`` instead, so give the handler a third
 parameter to accept them; return :class:`HostAnswer` to answer with
 bytes. ``host_stream(name, payload, stream)`` serves the guest's
-``sugarbun.hostStream`` on the same scheduler; see :class:`HostStream`.
+``sugarbun.hostStream`` on its own eight slots (at most two streams per
+call), so streams cannot starve host calls; see :class:`HostStream`.
 Timeout discards late replies but cannot stop arbitrary synchronous
 host code or undo effects. Callbacks must be thread-safe; authorize
 every operation and make retries idempotent.

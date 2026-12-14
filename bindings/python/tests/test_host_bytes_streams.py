@@ -183,3 +183,58 @@ def test_async_worker_streams():
     a, b = asyncio.run(main())
     assert a == {"out": "ASYNC", "result": 5}
     assert b["back"] == [2.0, 1.0]
+
+
+def test_open_streams_cannot_starve_host_calls():
+    # Guests that leave streams open hold stream slots until their deadline;
+    # host calls keep their own slots, and a call opens at most two streams.
+    src = """
+    export async function hold() {
+      sugarbun.hostStream("hold", null);
+      sugarbun.hostStream("hold", null);
+      let third = "opened";
+      try { sugarbun.hostStream("hold", null); } catch (e) { third = e.message; }
+      await new Promise((r) => setTimeout(r, 3000));
+      return third;
+    }
+    export async function ask() { return await sugarbun.hostCall("echo", 7); }
+    export async function one() {
+      const s = sugarbun.hostStream("hold", null);
+      await s.writable.close();
+      try { return await s.result; } catch (e) { return e.message; }
+    }
+    """
+    import threading
+
+    entered = threading.Semaphore(0)
+
+    def holding(name, payload, stream):
+        entered.release()
+        for _ in stream:  # waits for as long as the guest keeps it open
+            pass
+        return "done"
+
+    workers = [sugarbun.Worker.spawn() for _ in range(5)]
+    try:
+        for w in workers:
+            w.load_source(src)
+        results = [None] * 4
+
+        def run(i):
+            results[i] = workers[i].call("hold", {}, host_stream=holding, timeout_s=20).value
+
+        threads = [threading.Thread(target=run, args=(i,)) for i in range(4)]
+        for t in threads:
+            t.start()
+        for _ in range(8):  # every stream slot is held
+            assert entered.acquire(timeout=10)
+        other = workers[4]
+        assert other.call("ask", {}, host_call=lambda n, p: p, timeout_s=10).value == 7
+        refused = other.call("one", {}, host_stream=holding, timeout_s=10).value
+        assert "host stream capacity exhausted" in refused
+        for t in threads:
+            t.join(20)
+        assert all("at most 2 host streams" in r for r in results), results
+    finally:
+        for w in workers:
+            w.close()

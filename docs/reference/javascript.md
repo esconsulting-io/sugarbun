@@ -72,8 +72,9 @@ chunks unacknowledged: a `write()` waits while the host is four chunks behind,
 and the host waits while the tool has not read. The host's answer settles
 `result`, ends `readable` after the chunks already sent, and makes later
 writes reject. `writer.abort()` or `readable.cancel()` tells the host the tool
-gave up. A stream counts against the eight host calls that may be in flight,
-and the call's deadline covers it. Streams left open when a call ends are
+gave up. A call may have at most two streams open, and they count against the
+eight host calls that may be in flight; a third `hostStream` throws. The
+call's deadline covers them. Streams left open when a call ends are
 closed with it.
 
 ## File writes

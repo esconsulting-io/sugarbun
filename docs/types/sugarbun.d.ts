@@ -35,6 +35,6 @@ declare namespace sugarbun {
     readonly readable: ReadableStream<Uint8Array>;
     readonly result: Promise<unknown>;
   }
-  /** Warm worker calls with a host handler only; shares the eight in-flight host calls. */
+  /** Warm worker calls with a host handler only. At most two per call, counted in the eight in-flight host calls; a third throws. */
   function hostStream(name: string, payload?: unknown): HostStream;
 }

@@ -275,6 +275,9 @@ struct ServeHost<'a> {
     pending: &'a Pending,
     streams: &'a Streams,
     next_id: &'a mut u64,
+    /// Each stream's two threads. The call joins them before it prints its
+    /// answer, so no line about a stream follows the answer.
+    threads: Vec<std::thread::JoinHandle<()>>,
 }
 
 impl ServeHost<'_> {
@@ -334,7 +337,7 @@ impl HostHandler for ServeHost<'_> {
         // Guest to host: pass chunks on while the host has acknowledged
         // enough of them.
         let reader = stream.clone();
-        std::thread::spawn(move || {
+        self.threads.push(std::thread::spawn(move || {
             let mut unacked = 0u32;
             loop {
                 while unacked >= STREAM_WINDOW {
@@ -369,11 +372,11 @@ impl HostHandler for ServeHost<'_> {
                 };
                 let _ = line(&msg.to_string());
             }
-        });
+        }));
 
         // Host to guest: send queued chunks as the guest takes them, then
         // the answer.
-        std::thread::spawn(move || {
+        self.threads.push(std::thread::spawn(move || {
             let mut failed = false;
             while let Ok(out) = out_rx.recv() {
                 match out {
@@ -402,7 +405,7 @@ impl HostHandler for ServeHost<'_> {
                     }
                 }
             }
-        });
+        }));
     }
 }
 
@@ -455,6 +458,7 @@ fn call(
         pending,
         streams,
         next_id,
+        threads: Vec::new(),
     };
     let result = match export {
         Some(export) => {
@@ -467,6 +471,11 @@ fn call(
     // finished call ignores. Dropping a stream's writer channel ends it.
     pending.lock().unwrap().clear();
     streams.lock().unwrap().clear();
+    // The call has ended, so each thread stops within one poll of its
+    // stream (or as soon as the host reads the line it is writing).
+    for t in handler.threads.drain(..) {
+        let _ = t.join();
+    }
     match result {
         Ok(out) => {
             let stderr = serde_json::to_string(&String::from_utf8_lossy(&out.stderr))
@@ -524,8 +533,10 @@ fn read_requests(pending: Pending, streams: Streams) -> mpsc::Receiver<String> {
                 }
                 Some((op, v)) if op == "stream_chunk" => {
                     let id = v.get("id").and_then(Value::as_u64).unwrap_or(0);
-                    let streams = streams.lock().unwrap();
-                    let Some(live) = streams.get(&id) else {
+                    // The lock is dropped before an error line is written,
+                    // so a host that is slow to read stdout cannot hold it.
+                    let streams_now = streams.lock().unwrap();
+                    let Some(live) = streams_now.get(&id) else {
                         continue;
                     };
                     let data = v.get("data").and_then(Value::as_str).map(|d| B64.decode(d));
@@ -544,6 +555,7 @@ fn read_requests(pending: Pending, streams: Streams) -> mpsc::Receiver<String> {
                         )),
                         _ => Some("a stream chunk needs base64 \"data\"".to_string()),
                     };
+                    drop(streams_now);
                     if let Some(e) = error {
                         let _ =
                             line(&json!({ "stream_error": { "id": id, "error": e } }).to_string());

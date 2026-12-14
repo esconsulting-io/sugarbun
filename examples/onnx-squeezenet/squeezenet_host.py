@@ -3,6 +3,12 @@
 The sandboxed tool asks for narrow operations by name. Each handler checks
 its payload before doing any work; the tool cannot pick a model file, an
 execution provider, or a tensor larger than the model's input.
+
+Everything here runs in the host, outside the sandbox and its memory cap, on
+bytes the guest chose. Decoding an image is the riskiest step: it runs native
+decoder code, and a small file can declare a huge picture. So the host accepts
+only JPEG and PNG, and refuses an image by its declared size before decoding
+any pixels.
 """
 
 from __future__ import annotations
@@ -23,8 +29,15 @@ STD = np.array([0.229, 0.224, 0.225], dtype=np.float32).reshape(3, 1, 1)
 
 #: The largest encoded image the host will decode.
 MAX_IMAGE_BYTES = 16 * 1024 * 1024
-#: Pillow refuses images with more pixels than this (decompression bombs).
-MAX_IMAGE_PIXELS = 40_000_000
+#: The largest picture the host will decode, by its declared size: a 4000 x
+#: 4000 photo. Checked before decoding, so a small file that declares a huge
+#: picture (a decompression bomb) costs nothing. Pillow's own check only
+#: raises at twice its limit and otherwise just warns.
+MAX_IMAGE_PIXELS = 16_000_000
+#: The only decoders the guest's bytes reach. Pillow would otherwise try every
+#: format it knows, some of which hand the data to external programs (EPS
+#: runs Ghostscript when it is installed).
+IMAGE_FORMATS = ("JPEG", "PNG")
 
 
 def load_labels(path: Path) -> list[str]:
@@ -43,8 +56,15 @@ def to_tensor(image_bytes: bytes, size: int = 224) -> np.ndarray:
     """
     if len(image_bytes) > MAX_IMAGE_BYTES:
         raise ValueError(f"the image is over {MAX_IMAGE_BYTES} bytes")
-    Image.MAX_IMAGE_PIXELS = MAX_IMAGE_PIXELS
-    with Image.open(io.BytesIO(image_bytes)) as img:
+    try:
+        img = Image.open(io.BytesIO(image_bytes), formats=IMAGE_FORMATS)
+    except Image.UnidentifiedImageError:
+        raise ValueError("the image must be a JPEG or PNG") from None
+    with img:
+        # Image.open reads only the header; no pixels are decoded yet.
+        width, height = img.size
+        if width * height > MAX_IMAGE_PIXELS:
+            raise ValueError(f"the image is {width}x{height}; at most {MAX_IMAGE_PIXELS} pixels are decoded")
         img.draft("RGB", (size * 2, size * 2))  # cheap JPEG downscale while decoding
         img = img.convert("RGB")
         short = round(size * 256 / 224)

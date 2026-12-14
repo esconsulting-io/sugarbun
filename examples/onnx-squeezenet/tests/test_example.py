@@ -121,10 +121,34 @@ def test_host_validates_every_operation(host):
 def test_garbage_image_bytes_reject_the_guest_promise(worker, host, files):
     junk = files / "images" / "junk.png"
     junk.write_bytes(b"not an image")
-    with pytest.raises(sugarbun.GuestError, match="cannot identify image"):
+    with pytest.raises(sugarbun.GuestError, match="must be a JPEG or PNG"):
         run(worker, host, "classify", junk)
     # The worker survives a rejected host call.
     assert run(worker, host, "classify", files / "images" / "red.png", top=1)
+
+
+
+def encoded(img: Image.Image, fmt: str) -> bytes:
+    buf = io.BytesIO()
+    img.save(buf, fmt)
+    return buf.getvalue()
+
+
+def test_host_decodes_only_jpeg_and_png(host):
+    small = Image.new("RGB", (32, 32), (10, 200, 10))
+    assert host.host_call("image.to_tensor", {"size": 224}, encoded(small, "PNG")).data
+    assert host.host_call("image.to_tensor", {"size": 224}, encoded(small, "JPEG")).data
+    for fmt in ["GIF", "BMP", "TIFF"]:
+        with pytest.raises(ValueError, match="must be a JPEG or PNG"):
+            host.host_call("image.to_tensor", {"size": 224}, encoded(small, fmt))
+
+
+def test_host_refuses_a_huge_picture_before_decoding_it(host):
+    # A few hundred KiB on the wire that would decode to 80 M pixels.
+    bomb = encoded(Image.new("L", (8944, 8944)), "PNG")
+    assert len(bomb) < 1 << 20
+    with pytest.raises(ValueError, match="at most 16000000 pixels"):
+        host.host_call("image.to_tensor", {"size": 224}, bomb)
 
 
 REAL = HERE / "models" / "squeezenet1.1-7.onnx"

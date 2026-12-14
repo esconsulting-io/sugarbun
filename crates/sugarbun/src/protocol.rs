@@ -53,6 +53,12 @@ pub const STREAM_CHUNK: usize = 64 * 1024;
 /// direction.
 pub const STREAM_WINDOW: u32 = 4;
 
+/// At most this many `sugarbun.hostStream`s may be open in one call. They
+/// also count toward [`MAX_HOST_CALLS_IN_FLIGHT`]. A stream holds a host job
+/// for as long as the guest keeps it open, so this keeps one guest from
+/// holding every stream job of a process.
+pub const MAX_STREAMS_IN_FLIGHT: usize = 2;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Mode {
@@ -154,6 +160,30 @@ pub enum WorkerMsg {
         status: CallStatus,
         value_len: usize,
     },
+}
+
+impl WorkerMsg {
+    /// The largest body this message may carry, when that is fixed by the
+    /// protocol rather than by the run's caps. The parent checks it before it
+    /// allocates the body, so a small message cannot carry a large one.
+    pub fn fixed_body_cap(&self) -> Option<usize> {
+        match self {
+            WorkerMsg::StreamChunk { .. } => Some(STREAM_CHUNK),
+            WorkerMsg::Ready {}
+            | WorkerMsg::StartupFailed { .. }
+            | WorkerMsg::Read { .. }
+            | WorkerMsg::Abort { .. }
+            | WorkerMsg::StreamEnd { .. }
+            | WorkerMsg::StreamAbort { .. }
+            | WorkerMsg::StreamCredit { .. }
+            | WorkerMsg::Loaded { .. } => Some(0),
+            WorkerMsg::Fetch { .. }
+            | WorkerMsg::Write { .. }
+            | WorkerMsg::HostCall { .. }
+            | WorkerMsg::StreamOpen { .. }
+            | WorkerMsg::Result { .. } => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -290,6 +320,17 @@ pub fn read_frame<R: Read, H: for<'de> Deserialize<'de>>(
     r: &mut R,
     max: usize,
 ) -> Result<Option<(H, Vec<u8>)>, FrameError> {
+    read_frame_capped(r, max, |_: &H| None)
+}
+
+/// Read one frame, as [`read_frame`], and refuse it when its body is longer
+/// than `body_cap` allows for its header. The header is read and parsed
+/// first, so a refused body is never allocated.
+pub fn read_frame_capped<R: Read, H: for<'de> Deserialize<'de>>(
+    r: &mut R,
+    max: usize,
+    body_cap: impl Fn(&H) -> Option<usize>,
+) -> Result<Option<(H, Vec<u8>)>, FrameError> {
     let mut len = [0u8; 4];
     match r.read_exact(&mut len) {
         Ok(()) => {}
@@ -303,17 +344,28 @@ pub fn read_frame<R: Read, H: for<'de> Deserialize<'de>>(
     if len < 4 {
         return Err(FrameError::Malformed("short frame".into()));
     }
-    let mut buf = vec![0u8; len];
-    r.read_exact(&mut buf)?;
-    let hlen = u32::from_be_bytes(buf[..4].try_into().unwrap()) as usize;
+    let mut hlen = [0u8; 4];
+    r.read_exact(&mut hlen)?;
+    let hlen = u32::from_be_bytes(hlen) as usize;
     if 4 + hlen > len {
         return Err(FrameError::Malformed(
             "header length past end of frame".into(),
         ));
     }
-    let header = serde_json::from_slice(&buf[4..4 + hlen])
-        .map_err(|e| FrameError::Malformed(e.to_string()))?;
-    let body = buf.split_off(4 + hlen);
+    let mut hbuf = vec![0u8; hlen];
+    r.read_exact(&mut hbuf)?;
+    let header: H =
+        serde_json::from_slice(&hbuf).map_err(|e| FrameError::Malformed(e.to_string()))?;
+    let body_len = len - 4 - hlen;
+    if let Some(cap) = body_cap(&header)
+        && body_len > cap
+    {
+        return Err(FrameError::Malformed(format!(
+            "a body of {body_len} bytes is over this message's cap of {cap}"
+        )));
+    }
+    let mut body = vec![0u8; body_len];
+    r.read_exact(&mut body)?;
     Ok(Some((header, body)))
 }
 
@@ -362,5 +414,37 @@ mod tests {
         bytes.extend_from_slice(b"{}{}");
         let r: Result<Option<(WorkerMsg, Vec<u8>)>, _> = read_frame(&mut &bytes[..], 1000);
         assert!(matches!(r, Err(FrameError::Malformed(_))));
+    }
+
+    /// The header announces a body over the message's fixed cap; none of
+    /// the body follows, so a reader that allocated and read it would hit
+    /// EOF instead of refusing it.
+    fn announce(msg: &WorkerMsg, body_len: usize) -> Vec<u8> {
+        let h = serde_json::to_vec(msg).unwrap();
+        let mut bytes = ((4 + h.len() + body_len) as u32).to_be_bytes().to_vec();
+        bytes.extend_from_slice(&(h.len() as u32).to_be_bytes());
+        bytes.extend_from_slice(&h);
+        bytes
+    }
+
+    #[test]
+    fn fixed_body_caps_refused_before_reading_the_body() {
+        let cap = |m: &WorkerMsg| m.fixed_body_cap();
+        for (msg, len) in [
+            (WorkerMsg::StreamChunk { id: 1 }, STREAM_CHUNK + 1),
+            (WorkerMsg::StreamCredit { id: 1, n: 1 }, 1),
+            (WorkerMsg::Abort { id: 1 }, 1 << 20),
+        ] {
+            let bytes = announce(&msg, len);
+            let r = read_frame_capped(&mut &bytes[..], MAX_WORKER_FRAME * 4, cap);
+            assert!(matches!(r, Err(FrameError::Malformed(_))), "{msg:?}");
+        }
+        // At the cap the body is read as usual.
+        let mut bytes = announce(&WorkerMsg::StreamChunk { id: 1 }, STREAM_CHUNK);
+        bytes.resize(bytes.len() + STREAM_CHUNK, 7);
+        let (_, body) = read_frame_capped(&mut &bytes[..], MAX_WORKER_FRAME, cap)
+            .unwrap()
+            .unwrap();
+        assert_eq!(body.len(), STREAM_CHUNK);
     }
 }

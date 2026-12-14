@@ -105,28 +105,117 @@ fn fixture_stop_reading() {
     hostile_fixture(false);
 }
 
+/// Answers its first call, then sends large frames that no call is waiting
+/// to read: they would wait in the parent's memory until the next call.
+#[test]
+#[ignore = "executed only as a deliberately hostile worker subprocess"]
+fn fixture_park_frames() {
+    use std::os::fd::FromRawFd;
+    use std::os::unix::net::UnixStream;
+    use sugarbun::protocol::{self, CallStatus, Init, ParentMsg, WorkerMsg};
+    let mut socket = unsafe { UnixStream::from_raw_fd(protocol::WORKER_FD) };
+    let read = |s: &mut UnixStream| {
+        protocol::read_frame::<_, ParentMsg>(s, 64 << 20)
+            .unwrap()
+            .unwrap()
+            .0
+    };
+    protocol::read_frame::<_, Init>(&mut socket, 64 << 20)
+        .unwrap()
+        .unwrap();
+    protocol::write_frame(&mut socket, &WorkerMsg::Ready {}, &[]).unwrap();
+    let ParentMsg::Load { hash, .. } = read(&mut socket) else {
+        panic!("expected load")
+    };
+    protocol::write_frame(&mut socket, &WorkerMsg::Loaded { hash, error: None }, &[]).unwrap();
+    let ParentMsg::Call { call, .. } = read(&mut socket) else {
+        panic!("expected call")
+    };
+    let result = WorkerMsg::Result {
+        call,
+        status: CallStatus::Ok,
+        value_len: 1,
+    };
+    protocol::write_frame(&mut socket, &result, b"1").unwrap();
+    // Forty bodies just under the 1 MiB default body cap: fewer frames than
+    // the queue holds, more bytes than its budget (sixteen full frames).
+    let body = vec![b' '; (1 << 20) - 64];
+    for id in 0..40 {
+        let msg = WorkerMsg::HostCall {
+            id,
+            name: "x".into(),
+            bin: body.len(),
+        };
+        if protocol::write_frame(&mut socket, &msg, &body).is_err() {
+            return;
+        }
+    }
+    std::thread::sleep(Duration::from_secs(60));
+}
+
+/// A warm worker whose process runs `fixture` from this test binary.
+fn hostile_worker(dir: &std::path::Path, fixture: &str) -> WarmWorker {
+    use std::os::unix::fs::PermissionsExt;
+    let wrapper = dir.join("worker");
+    let quote = |s: &str| format!("'{}'", s.replace('\'', "'\\''"));
+    let body = format!(
+        "#!/bin/sh\nif [ \"$1\" = --prepare-helper ]; then exec {} \"$@\"; fi\nexec {} --ignored --exact {fixture} --nocapture\n",
+        quote(env!("CARGO_BIN_EXE_sugarbun")),
+        quote(std::env::current_exe().unwrap().to_str().unwrap())
+    );
+    std::fs::write(&wrapper, body).unwrap();
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let path = dir.join("tool.ts");
+    std::fs::write(&path, "export function ask() { return 1 }").unwrap();
+    let mut worker = WarmWorker::spawn(WorkerOptions {
+        worker_exe: Some(wrapper),
+        ..Default::default()
+    })
+    .unwrap();
+    worker.load_path(&path, &Default::default(), &[]).unwrap();
+    worker
+}
+
+#[test]
+fn frames_parked_between_calls_are_bounded_by_bytes() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut worker = hostile_worker(dir.path(), "fixture_park_frames");
+    let pid = worker.pid() as libc::pid_t;
+    let out = worker
+        .call(
+            "ask",
+            &serde_json::json!({}),
+            &Default::default(),
+            Duration::from_secs(5),
+            None,
+        )
+        .unwrap();
+    assert_eq!(out.value_json, "1");
+    // No call reads the queue now. The reader kills the worker once the
+    // parked bodies pass the byte budget (about sixteen full frames), before
+    // all forty 1 MiB bodies are buffered.
+    // Exited, without reaping it: the worker's own waiter thread does that.
+    let exited = || {
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        let flags = libc::WEXITED | libc::WNOHANG | libc::WNOWAIT;
+        let r = unsafe { libc::waitid(libc::P_PID, pid as libc::id_t, &mut info, flags) };
+        r == 0 && unsafe { info.si_pid() } == pid
+    };
+    let start = Instant::now();
+    while !exited() {
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "the worker parked its frames and lived"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 #[test]
 fn hostile_frame_flood_and_blocked_reply_cannot_pin_the_supervisor() {
-    use std::os::unix::fs::PermissionsExt;
     for fixture in ["fixture_flood", "fixture_stop_reading"] {
         let dir = tempfile::tempdir().unwrap();
-        let wrapper = dir.path().join("worker");
-        let quote = |s: &str| format!("'{}'", s.replace('\'', "'\\''"));
-        let body = format!(
-            "#!/bin/sh\nif [ \"$1\" = --prepare-helper ]; then exec {} \"$@\"; fi\nexec {} --ignored --exact {fixture} --nocapture\n",
-            quote(env!("CARGO_BIN_EXE_sugarbun")),
-            quote(std::env::current_exe().unwrap().to_str().unwrap())
-        );
-        std::fs::write(&wrapper, body).unwrap();
-        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let path = dir.path().join("tool.ts");
-        std::fs::write(&path, "export function ask() { return 1 }").unwrap();
-        let mut worker = WarmWorker::spawn(WorkerOptions {
-            worker_exe: Some(wrapper),
-            ..Default::default()
-        })
-        .unwrap();
-        worker.load_path(&path, &Default::default(), &[]).unwrap();
+        let mut worker = hostile_worker(dir.path(), fixture);
         let pid = worker.pid() as libc::pid_t;
         let mut host = |_: &str, _: serde_json::Value, reply: sugarbun::warm::HostReply| {
             reply.send(Ok(serde_json::json!("x".repeat(512 << 10))))

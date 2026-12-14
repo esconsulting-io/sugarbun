@@ -287,3 +287,47 @@ fn streams_left_open_by_a_call_do_not_leak_into_the_next() {
         json!({"bytes": 1, "sum": 5})
     );
 }
+
+#[test]
+fn a_call_opens_at_most_two_streams() {
+    let (_d, mut w) = worker(
+        r#"
+        export async function three() {
+          const a = sugarbun.hostStream("sum", null);
+          const b = sugarbun.hostStream("sum", null);
+          let third;
+          try {
+            sugarbun.hostStream("sum", null);
+          } catch (e) {
+            third = String(e.message);
+          }
+          for (const s of [a, b]) await s.writable.getWriter().close();
+          return { third, a: await a.result, b: await b.result };
+        }
+        export async function afterwards() {
+          // Answered streams free their places for the next ones.
+          const a = sugarbun.hostStream("sum", null);
+          await a.writable.getWriter().close();
+          await a.result;
+          const b = sugarbun.hostStream("sum", null);
+          const c = sugarbun.hostStream("sum", null);
+          for (const s of [b, c]) await s.writable.getWriter().close();
+          return [await b.result, await c.result];
+        }
+        "#,
+    );
+    let mut host = summer();
+    let out = call(&mut w, "three", &mut host).unwrap();
+    assert!(
+        out["third"]
+            .as_str()
+            .unwrap()
+            .contains("at most 2 host streams"),
+        "{out}"
+    );
+    assert_eq!(out["a"], json!({"bytes": 0, "sum": 0}));
+    assert_eq!(
+        call(&mut w, "afterwards", &mut host).unwrap(),
+        json!([{"bytes": 0, "sum": 0}, {"bytes": 0, "sum": 0}])
+    );
+}

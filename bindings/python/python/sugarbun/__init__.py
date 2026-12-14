@@ -788,6 +788,10 @@ def _host_result(id_, value=None, error: Optional[BaseException] = None, max_byt
 # cannot be interrupted. Across ALL workers, eight jobs may remain outstanding
 # until their code (including cooperative async cleanup) actually finishes.
 _HOST_SLOTS = threading.BoundedSemaphore(8)
+# Stream handlers have their own eight slots. The guest decides how long a
+# stream stays open (up to the call's deadline), so streams must not be able
+# to use up the slots host calls depend on. One call opens at most two.
+_STREAM_SLOTS = threading.BoundedSemaphore(8)
 
 
 def _accepts_bytes(fn) -> bool:
@@ -987,8 +991,8 @@ class _Streams:
         if self.handler is None:
             self.complete(_host_result(id_, error=LookupError(f"no host_stream handler for {hs['name']!r}")))
             return
-        if not _HOST_SLOTS.acquire(blocking=False):
-            self.complete(_host_result(id_, error=RuntimeError("host callback capacity exhausted (eight active jobs)")))
+        if not _STREAM_SLOTS.acquire(blocking=False):
+            self.complete(_host_result(id_, error=RuntimeError("host stream capacity exhausted (eight active streams)")))
             return
         st = HostStream(id_, hs["name"], hs.get("payload"), self.complete, self.active)
         self.open[id_] = st
@@ -1008,12 +1012,12 @@ class _Streams:
             except BaseException as e:
                 self.complete(_host_result(id_, error=e, max_bytes=self.max_bytes))
             finally:
-                _HOST_SLOTS.release()
+                _STREAM_SLOTS.release()
 
         try:
             threading.Thread(target=run, name="sugarbun-host-stream", daemon=True).start()
         except BaseException:
-            _HOST_SLOTS.release()
+            _STREAM_SLOTS.release()
             raise
 
 
@@ -1209,7 +1213,8 @@ class Worker(_Answers):
         ``host_call(name, payload, data)`` instead, so give the handler a third
         parameter to accept them; return :class:`HostAnswer` to answer with
         bytes. ``host_stream(name, payload, stream)`` serves the guest's
-        ``sugarbun.hostStream`` on the same scheduler; see :class:`HostStream`.
+        ``sugarbun.hostStream`` on its own eight slots (at most two streams per
+        call), so streams cannot starve host calls; see :class:`HostStream`.
         Timeout discards late replies but cannot stop arbitrary synchronous
         host code or undo effects. Callbacks must be thread-safe; authorize
         every operation and make retries idempotent."""

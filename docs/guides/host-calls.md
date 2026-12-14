@@ -110,13 +110,27 @@ A stream carries data that is larger than the body cap or arrives in pieces.
 Iterating a `HostStream` yields the guest's chunks (at most 64 KiB each), and
 `write(data)` sends bytes to the guest's `readable`. The handler's return
 value settles the guest's `result`. Each direction holds at most four chunks
-waiting, so a slow handler slows the guest instead of buffering everything. A
-`host_stream` handler runs on the same eight-job scheduler as host calls and
-holds its slot until it returns.
+waiting, so a slow handler slows the guest instead of buffering everything.
+
+A call may have at most two streams open. A `host_stream` handler holds its
+slot until it returns, and the guest decides how long that is: it can leave a
+stream open until the call's deadline. Stream handlers therefore have their
+own eight process-wide slots, separate from host calls', so one guest cannot
+starve every worker's host calls. Several guests together can still use up the
+stream slots, so keep call deadlines for streaming tools short, and stop
+waiting when `stream.cancelled` turns true.
+
+Bytes the guest sends are untrusted input that your host parses outside the
+sandbox and its memory cap. Accept only the formats you need, check declared
+sizes before decoding, and prefer decoding untrusted media in the guest or in a
+separate limited process: a decoder bug in the host is a bug in the host.
 
 In Rust, implement `HostHandler::call_bytes` and `HostHandler::stream`, or use
 `HostExecutor::with_bytes` and `with_streams`. `HostStream` is `Send + Sync`,
-so one thread can `recv` while another `send`s, and `finish` answers it. The
+so one thread can `recv` while another `send`s, and `finish` answers it. A
+plain `HostHandler::stream` runs on the supervisor thread: move the stream to
+a thread of your own before you `recv` or `send`, or the call waits until its
+deadline. `with_streams` does that for you, within its stream pool. The
 C ABI does not deliver bytes or streams yet: a guest call that uses them is
 refused, and JSON host calls are unchanged.
 

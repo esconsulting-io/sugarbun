@@ -69,14 +69,23 @@ waits when the other is four chunks behind.
 
 The tool names a model by an id that the host allowlisted (`squeezenet`), never
 by a path. `onnx.infer` accepts only float32 tensors whose shape matches the
-model's input, with exactly that many bytes. Images are capped at 16 MiB and
-40 million pixels before Pillow decodes them. Unknown operations are refused.
-See [`test_host_validates_every_operation`](tests/test_example.py).
+model's input, with exactly that many bytes. Images must be JPEG or PNG, at
+most 16 MiB, and at most 16 million pixels by their declared size, checked
+before Pillow decodes any pixels. Unknown operations are refused. See
+[`test_host_validates_every_operation`](tests/test_example.py) and the
+image-decoding tests after it.
 
 Inference and image decoding run in the trusted host process, outside the
-worker's sandbox and its memory cap. Keep those limits, set ONNX Runtime's
-thread count (`SqueezeNetHost(..., threads=1)`), and treat model files as
-trusted input: only load models you chose.
+worker's sandbox and its memory cap, on bytes the guest chose. Anything the
+host parses for a guest is attack surface the sandbox no longer covers: an
+image decoder bug becomes a bug in your host. That is why the host allows only
+two decoders (Pillow would otherwise try every format it knows, and EPS runs
+Ghostscript when it is installed) and refuses a picture by its declared size,
+so a few hundred KiB cannot make the host allocate hundreds of MiB. Keep those
+limits, set ONNX Runtime's thread count (`SqueezeNetHost(..., threads=1)`), and
+treat model files as trusted input: only load models you chose. Where you can,
+decode untrusted media in the guest or in a separate, limited process
+instead.
 
 ## Limits
 
