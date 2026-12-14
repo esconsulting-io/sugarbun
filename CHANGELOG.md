@@ -5,11 +5,20 @@ at build time; use its printed version with `sugarbun --version` and `info` when
 reporting problems. Main may have unreleased behavior even while its manifest
 still contains the previous prerelease version.
 
-## 0.1.0-rc.3 — unreleased candidate
+## 0.2.0 — unreleased
 
-This candidate adds file writes to the 0.1.0-rc.2 tag (2 December 2026). It has
-not been tagged or published by this change; consult the release inventory for
-available artifacts.
+This is the stable release of the v0.1.0-rc.3 tag (14 December 2026, bc20d40).
+It has not been tagged or published by this change. Behavior matches that
+candidate, including `--allow-write` and C ABI 6. Consult the release inventory
+for available artifacts.
+
+- Cargo, the Git tag, Python metadata and Python filenames all use `0.2.0`.
+  Deploy the CLI and binding from the same release.
+
+## 0.1.0-rc.3 — tagged 14 December 2026
+
+This candidate adds file writes to the 0.1.0-rc.2 tag (2 December 2026). Its
+tag is bc20d40. Consult the release inventory for available artifacts.
 
 - New `--allow-write=PATH[,PATH...]` grant with parent-brokered
   `sugarbun.writeText`, `writeBytes`, `appendText`, `appendBytes`,
@@ -88,7 +97,10 @@ between prereleases; no silent compatibility or backport promise is made.
 Release notes must identify behavior changes and migration steps. Deploy the
 CLI and binding from the same release, and verify both versions after install.
 
-- Rust/Cargo and the candidate Git tag use `0.1.0-rc.2` / `v0.1.0-rc.2`; Python metadata and filenames normalize this to `0.1.0rc2`. The tag is created only during an approved release.
+- Rust/Cargo and the Git tag use `0.2.0` / `v0.2.0`; Python metadata and
+  filenames use `0.2.0`. A prerelease such as `0.1.0-rc.3` normalizes to
+  `0.1.0rc3` in Python filenames. The tag is created only during an approved
+  release.
 - C callers compare the generated header's `SUGARBUN_ABI_VERSION` (currently 6) to `sugarbun_abi_version()` and rebuild on mismatch.
 - Artifact format 1 rejects unknown formats, but recorded producer version and engine target are not compatibility enforcement. Retest stored artifacts on each target engine.
 - The serve JSON-lines protocol is internal and version-coupled. Upgrade clients with the CLI.
