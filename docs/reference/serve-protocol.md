@@ -27,8 +27,9 @@ Load accepts `path`, inline artifact text `sugar`, or source text `source` with
 optional `name` and `modules` mapping. `toolkit:false` selects a default-export
 bundle, then omit `export` in call. One worker binds to one bundle hash.
 Load grants default empty; omitted call grants inherit, present lists replace.
-Grant keys are allow_net, allow_env, allow_read, allow_private_net,
-allow_private_hosts and ca_certs. Execute one call at a time.
+Grant keys are allow_net, allow_env, allow_read, allow_write, allow_private_net,
+allow_private_hosts and ca_certs. Start `serve` with `--max-write-mb` to change
+the per-call write budget. Execute one call at a time.
 
 During a call, zero or more host requests may arrive before the final result:
 

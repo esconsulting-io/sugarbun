@@ -20,7 +20,7 @@ Inspection.ok is false when error diagnostics exist; inspection does not always 
 ## run
 
 ```python
-def run(path: PathLike, *, allow_net: Optional[Iterable[str]]=None, allow_env: Optional[Iterable[str]]=None, allow_read: Optional[Iterable[str]]=None, allow_private_net: bool=False, ca_certs: Optional[Iterable[PathLike]]=None, args: Any=None, timeout_s: float=30, memory_mb: int=128, cpu: int=1, cli: Optional[PathLike]=None, max_stdout_bytes: int=DEFAULT_MAX_STDOUT, max_stderr_bytes: int=DEFAULT_MAX_STDERR, max_body_mb: int=1, export: Optional[str]=None, modules: Optional[dict]=None, allow_private_hosts: Optional[Iterable[str]]=None) -> RunResult
+def run(path: PathLike, *, allow_net: Optional[Iterable[str]]=None, allow_env: Optional[Iterable[str]]=None, allow_read: Optional[Iterable[str]]=None, allow_write: Optional[Iterable[PathLike]]=None, allow_private_net: bool=False, ca_certs: Optional[Iterable[PathLike]]=None, args: Any=None, timeout_s: float=30, memory_mb: int=128, cpu: int=1, cli: Optional[PathLike]=None, max_stdout_bytes: int=DEFAULT_MAX_STDOUT, max_stderr_bytes: int=DEFAULT_MAX_STDERR, max_body_mb: int=1, max_write_mb: int=16, export: Optional[str]=None, modules: Optional[dict]=None, allow_private_hosts: Optional[Iterable[str]]=None) -> RunResult
 ```
 
 Run a source file or a ``.sugar`` file in the sandbox and return its JSON result.
@@ -34,14 +34,16 @@ nothing in the toolkit adds to them. ``modules`` maps virtual module
 names to source for a source toolkit. ``ca_certs`` are PEM
 files added to the built-in Mozilla roots for ``fetch``. ``max_body_mb``
 caps each ``fetch`` request and response body (1 to 1024 MiB).
-``allow_private_hosts`` names the granted hosts that may resolve to
+``allow_write`` names directories or single files the tool may change
+through ``sugarbun.writeText`` and friends; ``max_write_mb`` caps the total
+written per run. ``allow_private_hosts`` names the granted hosts that may resolve to
 private addresses; every other granted host stays public-only. Raises a
 :class:`SugarbunError` subclass on failure. Ctrl-C kills the run.
 
 ## run_async
 
 ```python
-async def run_async(path: PathLike, *, allow_net: Optional[Iterable[str]]=None, allow_env: Optional[Iterable[str]]=None, allow_read: Optional[Iterable[str]]=None, allow_private_net: bool=False, ca_certs: Optional[Iterable[PathLike]]=None, args: Any=None, timeout_s: float=30, memory_mb: int=128, cpu: int=1, cli: Optional[PathLike]=None, max_stdout_bytes: int=DEFAULT_MAX_STDOUT, max_stderr_bytes: int=DEFAULT_MAX_STDERR, max_body_mb: int=1, export: Optional[str]=None, modules: Optional[dict]=None, allow_private_hosts: Optional[Iterable[str]]=None) -> RunResult
+async def run_async(path: PathLike, *, allow_net: Optional[Iterable[str]]=None, allow_env: Optional[Iterable[str]]=None, allow_read: Optional[Iterable[str]]=None, allow_write: Optional[Iterable[PathLike]]=None, allow_private_net: bool=False, ca_certs: Optional[Iterable[PathLike]]=None, args: Any=None, timeout_s: float=30, memory_mb: int=128, cpu: int=1, cli: Optional[PathLike]=None, max_stdout_bytes: int=DEFAULT_MAX_STDOUT, max_stderr_bytes: int=DEFAULT_MAX_STDERR, max_body_mb: int=1, max_write_mb: int=16, export: Optional[str]=None, modules: Optional[dict]=None, allow_private_hosts: Optional[Iterable[str]]=None) -> RunResult
 ```
 
 Async :func:`run`. Cancelling the task kills the worker's process group.
@@ -209,13 +211,13 @@ thread, including during a call.
 ### Worker.spawn
 
 ```python
-def spawn(cls, *, memory_mb: int=128, cpu: int=1, max_stdout_bytes: int=DEFAULT_MAX_STDOUT, max_stderr_bytes: int=DEFAULT_MAX_STDERR, max_body_mb: int=1, stateful: bool=False, cli: Optional[PathLike]=None) -> 'Worker'
+def spawn(cls, *, memory_mb: int=128, cpu: int=1, max_stdout_bytes: int=DEFAULT_MAX_STDOUT, max_stderr_bytes: int=DEFAULT_MAX_STDERR, max_body_mb: int=1, stateful: bool=False, cli: Optional[PathLike]=None, max_write_mb: int=16) -> 'Worker'
 ```
 
 ### Worker.load
 
 ```python
-def load(self, bundle: Union[PathLike, Artifact, bytes], *, allow_net: Optional[Iterable[str]]=None, allow_env: Optional[Iterable[str]]=None, allow_read: Optional[Iterable[PathLike]]=None, allow_private_net: Optional[bool]=None, ca_certs: Optional[Iterable[PathLike]]=None, allow_private_hosts: Optional[Iterable[str]]=None, modules: Optional[dict]=None, toolkit: bool=True) -> str
+def load(self, bundle: Union[PathLike, Artifact, bytes], *, allow_net: Optional[Iterable[str]]=None, allow_env: Optional[Iterable[str]]=None, allow_read: Optional[Iterable[PathLike]]=None, allow_write: Optional[Iterable[PathLike]]=None, allow_private_net: Optional[bool]=None, ca_certs: Optional[Iterable[PathLike]]=None, allow_private_hosts: Optional[Iterable[str]]=None, modules: Optional[dict]=None, toolkit: bool=True) -> str
 ```
 
 Bind to a toolkit: a path (source or toolkit ``.sugar``), an
@@ -228,7 +230,7 @@ hash. Loading the bound bundle again replaces the grants.
 ### Worker.load_source
 
 ```python
-def load_source(self, source: str, *, name: str='toolkit.ts', allow_net: Optional[Iterable[str]]=None, allow_env: Optional[Iterable[str]]=None, allow_read: Optional[Iterable[PathLike]]=None, allow_private_net: Optional[bool]=None, ca_certs: Optional[Iterable[PathLike]]=None, allow_private_hosts: Optional[Iterable[str]]=None, modules: Optional[dict]=None, toolkit: bool=True) -> str
+def load_source(self, source: str, *, name: str='toolkit.ts', allow_net: Optional[Iterable[str]]=None, allow_env: Optional[Iterable[str]]=None, allow_read: Optional[Iterable[PathLike]]=None, allow_write: Optional[Iterable[PathLike]]=None, allow_private_net: Optional[bool]=None, ca_certs: Optional[Iterable[PathLike]]=None, allow_private_hosts: Optional[Iterable[str]]=None, modules: Optional[dict]=None, toolkit: bool=True) -> str
 ```
 
 Bundle source text (no ``node_modules``) and bind to it: a toolkit,
@@ -237,7 +239,7 @@ or with ``toolkit=False`` a default-export module.
 ### Worker.call
 
 ```python
-def call(self, export: Optional[str], args: Optional[dict]=None, *, allow_net: Optional[Iterable[str]]=None, allow_env: Optional[Iterable[str]]=None, allow_read: Optional[Iterable[PathLike]]=None, allow_private_net: Optional[bool]=None, ca_certs: Optional[Iterable[PathLike]]=None, allow_private_hosts: Optional[Iterable[str]]=None, timeout_s: float=30, host_call: Optional[Callable[[str, Any], Any]]=None) -> CallResult
+def call(self, export: Optional[str], args: Optional[dict]=None, *, allow_net: Optional[Iterable[str]]=None, allow_env: Optional[Iterable[str]]=None, allow_read: Optional[Iterable[PathLike]]=None, allow_write: Optional[Iterable[PathLike]]=None, allow_private_net: Optional[bool]=None, ca_certs: Optional[Iterable[PathLike]]=None, allow_private_hosts: Optional[Iterable[str]]=None, timeout_s: float=30, host_call: Optional[Callable[[str, Any], Any]]=None) -> CallResult
 ```
 
 Call one export with named ``args``, or with ``export=None`` the
@@ -279,25 +281,25 @@ worker.
 ### AsyncWorker.spawn
 
 ```python
-async def spawn(cls, *, memory_mb: int=128, cpu: int=1, max_stdout_bytes: int=DEFAULT_MAX_STDOUT, max_stderr_bytes: int=DEFAULT_MAX_STDERR, max_body_mb: int=1, stateful: bool=False, cli: Optional[PathLike]=None) -> 'AsyncWorker'
+async def spawn(cls, *, memory_mb: int=128, cpu: int=1, max_stdout_bytes: int=DEFAULT_MAX_STDOUT, max_stderr_bytes: int=DEFAULT_MAX_STDERR, max_body_mb: int=1, stateful: bool=False, cli: Optional[PathLike]=None, max_write_mb: int=16) -> 'AsyncWorker'
 ```
 
 ### AsyncWorker.load
 
 ```python
-async def load(self, bundle: Union[PathLike, Artifact, bytes], *, allow_net: Optional[Iterable[str]]=None, allow_env: Optional[Iterable[str]]=None, allow_read: Optional[Iterable[PathLike]]=None, allow_private_net: Optional[bool]=None, ca_certs: Optional[Iterable[PathLike]]=None, allow_private_hosts: Optional[Iterable[str]]=None, modules: Optional[dict]=None, toolkit: bool=True) -> str
+async def load(self, bundle: Union[PathLike, Artifact, bytes], *, allow_net: Optional[Iterable[str]]=None, allow_env: Optional[Iterable[str]]=None, allow_read: Optional[Iterable[PathLike]]=None, allow_write: Optional[Iterable[PathLike]]=None, allow_private_net: Optional[bool]=None, ca_certs: Optional[Iterable[PathLike]]=None, allow_private_hosts: Optional[Iterable[str]]=None, modules: Optional[dict]=None, toolkit: bool=True) -> str
 ```
 
 ### AsyncWorker.load_source
 
 ```python
-async def load_source(self, source: str, *, name: str='toolkit.ts', allow_net: Optional[Iterable[str]]=None, allow_env: Optional[Iterable[str]]=None, allow_read: Optional[Iterable[PathLike]]=None, allow_private_net: Optional[bool]=None, ca_certs: Optional[Iterable[PathLike]]=None, allow_private_hosts: Optional[Iterable[str]]=None, modules: Optional[dict]=None, toolkit: bool=True) -> str
+async def load_source(self, source: str, *, name: str='toolkit.ts', allow_net: Optional[Iterable[str]]=None, allow_env: Optional[Iterable[str]]=None, allow_read: Optional[Iterable[PathLike]]=None, allow_write: Optional[Iterable[PathLike]]=None, allow_private_net: Optional[bool]=None, ca_certs: Optional[Iterable[PathLike]]=None, allow_private_hosts: Optional[Iterable[str]]=None, modules: Optional[dict]=None, toolkit: bool=True) -> str
 ```
 
 ### AsyncWorker.call
 
 ```python
-async def call(self, export: Optional[str], args: Optional[dict]=None, *, allow_net: Optional[Iterable[str]]=None, allow_env: Optional[Iterable[str]]=None, allow_read: Optional[Iterable[PathLike]]=None, allow_private_net: Optional[bool]=None, ca_certs: Optional[Iterable[PathLike]]=None, allow_private_hosts: Optional[Iterable[str]]=None, timeout_s: float=30, host_call=None) -> CallResult
+async def call(self, export: Optional[str], args: Optional[dict]=None, *, allow_net: Optional[Iterable[str]]=None, allow_env: Optional[Iterable[str]]=None, allow_read: Optional[Iterable[PathLike]]=None, allow_write: Optional[Iterable[PathLike]]=None, allow_private_net: Optional[bool]=None, ca_certs: Optional[Iterable[PathLike]]=None, allow_private_hosts: Optional[Iterable[str]]=None, timeout_s: float=30, host_call=None) -> CallResult
 ```
 
 ### AsyncWorker.kill
@@ -351,7 +353,7 @@ between calls. ``fetch`` works through the parent proxy as in ``run``.
 ### Context.__init__
 
 ```python
-def __init__(self, *, allow_net: Optional[Iterable[str]]=None, allow_env: Optional[Iterable[str]]=None, allow_read: Optional[Iterable[str]]=None, allow_private_net: bool=False, ca_certs: Optional[Iterable[PathLike]]=None, timeout_s: float=30, memory_mb: int=128, cpu: int=1, cli: Optional[PathLike]=None, max_stdout_bytes: int=DEFAULT_MAX_STDOUT, max_stderr_bytes: int=DEFAULT_MAX_STDERR, max_body_mb: int=1, allow_private_hosts: Optional[Iterable[str]]=None)
+def __init__(self, *, allow_net: Optional[Iterable[str]]=None, allow_env: Optional[Iterable[str]]=None, allow_read: Optional[Iterable[str]]=None, allow_write: Optional[Iterable[PathLike]]=None, allow_private_net: bool=False, ca_certs: Optional[Iterable[PathLike]]=None, timeout_s: float=30, memory_mb: int=128, cpu: int=1, cli: Optional[PathLike]=None, max_stdout_bytes: int=DEFAULT_MAX_STDOUT, max_stderr_bytes: int=DEFAULT_MAX_STDERR, max_body_mb: int=1, max_write_mb: int=16, allow_private_hosts: Optional[Iterable[str]]=None)
 ```
 
 ### Context.eval

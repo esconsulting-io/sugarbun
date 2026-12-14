@@ -83,6 +83,8 @@ fn no_fetch_thread_outlives_the_run() {
         ca_cert_count: 0,
         private_hosts: ptr::null(),
         private_host_count: 0,
+        write_prefixes: ptr::null(),
+        write_prefix_count: 0,
     };
     let worker = CString::new(cli.to_str().unwrap()).unwrap();
     let limits = sugarbun_limits {
@@ -94,6 +96,7 @@ fn no_fetch_thread_outlives_the_run() {
         max_stdout_bytes: 0,
         max_stderr_bytes: 0,
         max_body_mb: 0,
+        max_write_mb: 0,
     };
     let path = CString::new(tool.to_str().unwrap()).unwrap();
     let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));

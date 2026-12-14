@@ -18,6 +18,9 @@ pub struct Grants {
     pub env_names: Vec<String>,
     /// Path prefixes for `sugarbun.readText` / `sugarbun.readBytes`.
     pub read_prefixes: Vec<PathBuf>,
+    /// Directories and single files for the `sugarbun` write calls, as given.
+    /// [`Grants::canonical_write_grants`] resolves and vets them.
+    pub write_prefixes: Vec<PathBuf>,
     /// Lab opt-in: let the parent connect to loopback, private, link-local,
     /// and metadata addresses. Off by default.
     pub allow_private_net: bool,
@@ -41,6 +44,7 @@ pub struct GrantOverrides {
     pub net: Option<Vec<NetGrant>>,
     pub env_names: Option<Vec<String>>,
     pub read_prefixes: Option<Vec<PathBuf>>,
+    pub write_prefixes: Option<Vec<PathBuf>>,
     pub allow_private_net: Option<bool>,
     pub private_hosts: Option<Vec<String>>,
     pub ca_certs: Option<Vec<PathBuf>>,
@@ -53,6 +57,7 @@ impl GrantOverrides {
             net: Some(g.net.clone()),
             env_names: Some(g.env_names.clone()),
             read_prefixes: Some(g.read_prefixes.clone()),
+            write_prefixes: Some(g.write_prefixes.clone()),
             allow_private_net: Some(g.allow_private_net),
             private_hosts: Some(g.private_hosts.clone()),
             ca_certs: Some(g.ca_certs.clone()),
@@ -70,6 +75,10 @@ impl GrantOverrides {
                 .read_prefixes
                 .clone()
                 .unwrap_or_else(|| base.read_prefixes.clone()),
+            write_prefixes: self
+                .write_prefixes
+                .clone()
+                .unwrap_or_else(|| base.write_prefixes.clone()),
             allow_private_net: self.allow_private_net.unwrap_or(base.allow_private_net),
             private_hosts: self
                 .private_hosts
@@ -105,24 +114,44 @@ pub struct Limits {
     pub timeout: Duration,
     /// Cap on each `fetch` request body and each response body, in MiB.
     pub max_body_mb: u64,
+    /// Total bytes the guest may write through `--allow-write` grants per
+    /// run (per call on a warm worker), in MiB.
+    pub max_write_mb: u64,
 }
 
 /// The largest `--max-body-mb`. A body travels in one frame with a u32 length.
 pub const MAX_BODY_MB_LIMIT: u64 = 1024;
 
 impl Default for Limits {
-    /// 128 MiB, one CPU, 30 seconds, 1 MiB bodies.
+    /// 128 MiB, one CPU, 30 seconds, 1 MiB bodies, 16 MiB of writes.
     fn default() -> Self {
         Limits {
             memory_mb: 128,
             cpus: 1,
             timeout: Duration::from_secs(30),
             max_body_mb: 1,
+            max_write_mb: 16,
         }
     }
 }
 
 impl Limits {
+    pub fn max_write_bytes(&self) -> u64 {
+        self.max_write_mb.min(MAX_BODY_MB_LIMIT) * 1024 * 1024
+    }
+
+    /// Both MiB caps must be between 1 and [`MAX_BODY_MB_LIMIT`].
+    pub(crate) fn check_mib_caps(&self) -> Result<(), Error> {
+        for (name, v) in [("body", self.max_body_mb), ("write", self.max_write_mb)] {
+            if v == 0 || v > MAX_BODY_MB_LIMIT {
+                return Err(Error::Usage(format!(
+                    "the {name} cap must be between 1 and {MAX_BODY_MB_LIMIT} MiB"
+                )));
+            }
+        }
+        Ok(())
+    }
+
     pub fn max_body_bytes(&self) -> usize {
         (self.max_body_mb.min(MAX_BODY_MB_LIMIT) as usize) * 1024 * 1024
     }
@@ -186,6 +215,21 @@ impl Grants {
         }
         self.read_prefixes.push(PathBuf::from(raw));
         Ok(())
+    }
+
+    pub fn add_write_prefix(&mut self, raw: &str) -> Result<(), Error> {
+        if raw.trim().is_empty() {
+            return Err(Error::Usage("--allow-write needs a path".into()));
+        }
+        self.write_prefixes.push(PathBuf::from(raw));
+        Ok(())
+    }
+
+    /// Canonical write grants. A grant that does not exist, is neither a
+    /// directory nor a regular file, is too broad, or is not on an approved
+    /// local filesystem is an error.
+    pub fn canonical_write_grants(&self) -> Result<Vec<crate::fs_write::WriteGrant>, Error> {
+        crate::fs_write::canonical_write_grants(&self.write_prefixes)
     }
 
     /// Exact match on the host (case-insensitive for names) and the port.
@@ -362,6 +406,51 @@ pub fn read_bounded(
         }
         file = unsafe { std::fs::File::from_raw_fd(fd) };
     }
+    check_local_fs(&file)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "only regular files may be read",
+        ));
+    }
+    if metadata.len() > max_bytes as u64 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "file exceeds byte budget",
+        ));
+    }
+    // Linux O_PATH above checks the pinned inode without executing a device
+    // open handler. Reopen that owned descriptor only after it passed type,
+    // filesystem and size validation; path replacement cannot change it.
+    #[cfg(target_os = "linux")]
+    let file = {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
+            .open(format!("/proc/self/fd/{}", file.as_raw_fd()))?
+    };
+    let mut bytes = Vec::new();
+    file.take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "file exceeds byte budget",
+        ));
+    }
+    Ok(bytes)
+}
+
+/// Refuse anything but an approved local data filesystem for the open `file`.
+/// Linux: ext, tmpfs, ramfs, overlay, XFS, Btrfs, ZFS, F2FS, EROFS and
+/// SquashFS. macOS: APFS, HFS and tmpfs. Never proc/sys/cgroup or other
+/// kernel views, NFS, or FUSE.
+#[allow(unused_imports)]
+pub(crate) fn check_local_fs(file: &std::fs::File) -> std::io::Result<()> {
+    use std::io;
+    use std::os::fd::AsRawFd;
     #[cfg(target_os = "linux")]
     {
         let mut fs: libc::statfs = unsafe { std::mem::zeroed() };
@@ -405,40 +494,9 @@ pub fn read_bounded(
             ));
         }
     }
-    let metadata = file.metadata()?;
-    if !metadata.is_file() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "only regular files may be read",
-        ));
-    }
-    if metadata.len() > max_bytes as u64 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "file exceeds byte budget",
-        ));
-    }
-    // Linux O_PATH above checks the pinned inode without executing a device
-    // open handler. Reopen that owned descriptor only after it passed type,
-    // filesystem and size validation; path replacement cannot change it.
-    #[cfg(target_os = "linux")]
-    let file = {
-        use std::os::unix::fs::OpenOptionsExt;
-        std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
-            .open(format!("/proc/self/fd/{}", file.as_raw_fd()))?
-    };
-    let mut bytes = Vec::new();
-    file.take((max_bytes as u64).saturating_add(1))
-        .read_to_end(&mut bytes)?;
-    if bytes.len() > max_bytes {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "file exceeds byte budget",
-        ));
-    }
-    Ok(bytes)
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let _ = file;
+    Ok(())
 }
 
 fn absolute_lexical(p: &Path) -> PathBuf {

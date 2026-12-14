@@ -196,7 +196,8 @@ SUGARBUN_DEMO=hello sugarbun eval 'sugarbun.env.get("SUGARBUN_DEMO")' --allow-en
 | --- | --- | --- |
 | HTTPS requests | `--allow-net=api.example.com` | Exact hostname on port 443; use `HOST:PORT` for another port |
 | Environment values | `--allow-env=APP_REGION` | Only named values, through `sugarbun.env.get` |
-| File reads | `--allow-read=/absolute/data` | Bounded regular-file reads beneath the granted path; no write/delete/list API |
+| File reads | `--allow-read=/absolute/data` | Bounded regular-file reads beneath the granted path; no list API |
+| File writes | `--allow-write=/absolute/out` | Create, overwrite, append, insert lines, mkdir, remove and rename beneath the granted directory (or on one granted file), performed by the parent |
 
 Destinations are checked again on redirects; private and metadata addresses are
 blocked unless explicitly allowed. File reads require supported local

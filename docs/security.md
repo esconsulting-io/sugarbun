@@ -129,13 +129,61 @@ XFS, Btrfs, ZFS, F2FS, EROFS and SquashFS; macOS accepts APFS, HFS and tmpfs.
 Network/FUSE and unrecognized filesystems are rejected. On macOS, opening
 precedes the file-type check, so granted directories must not be writable by
 untrusted actors able to create device nodes. Reads use the body cap (default 1 MiB).
-There is no write, delete or directory listing API.
+There is no directory listing API.
 
 At most eight file-read tasks are admitted process-wide, with no unbounded
 queue. A blocked filesystem read can retain its slot until the OS returns;
 the caller can time out, and saturation fails closed. Even a rejected remote
 path may stall during path resolution before filesystem validation. This is a
 host admission bound, not a claim that arbitrary kernel I/O can be interrupted.
+
+## File writes
+
+`--allow-write` does not change the worker's kernel policy: Landlock and
+Seatbelt still deny it every filesystem write. Each write is a request to the
+parent, which checks the grant and performs it as its own user, so OS
+permissions, read-only mounts and quotas still apply. Overwrite and
+`insertLines` replace a file by renaming a temp file over it, which the
+kernel allows with only directory write access, so the parent first opens
+the existing file for writing (without truncating it): a read-only,
+immutable or append-only file is refused as an in-place write would be. Grants are canonicalized
+when they are set up; broad grants (`/`, one-level paths, home and its parents,
+parents of the working directory, system trees, the executable's directory and
+unsupported filesystems, plus whole disks and other users' trees such as
+`/Volumes/NAME` and `/home/USER`) are refused. The home check uses both
+`$HOME` and the password database, so an unset `$HOME` does not disable it.
+
+The parent opens the grant by walking from `/` with `O_NOFOLLOW`, then each
+directory below it relative to its open parent, and performs the final
+operation with an `*at` call on that pinned directory. `..` and every symlink
+below a grant are refused; `remove` deletes a symlink itself, never its target.
+A path may reach a grant through a symlink *above* it (macOS `/tmp`), because
+only a prefix that resolves exactly to a grant is accepted that way. Paths are
+capped at 4096 bytes and 64 levels below their grant, and a recursive `mkdir`
+pays one write operation per directory it creates, so one call cannot create
+more than the run's 1024-operation budget or a tree too deep to remove. A
+recursive remove never crosses into another mount (compared by mount ID where
+Linux reports one, otherwise by device), so a bind mount or disk mounted
+inside a grant is left alone.
+New files are created with `O_EXCL`; overwrite and `insertLines` write a temp
+file and rename it over the target, so readers never see a partial file and a
+hard link to the old inode (perhaps outside the grant) keeps its contents.
+Append writes in place and therefore refuses files with more than one hard
+link; another local process could still add a link after that check. On Linux,
+existing files are checked through an `O_PATH` descriptor before being opened;
+on macOS, as for reads, the non-blocking open precedes the type check.
+
+Residual risks: a write admitted before the call deadline can finish after it
+(the reply is dropped); a write already in progress cannot be cancelled. If the
+parent is killed during overwrite or `insertLines`, a hidden
+`.NAME.sugarbun-*` temp file can remain. Overwrite keeps the read, write and
+execute bits but drops setuid, setgid and sticky, and does not keep ownership
+when the parent does not own the file. Concurrent writers are
+last-writer-wins; there is no locking. A recursive remove that exhausts the
+operation budget (1024 per run) can leave a partially removed tree. Writes
+share the eight-task file admission bound with reads; each run also has a byte
+budget (`--max-write-mb`, default 16 MiB). Warm-call write-grant replacement,
+like reads, governs subsequent admissions only.
 
 Warm-call read-grant replacement applies only to subsequent broker admissions.
 Already admitted reads retain their admission-time prefix snapshot; previously

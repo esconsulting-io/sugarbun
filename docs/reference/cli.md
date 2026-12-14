@@ -21,6 +21,7 @@ grants require `--allow-*=value`; repeat grants or use comma-separated lists.
 | `--cpu` | 1 | integer CPUs, at least 1 |
 | `--timeout-s` | 30 | positive finite seconds, at most 86400 |
 | `--max-body-mb` | 1 | integer MiB, 1–1024 |
+| `--max-write-mb` | 16 | integer MiB written through `--allow-write` per run (per call on a warm worker), 1–1024 |
 | `--max-stdout-bytes` | 1048576 | integer bytes, at least 16 |
 | `--max-stderr-bytes` | 1048576 | integer bytes, at least 16 |
 

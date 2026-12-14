@@ -146,10 +146,10 @@ fn parse(argv: &[String], allow_grants: bool) -> Result<Parsed, Error> {
             }
         };
         match flag {
-            "--allow-net" | "--allow-env" | "--allow-read" if !allow_grants => {
+            "--allow-net" | "--allow-env" | "--allow-read" | "--allow-write" if !allow_grants => {
                 return Err(usage(format!("{flag} does not apply to this command")));
             }
-            "--allow-net" | "--allow-env" | "--allow-read" => {
+            "--allow-net" | "--allow-env" | "--allow-read" | "--allow-write" => {
                 let Some(list) = inline.filter(|v| !v.trim().is_empty()) else {
                     let what = match flag {
                         "--allow-net" => "HOST",
@@ -164,6 +164,7 @@ fn parse(argv: &[String], allow_grants: bool) -> Result<Parsed, Error> {
                     match flag {
                         "--allow-net" => p.grants.add_net_host(item)?,
                         "--allow-env" => p.grants.add_env_name(item)?,
+                        "--allow-write" => p.grants.add_write_prefix(item)?,
                         _ => p.grants.add_read_prefix(item)?,
                     }
                 }
@@ -214,6 +215,18 @@ fn parse(argv: &[String], allow_grants: bool) -> Result<Parsed, Error> {
                     .filter(|n: &u32| *n >= 1)
                     .ok_or_else(|| {
                         usage("--cpu must be a whole number of CPUs, at least 1".into())
+                    })?;
+            }
+            "--max-write-mb" if allow_grants => {
+                p.limits.max_write_mb = value("--max-write-mb")?
+                    .parse()
+                    .ok()
+                    .filter(|n: &u64| (1..=sugarbun::permissions::MAX_BODY_MB_LIMIT).contains(n))
+                    .ok_or_else(|| {
+                        usage(format!(
+                            "--max-write-mb must be a whole number of MiB, 1 to {}",
+                            sugarbun::permissions::MAX_BODY_MB_LIMIT
+                        ))
                     })?;
             }
             "--max-body-mb" if allow_grants => {
