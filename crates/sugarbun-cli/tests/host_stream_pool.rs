@@ -23,8 +23,11 @@ export async function ask() {
   return await sugarbun.hostCall("echo", 7);
 }
 export async function linger() {
-  // Opens a stream whose handler outlives this call.
-  sugarbun.hostStream("linger", null);
+  // Opens a stream whose handler outlives this call. The handler's first
+  // chunk shows it is running: a handler whose call ended before it
+  // started is skipped and gives its slot back at once.
+  const s = sugarbun.hostStream("linger", null);
+  await s.readable.getReader().read();
   return "opened";
 }
 export async function one() {
@@ -122,6 +125,7 @@ fn handlers_that_outlive_their_call_hold_only_their_workers_slots() {
     let mut host = HostExecutor::new(|_, payload, reply| reply.send(Ok(payload))).with_streams(
         move |name, _, stream: HostStream| {
             if name == "linger" {
+                stream.send(b"started").unwrap();
                 drop(stream); // keeps working after giving up the stream
                 while gate.load(Ordering::SeqCst) == 0 {
                     std::thread::sleep(Duration::from_millis(10));

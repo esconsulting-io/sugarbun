@@ -243,7 +243,13 @@ def test_open_streams_cannot_starve_host_calls_or_other_workers():
 
 def test_a_handler_that_outlives_its_call_holds_only_its_workers_slots():
     src = """
-    export function linger() { sugarbun.hostStream("linger", null); return "opened"; }
+    export async function linger() {
+      // The handler's first chunk shows it is running: a handler whose call
+      // ended before it started is skipped and gives its slot back at once.
+      const s = sugarbun.hostStream("linger", null);
+      await s.readable.getReader().read();
+      return "opened";
+    }
     export async function one() {
       const s = sugarbun.hostStream("sum", null);
       await s.writable.close();
@@ -256,6 +262,7 @@ def test_a_handler_that_outlives_its_call_holds_only_its_workers_slots():
 
     def handler(name, payload, stream):
         if name == "linger":
+            stream.write(b"started")
             release.wait(10)  # keeps running after its call ended
             return None
         return sum(len(c) for c in stream)
