@@ -97,7 +97,10 @@ fn live_pandas_time_series() {
             "--allow-net=cdn.jsdelivr.net",
             "--max-body-mb=32",
             "--memory-mb=512",
-            "--timeout-s=120",
+            // A cold Pyodide + pandas load is about 75 s of CPU on an M-series
+            // Mac and 95-130 s on a hosted macOS runner. This probe watches the
+            // CDN, not speed, so leave room for a slow runner.
+            "--timeout-s=300",
             &args,
         ],
         &dir,
@@ -161,11 +164,12 @@ fn live_stateful_warm_pyodide_reuses_runtime() {
     }));
     assert_eq!(loaded["ok"], true, "{loaded}");
 
-    // Cold call: downloads and initializes Pyodide + pandas.
+    // Cold call: downloads and initializes Pyodide + pandas. Same budget as
+    // live_pandas_time_series: hosted runners take 95-130 s.
     let first = send(serde_json::json!({
         "op": "call",
         "args": { "code": ts_code },
-        "timeout_s": 120,
+        "timeout_s": 300,
     }));
     assert_eq!(first["ok"], true, "{first}");
     assert_eq!(first["value"]["result"]["rows"], 5, "{first}");
