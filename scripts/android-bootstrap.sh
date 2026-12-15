@@ -31,7 +31,10 @@ download_verified() {
   fi
   local partial
   partial="$(mktemp "$destination.part.XXXXXX")"
-  if ! curl -fL --retry 3 -o "$partial" "$url"; then
+  # Maven Central answers shared CI addresses with 429 at times. curl's retry
+  # backs off 1, 2, 4 ... seconds (or as long as Retry-After asks), so allow
+  # up to three minutes before giving up instead of the default seven seconds.
+  if ! curl -fL --retry 8 --retry-max-time 180 -o "$partial" "$url"; then
     rm -f "$partial"
     return 1
   fi
