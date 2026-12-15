@@ -17,7 +17,7 @@ tags despite an external engine, and no macOS wheels were built there.
 | --- | --- | --- | --- |
 | Linux glibc x86_64 / aarch64 | Source builds; inspect each release's assets | distro `libjavascriptcoregtk-6.0` | Ubuntu 24.04 and Debian 13 build targets; external runtime required |
 | macOS Apple Silicon | Source/release CLI and native macOS wheels | system framework | native CI on macOS 15; not a verified minimum OS claim |
-| macOS Intel | Source path | system framework | do not infer tested release coverage from Apple Silicon |
+| macOS Intel | Unsupported | — | no CI, release builds, or wheels; do not infer coverage from Apple Silicon |
 | Android arm64 | Internal-only shared library; public binaries blocked by engine provenance gate | separately packaged Android JSC | see Android guide and release provenance |
 | Windows / Linux musl | Unsupported | — | no compatible worker backend |
 
