@@ -39,7 +39,7 @@ jobs:
           python-version: '3.12'
       - name: Linux engine prerequisites
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y libjavascriptcoregtk-6.0-dev pkg-config
+        run: scripts/ci-apt-install.sh libjavascriptcoregtk-6.0-dev pkg-config
       - name: Scoped Linux namespace setup
         if: runner.os == 'Linux'
         run: scripts/setup-ci-userns.sh
