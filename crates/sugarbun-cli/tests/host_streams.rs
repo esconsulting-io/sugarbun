@@ -331,3 +331,54 @@ fn a_call_opens_at_most_two_streams() {
         json!([{"bytes": 0, "sum": 0}, {"bytes": 0, "sum": 0}])
     );
 }
+
+/// Cancelling the readable side aborts the stream on the host, so the
+/// writable side must fail at once rather than accept writes that the host
+/// will never read; aborting the writable side likewise errors the readable.
+#[test]
+fn cancelling_either_side_ends_both() {
+    let (_d, mut w) = worker(
+        r#"
+        async function attempt(p) {
+          const t = Date.now();
+          try { await p; return `ok in ${Date.now() - t} ms`; }
+          catch (e) { return e.message; }
+        }
+        export async function cancelThenWrite() {
+          const s = sugarbun.hostStream("echo", null);
+          await s.readable.cancel();
+          const w = s.writable.getWriter();
+          const write = await attempt(w.write(new Uint8Array(10)));
+          return { write, result: await s.result };
+        }
+        export async function abortThenRead() {
+          const s = sugarbun.hostStream("echo", null);
+          await s.writable.abort(new Error("stop"));
+          const r = s.readable.getReader();
+          return { read: await attempt(r.read()), result: await s.result };
+        }
+        export async function abortWhileReading() {
+          const s = sugarbun.hostStream("echo", null);
+          const r = s.readable.getReader();
+          const pending = attempt(r.read());
+          await s.writable.abort(new Error("stop"));
+          return { read: await pending };
+        }
+        "#,
+    );
+    // Waits for the guest's first chunk; answers with what it saw.
+    let mut host = json_only().with_streams(|_, _, stream: HostStream| {
+        let first = stream.recv();
+        stream.finish(Ok(json!(format!("{first:?}"))))
+    });
+    let aborted = "the stream was aborted";
+    let out = call(&mut w, "cancelThenWrite", &mut host).unwrap();
+    let host_saw = json!("Err(\"the guest aborted the stream\")");
+    assert!(out["write"].as_str().unwrap().starts_with(aborted), "{out}");
+    assert_eq!(out["result"], host_saw);
+    let out = call(&mut w, "abortThenRead", &mut host).unwrap();
+    assert!(out["read"].as_str().unwrap().starts_with(aborted), "{out}");
+    assert_eq!(out["result"], host_saw);
+    let out = call(&mut w, "abortWhileReading", &mut host).unwrap();
+    assert!(out["read"].as_str().unwrap().starts_with(aborted), "{out}");
+}

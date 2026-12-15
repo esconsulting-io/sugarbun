@@ -185,9 +185,10 @@ def test_async_worker_streams():
     assert b["back"] == [2.0, 1.0]
 
 
-def test_open_streams_cannot_starve_host_calls():
-    # Guests that leave streams open hold stream slots until their deadline;
-    # host calls keep their own slots, and a call opens at most two streams.
+def test_open_streams_cannot_starve_host_calls_or_other_workers():
+    # Guests that leave streams open hold their own worker's stream slots
+    # until their deadline. Host calls keep their own slots, other workers
+    # keep theirs, and a call opens at most two streams.
     src = """
     export async function hold() {
       sugarbun.hostStream("hold", null);
@@ -226,15 +227,49 @@ def test_open_streams_cannot_starve_host_calls():
         threads = [threading.Thread(target=run, args=(i,)) for i in range(4)]
         for t in threads:
             t.start()
-        for _ in range(8):  # every stream slot is held
+        for _ in range(8):  # eight handlers wait on guests
             assert entered.acquire(timeout=10)
         other = workers[4]
         assert other.call("ask", {}, host_call=lambda n, p: p, timeout_s=10).value == 7
-        refused = other.call("one", {}, host_stream=holding, timeout_s=10).value
-        assert "host stream capacity exhausted" in refused
+        assert other.call("one", {}, host_stream=holding, timeout_s=10).value == "done"
+        assert all(t.is_alive() for t in threads), "the held streams closed early"
         for t in threads:
             t.join(20)
         assert all("at most 2 host streams" in r for r in results), results
     finally:
         for w in workers:
             w.close()
+
+
+def test_a_handler_that_outlives_its_call_holds_only_its_workers_slots():
+    src = """
+    export function linger() { sugarbun.hostStream("linger", null); return "opened"; }
+    export async function one() {
+      const s = sugarbun.hostStream("sum", null);
+      await s.writable.close();
+      try { return await s.result; } catch (e) { return e.message; }
+    }
+    """
+    import threading
+
+    release = threading.Event()
+
+    def handler(name, payload, stream):
+        if name == "linger":
+            release.wait(10)  # keeps running after its call ended
+            return None
+        return sum(len(c) for c in stream)
+
+    with sugarbun.Worker.spawn() as busy, sugarbun.Worker.spawn() as other:
+        busy.load_source(src)
+        other.load_source(src)
+        for _ in range(sugarbun.STREAM_SLOTS):
+            assert busy.call("linger", {}, host_stream=handler, timeout_s=5).value == "opened"
+        refused = busy.call("one", {}, host_stream=handler, timeout_s=5).value
+        assert "this worker's 2 stream handlers have not returned" in refused
+        assert other.call("one", {}, host_stream=handler, timeout_s=5).value == 0
+        release.set()
+        deadline = time.monotonic() + 5
+        while (v := busy.call("one", {}, host_stream=handler, timeout_s=5).value) != 0:
+            assert time.monotonic() < deadline, v
+            time.sleep(0.02)

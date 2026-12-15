@@ -54,9 +54,10 @@ pub const STREAM_CHUNK: usize = 64 * 1024;
 pub const STREAM_WINDOW: u32 = 4;
 
 /// At most this many `sugarbun.hostStream`s may be open in one call. They
-/// also count toward [`MAX_HOST_CALLS_IN_FLIGHT`]. A stream holds a host job
-/// for as long as the guest keeps it open, so this keeps one guest from
-/// holding every stream job of a process.
+/// also count toward [`MAX_HOST_CALLS_IN_FLIGHT`]. It is also each warm
+/// worker's number of stream slots: a stream's handler holds one until it
+/// returns, which the guest can put off until the call's deadline, so a
+/// guest's open streams hold only its own worker's slots.
 pub const MAX_STREAMS_IN_FLIGHT: usize = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

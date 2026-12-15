@@ -788,10 +788,15 @@ def _host_result(id_, value=None, error: Optional[BaseException] = None, max_byt
 # cannot be interrupted. Across ALL workers, eight jobs may remain outstanding
 # until their code (including cooperative async cleanup) actually finishes.
 _HOST_SLOTS = threading.BoundedSemaphore(8)
-# Stream handlers have their own eight slots. The guest decides how long a
-# stream stays open (up to the call's deadline), so streams must not be able
-# to use up the slots host calls depend on. One call opens at most two.
-_STREAM_SLOTS = threading.BoundedSemaphore(8)
+# Stream handlers do not use those slots. The guest decides how long a stream
+# stays open (up to the call's deadline), so a shared pool would let one
+# guest's open streams refuse everyone else's. Each worker has its own
+# STREAM_SLOTS instead, held until the handler returns: a guest that leaves
+# streams open delays only its own worker, and stream threads stay bounded by
+# the workers you run.
+#: Stream handlers that may run at once for one worker; also the most streams
+#: one call may open.
+STREAM_SLOTS = 2
 
 
 def _accepts_bytes(fn) -> bool:
@@ -947,8 +952,9 @@ class HostStream:
 class _Streams:
     """The open host streams of one call, fed by the line reader."""
 
-    def __init__(self, handler, complete, active, max_bytes):
+    def __init__(self, handler, complete, active, max_bytes, slots):
         self.handler = handler
+        self.slots = slots
         self.complete = complete
         self.active = active
         self.max_bytes = max_bytes
@@ -991,8 +997,9 @@ class _Streams:
         if self.handler is None:
             self.complete(_host_result(id_, error=LookupError(f"no host_stream handler for {hs['name']!r}")))
             return
-        if not _STREAM_SLOTS.acquire(blocking=False):
-            self.complete(_host_result(id_, error=RuntimeError("host stream capacity exhausted (eight active streams)")))
+        if not self.slots.acquire(blocking=False):
+            self.complete(_host_result(id_, error=RuntimeError(
+                f"host stream capacity exhausted (this worker's {STREAM_SLOTS} stream handlers have not returned)")))
             return
         st = HostStream(id_, hs["name"], hs.get("payload"), self.complete, self.active)
         self.open[id_] = st
@@ -1012,12 +1019,12 @@ class _Streams:
             except BaseException as e:
                 self.complete(_host_result(id_, error=e, max_bytes=self.max_bytes))
             finally:
-                _STREAM_SLOTS.release()
+                self.slots.release()
 
         try:
             threading.Thread(target=run, name="sugarbun-host-stream", daemon=True).start()
         except BaseException:
-            _STREAM_SLOTS.release()
+            self.slots.release()
             raise
 
 
@@ -1107,6 +1114,7 @@ class Worker(_Answers):
         self._lock = threading.RLock()
         self._drain = None
         self._max_body_bytes = ready.get("max_body_bytes", 1 << 20)
+        self._stream_slots = threading.BoundedSemaphore(STREAM_SLOTS)
         self.pid = ready["worker_pid"]
         """The worker process id."""
         self.memory_limit = ready.get("memory_limit", "")
@@ -1154,7 +1162,7 @@ class Worker(_Answers):
                         except (OSError, ValueError):
                             pass
 
-            streams = _Streams(host_stream, complete, active, self._max_body_bytes)
+            streams = _Streams(host_stream, complete, active, self._max_body_bytes, self._stream_slots)
             try:
                 self._proc.stdin.write((json.dumps(req) + "\n").encode())
                 self._proc.stdin.flush()
@@ -1213,8 +1221,10 @@ class Worker(_Answers):
         ``host_call(name, payload, data)`` instead, so give the handler a third
         parameter to accept them; return :class:`HostAnswer` to answer with
         bytes. ``host_stream(name, payload, stream)`` serves the guest's
-        ``sugarbun.hostStream`` on its own eight slots (at most two streams per
-        call), so streams cannot starve host calls; see :class:`HostStream`.
+        ``sugarbun.hostStream`` on this worker's own :data:`STREAM_SLOTS` slots
+        (at most two streams per call), held until the handler returns, so a
+        guest's open streams cannot starve host calls or other workers'
+        streams; see :class:`HostStream`.
         Timeout discards late replies but cannot stop arbitrary synchronous
         host code or undo effects. Callbacks must be thread-safe; authorize
         every operation and make retries idempotent."""
@@ -1285,6 +1295,7 @@ class AsyncWorker(_Answers):
         self._reset()
         self._proc = proc
         self._max_body_bytes = ready.get("max_body_bytes", 1 << 20)
+        self._stream_slots = threading.BoundedSemaphore(STREAM_SLOTS)
         self.pid = ready["worker_pid"]
         self.memory_limit = ready.get("memory_limit", "")
         self.stateful = bool(ready.get("stateful", False))
@@ -1378,7 +1389,7 @@ class AsyncWorker(_Answers):
                         awaitable.close()
                     return False
 
-            streams = _Streams(host_stream, complete, active, self._max_body_bytes)
+            streams = _Streams(host_stream, complete, active, self._max_body_bytes, self._stream_slots)
             try:
                 self._proc.stdin.write((json.dumps(req) + "\n").encode())
                 await self._proc.stdin.drain()

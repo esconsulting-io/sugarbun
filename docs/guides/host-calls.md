@@ -112,13 +112,15 @@ Iterating a `HostStream` yields the guest's chunks (at most 64 KiB each), and
 value settles the guest's `result`. Each direction holds at most four chunks
 waiting, so a slow handler slows the guest instead of buffering everything.
 
-A call may have at most two streams open. A `host_stream` handler holds its
+A call may have at most two streams open. A `host_stream` handler holds a
 slot until it returns, and the guest decides how long that is: it can leave a
-stream open until the call's deadline. Stream handlers therefore have their
-own eight process-wide slots, separate from host calls', so one guest cannot
-starve every worker's host calls. Several guests together can still use up the
-stream slots, so keep call deadlines for streaming tools short, and stop
-waiting when `stream.cancelled` turns true.
+stream open until the call's deadline. So stream handlers do not share the
+eight host-call slots or a process-wide pool: each worker has two stream
+slots of its own. A guest that leaves its streams open delays only its own
+worker's streams, never another worker's streams or anyone's host calls. A
+handler that keeps running after its call ended keeps its slot, and that
+worker refuses new streams until it returns, so stop waiting when
+`stream.cancelled` turns true.
 
 Bytes the guest sends are untrusted input that your host parses outside the
 sandbox and its memory cap. Accept only the formats you need, check declared

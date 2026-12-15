@@ -179,7 +179,10 @@ pub trait HostHandler {
     /// chunks and credit, so either call would wait until the deadline.
     /// [`HostExecutor::with_streams`] moves the stream to a thread for you.
     /// The guest decides how long a stream stays open (up to the call's
-    /// deadline), so bound the threads you give streams yourself.
+    /// deadline). Each warm worker has [`protocol::MAX_STREAMS_IN_FLIGHT`]
+    /// stream slots, and a `HostStream` holds one until it is dropped, so
+    /// drop it when your work is done: while a worker's slots are held, its
+    /// further streams are refused.
     fn stream(&mut self, name: &str, payload: serde_json::Value, stream: HostStream) {
         let _ = (name, payload);
         stream.finish(Err("this host does not accept streams".into()));
@@ -194,14 +197,18 @@ impl<F: FnMut(&str, serde_json::Value, HostReply)> HostHandler for F {
 
 /// An owned scheduler for blocking host operations. Jobs hold their own data
 /// and callback (`Send + Sync + 'static`); no borrowed handler or C context is
-/// detached. Across all executors at most eight host-call jobs and,
-/// separately, eight stream jobs run, with no waiting queue. Saturation
-/// rejects immediately. Jobs that ignore cancellation keep a slot until they
-/// actually return, even after the guest times out. A stream job keeps its
-/// slot until its handler returns, which the guest can put off until the
-/// call's deadline by leaving the stream open. Streams therefore have their
-/// own pool, so they cannot use up the slots of host calls, and one call may
-/// open at most [`protocol::MAX_STREAMS_IN_FLIGHT`] of them.
+/// detached. Across all executors at most eight host-call jobs run, with no
+/// waiting queue. Saturation rejects immediately. Jobs that ignore
+/// cancellation keep a slot until they actually return, even after the guest
+/// times out.
+///
+/// Stream jobs do not use those eight slots. The guest decides how long a
+/// stream stays open (up to the call's deadline), so a shared pool would let
+/// one guest's open streams refuse everyone else's. Instead each warm worker
+/// has [`protocol::MAX_STREAMS_IN_FLIGHT`] stream slots of its own, and a
+/// stream job holds its slot until its handler returns. A guest that leaves
+/// streams open delays only its own worker's streams, and stream threads
+/// stay bounded by the workers you run.
 #[derive(Clone)]
 pub struct HostExecutor {
     handler: Arc<OwnedHostOperation>,
@@ -213,14 +220,12 @@ type OwnedBytesOperation = dyn Fn(&str, serde_json::Value, Vec<u8>, HostReply) +
 type OwnedStreamOperation = dyn Fn(&str, serde_json::Value, HostStream) + Send + Sync;
 /// Host-call jobs running across all executors.
 static HOST_JOBS: AtomicUsize = AtomicUsize::new(0);
-/// Stream jobs running across all executors.
-static STREAM_JOBS: AtomicUsize = AtomicUsize::new(0);
-/// Jobs each pool runs at once.
-const JOBS_PER_POOL: usize = 8;
-struct HostPermit(&'static AtomicUsize);
+/// Host-call jobs that run at once.
+const HOST_JOB_SLOTS: usize = 8;
+struct HostPermit;
 impl Drop for HostPermit {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::SeqCst);
+        HOST_JOBS.fetch_sub(1, Ordering::SeqCst);
     }
 }
 impl HostExecutor {
@@ -252,28 +257,19 @@ impl HostExecutor {
         self
     }
 
-    /// Run `job` on its own thread under a permit from `pool`, or hand the
-    /// refusal to `refuse` when all of that pool's jobs are busy.
-    fn spawn(
-        pool: &'static AtomicUsize,
-        job: impl FnOnce() + Send + 'static,
-        refuse: impl FnOnce(String),
-    ) {
-        if pool
+    /// Run `job` on its own thread under a host-call permit, or hand the
+    /// refusal to `refuse` when all eight are busy.
+    fn spawn(job: impl FnOnce() + Send + 'static, refuse: impl FnOnce(String)) {
+        if HOST_JOBS
             .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
-                (n < JOBS_PER_POOL).then_some(n + 1)
+                (n < HOST_JOB_SLOTS).then_some(n + 1)
             })
             .is_err()
         {
-            let what = if std::ptr::eq(pool, &STREAM_JOBS) {
-                "host stream capacity exhausted (eight active streams)"
-            } else {
-                "host callback capacity exhausted (eight active jobs)"
-            };
-            refuse(what.into());
+            refuse("host callback capacity exhausted (eight active jobs)".into());
             return;
         }
-        let permit = HostPermit(pool);
+        let permit = HostPermit;
         // If spawning fails the closure drops its reply (an error response)
         // and its permit. Panic in user code likewise releases both.
         let _ = thread::Builder::new()
@@ -294,7 +290,6 @@ impl HostHandler for HostExecutor {
         let slot = Arc::new(Mutex::new(Some(reply)));
         let job_slot = slot.clone();
         Self::spawn(
-            &HOST_JOBS,
             move || {
                 let taken = job_slot.lock().unwrap().take();
                 if let Some(reply) = taken
@@ -329,7 +324,6 @@ impl HostHandler for HostExecutor {
         let slot = Arc::new(Mutex::new(Some(reply)));
         let job_slot = slot.clone();
         Self::spawn(
-            &HOST_JOBS,
             move || {
                 let taken = job_slot.lock().unwrap().take();
                 if let Some(reply) = taken
@@ -355,24 +349,19 @@ impl HostHandler for HostExecutor {
             return;
         }
         let name = name.to_owned();
-        let slot = Arc::new(Mutex::new(Some(stream)));
-        let job_slot = slot.clone();
-        Self::spawn(
-            &STREAM_JOBS,
-            move || {
-                let taken = job_slot.lock().unwrap().take();
-                if let Some(stream) = taken
-                    && !stream.is_cancelled()
-                {
+        // The worker's stream slot, held until the handler returns even if
+        // it drops the stream earlier: this thread is what the slot bounds.
+        let slot = stream.slot.clone();
+        // If spawning fails the closure drops the stream (an error answer)
+        // and the slot. Panic in user code likewise releases both.
+        let _ = thread::Builder::new()
+            .name("sugarbun-host-stream".into())
+            .spawn(move || {
+                let _slot = slot;
+                if !stream.is_cancelled() {
                     handler(&name, payload, stream);
                 }
-            },
-            |e| {
-                if let Some(stream) = slot.lock().unwrap().take() {
-                    stream.finish(Err(e));
-                }
-            },
-        );
+            });
     }
 }
 
@@ -503,6 +492,27 @@ enum StreamIn {
     End,
 }
 
+/// One of a warm worker's [`protocol::MAX_STREAMS_IN_FLIGHT`] stream
+/// slots, given back when the last holder drops it: the [`HostStream`], and
+/// for [`HostExecutor`] the thread running its handler.
+struct StreamSlot(Arc<AtomicUsize>);
+impl StreamSlot {
+    /// One of the worker's slots, or `None` when all are held.
+    fn take(slots: &Arc<AtomicUsize>) -> Option<Arc<StreamSlot>> {
+        slots
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
+                (n < protocol::MAX_STREAMS_IN_FLIGHT).then_some(n + 1)
+            })
+            .ok()?;
+        Some(Arc::new(StreamSlot(slots.clone())))
+    }
+}
+impl Drop for StreamSlot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 /// The supervisor's side of one open stream.
 struct LiveStream {
     tx: mpsc::SyncSender<StreamIn>,
@@ -528,6 +538,7 @@ pub struct HostStream {
     reply: Mutex<Option<HostReply>>,
     deadline: Instant,
     active: Arc<AtomicBool>,
+    slot: Arc<StreamSlot>,
 }
 
 /// How long a blocked stream read or write waits before it checks for
@@ -674,6 +685,9 @@ pub struct WarmWorker {
     /// Body bytes of the frames waiting in `frames`, against
     /// [`queue_budget`].
     queued: Arc<AtomicUsize>,
+    /// Stream slots held by live [`HostStream`]s and their handlers, which
+    /// can outlast the call that opened them.
+    stream_slots: Arc<AtomicUsize>,
     events: mpsc::SyncSender<Event>,
     exited: mpsc::Receiver<()>,
     threads: Vec<thread::JoinHandle<()>>,
@@ -940,6 +954,7 @@ call sugarbun_eval or sugarbun_run_export, which run in-process"
             writer,
             frames: frames_rx,
             queued,
+            stream_slots: Arc::new(AtomicUsize::new(0)),
             events,
             exited: exited_rx,
             threads,
@@ -1334,7 +1349,19 @@ call sugarbun_eval or sugarbun_run_export, which run in-process"
                         (Ok(_), None) => {
                             reply.send(Err(format!("no host handler for host stream {name:?}")))
                         }
-                        (Ok(payload), Some(h)) => {
+                        (Ok(payload), Some(h)) => 'open: {
+                            // Handlers of this worker's earlier streams that
+                            // have not returned still hold its slots. Refuse
+                            // the stream: only a handler that outlives its
+                            // call leaves this worker short of slots.
+                            let Some(slot) = StreamSlot::take(&self.stream_slots) else {
+                                reply.send(Err(format!(
+                                    "host stream capacity exhausted (this worker's {} stream \
+                                     handlers have not returned)",
+                                    protocol::MAX_STREAMS_IN_FLIGHT
+                                )));
+                                break 'open;
+                            };
                             // Room for a full window of chunks plus the end.
                             let (tx, rx) = mpsc::sync_channel(protocol::STREAM_WINDOW as usize + 1);
                             let credit = Arc::new(StreamCredit::new());
@@ -1361,6 +1388,7 @@ call sugarbun_eval or sugarbun_run_export, which run in-process"
                                     reply: Mutex::new(Some(reply)),
                                     deadline,
                                     active: lifetime.0.clone(),
+                                    slot,
                                 },
                             );
                         }

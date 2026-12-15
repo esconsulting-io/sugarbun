@@ -1,7 +1,8 @@
-//! Streams a guest leaves open hold stream slots, not host-call slots.
+//! Streams a guest leaves open hold its own worker's stream slots: not the
+//! process-wide host-call slots, and not other workers' stream slots.
 //!
-//! The executor pools are process-wide, so this saturates them in its own
-//! test binary, where no other test shares them.
+//! The host-call pool is process-wide, so this test runs in its own binary,
+//! where no other test shares it.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -20,6 +21,11 @@ export async function hold() {
 }
 export async function ask() {
   return await sugarbun.hostCall("echo", 7);
+}
+export async function linger() {
+  // Opens a stream whose handler outlives this call.
+  sugarbun.hostStream("linger", null);
+  return "opened";
 }
 export async function one() {
   const s = sugarbun.hostStream("hold", null);
@@ -58,7 +64,7 @@ fn call(w: &mut WarmWorker, export: &str, host: &mut HostExecutor) -> Value {
 }
 
 #[test]
-fn guests_holding_every_stream_slot_leave_host_calls_working() {
+fn guests_holding_streams_open_do_not_starve_other_workers() {
     let dir = tempfile::tempdir().unwrap();
     let entered = Arc::new(AtomicUsize::new(0));
     let counter = entered.clone();
@@ -72,7 +78,8 @@ fn guests_holding_every_stream_slot_leave_host_calls_working() {
         },
     );
 
-    // Four guests, two streams each: all eight stream slots.
+    // Four guests, two streams each: eight handlers waiting on guests. With
+    // one process-wide pool of eight this refused every other stream.
     let holders: Vec<_> = (0..4)
         .map(|_| {
             let mut w = worker(dir.path());
@@ -91,25 +98,60 @@ fn guests_holding_every_stream_slot_leave_host_calls_working() {
 
     let mut other = worker(dir.path());
     let mut host_b = host.clone();
-    // Another tenant's host calls still have their own slots.
+    // Another tenant's host calls and streams both still work.
     assert_eq!(call(&mut other, "ask", &mut host_b), json!(7));
-    // Its streams are refused at once instead of waiting.
-    let refused = call(&mut other, "one", &mut host_b);
+    assert_eq!(call(&mut other, "one", &mut host_b), json!("done"));
     assert!(
-        refused
-            .as_str()
-            .unwrap()
-            .contains("host stream capacity exhausted"),
-        "{refused}"
+        holders.iter().all(|h| !h.is_finished()),
+        "the holders' streams were not open while the other worker streamed"
     );
 
     for h in holders {
         assert_eq!(h.join().unwrap(), json!("held"));
     }
-    // The holders' handlers return once their calls end, freeing the slots.
+}
+
+/// A handler that keeps running after its call ended still holds one of
+/// its worker's two slots, so that worker's streams are refused until it
+/// returns, while other workers are unaffected.
+#[test]
+fn handlers_that_outlive_their_call_hold_only_their_workers_slots() {
+    let dir = tempfile::tempdir().unwrap();
+    let release = Arc::new(AtomicUsize::new(0));
+    let gate = release.clone();
+    let mut host = HostExecutor::new(|_, payload, reply| reply.send(Ok(payload))).with_streams(
+        move |name, _, stream: HostStream| {
+            if name == "linger" {
+                drop(stream); // keeps working after giving up the stream
+                while gate.load(Ordering::SeqCst) == 0 {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                return;
+            }
+            while let Ok(Some(_)) = stream.recv() {}
+            stream.finish(Ok(json!("done")));
+        },
+    );
+    let mut busy = worker(dir.path());
+    let mut other = worker(dir.path());
+    assert_eq!(call(&mut busy, "linger", &mut host), json!("opened"));
+    assert_eq!(call(&mut busy, "linger", &mut host), json!("opened"));
+    let refused = call(&mut busy, "one", &mut host);
+    assert!(
+        refused
+            .as_str()
+            .unwrap()
+            .contains("this worker's 2 stream handlers have not returned"),
+        "{refused}"
+    );
+    // The worker lives on and its host calls are unaffected.
+    assert_eq!(call(&mut busy, "ask", &mut host), json!(7));
+    assert_eq!(call(&mut other, "one", &mut host), json!("done"));
+
+    release.store(1, Ordering::SeqCst);
     let start = Instant::now();
     loop {
-        let v = call(&mut other, "one", &mut host_b);
+        let v = call(&mut busy, "one", &mut host);
         if v == json!("done") {
             break;
         }
@@ -117,6 +159,6 @@ fn guests_holding_every_stream_slot_leave_host_calls_working() {
             start.elapsed() < Duration::from_secs(5),
             "slots not freed: {v}"
         );
-        std::thread::sleep(Duration::from_millis(50));
+        std::thread::sleep(Duration::from_millis(20));
     }
 }

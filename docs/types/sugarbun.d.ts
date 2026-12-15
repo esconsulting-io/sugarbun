@@ -29,7 +29,7 @@ declare namespace sugarbun {
   function hostCall(name: string, payload?: unknown, bytes?: HostBytes): Promise<unknown>;
   /** As hostCall, and resolves with the host's bytes too (empty when it sent none). */
   function hostCallBytes(name: string, payload?: unknown, bytes?: HostBytes): Promise<{ value: unknown; bytes: Uint8Array }>;
-  /** A two-way byte stream with the host, in chunks of at most 64 KiB with four chunks of credit per direction. Not limited by --max-body-mb. The host's JSON answer settles `result`, ends `readable` and fails further writes. */
+  /** A two-way byte stream with the host, in chunks of at most 64 KiB with four chunks of credit per direction. Not limited by --max-body-mb. The host's JSON answer settles `result`, ends `readable` and fails further writes. Cancelling `readable` or aborting `writable` ends both directions. */
   interface HostStream {
     readonly writable: WritableStream<HostBytes | string>;
     readonly readable: ReadableStream<Uint8Array>;

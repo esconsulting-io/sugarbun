@@ -1538,7 +1538,10 @@
   // A host stream: bytes flow both ways in chunks of at most STREAM_CHUNK,
   // each direction limited to STREAM_WINDOW unacknowledged chunks, and the
   // host's final JSON answer settles `result`. The answer also ends the
-  // readable side and fails further writes.
+  // readable side and fails further writes. Cancelling the readable side or
+  // aborting the writable side aborts the whole stream on the host, so both
+  // directions end here too: neither side may look open while the host has
+  // stopped listening.
   function hostStream(name, payload = null) {
     const json = hostJson(payload);
     const S = webStreams();
@@ -1550,7 +1553,24 @@
     let failure = null;
     const inbox = [];
     let pullWaiter = null;
-    const ended = () => failure || new TypeError("the host already answered this stream");
+    let aborted = null;
+    const ended = () => aborted || failure || new TypeError("the host already answered this stream");
+
+    // readable.cancel() and writer.abort() both land here.
+    function abortStream() {
+      if (finished || aborted) return;
+      aborted = new TypeError("the stream was aborted; cancelling the readable side or aborting the writable side ends both");
+      H.streamAbort(id);
+      inbox.length = 0;
+      const waiters = creditWaiters;
+      creditWaiters = [];
+      for (const w of waiters) w.reject(aborted);
+      if (pullWaiter) {
+        const w = pullWaiter;
+        pullWaiter = null;
+        w(null);
+      }
+    }
 
     let resolveResult, rejectResult;
     const result = new Promise((resolve, reject) => {
@@ -1567,6 +1587,7 @@
         }
       },
       chunk(u8) {
+        if (aborted) return; // sent before the host saw the abort
         if (pullWaiter) {
           const w = pullWaiter;
           pullWaiter = null;
@@ -1590,7 +1611,7 @@
     };
 
     function takeCredit() {
-      if (finished) return Promise.reject(ended());
+      if (finished || aborted) return Promise.reject(ended());
       if (credit > 0) {
         credit--;
         return Promise.resolve();
@@ -1603,14 +1624,16 @@
         const u8 = typeof chunk === "string" ? utf8(chunk) : toU8(chunk, "chunk");
         for (let off = 0; off < u8.length; off += STREAM_CHUNK) {
           await takeCredit();
+          if (finished || aborted) throw ended();
           H.streamChunk(id, u8.slice(off, off + STREAM_CHUNK));
         }
       },
       close() {
+        if (aborted) throw aborted;
         if (!finished) H.streamEnd(id);
       },
       abort() {
-        if (!finished) H.streamAbort(id);
+        abortStream();
       },
     });
 
@@ -1620,13 +1643,14 @@
       pull(controller) {
         const deliver = (u8) => {
           if (u8 === null) {
-            if (failure) controller.error(failure);
+            if (aborted || failure) controller.error(aborted || failure);
             else controller.close();
             return;
           }
           controller.enqueue(u8);
-          if (!finished) H.streamCredit(id, 1);
+          if (!finished && !aborted) H.streamCredit(id, 1);
         };
+        if (aborted) return deliver(null);
         if (inbox.length > 0) return deliver(inbox.shift());
         if (finished) return deliver(null);
         return new Promise((resolve) => {
@@ -1637,7 +1661,7 @@
         });
       },
       cancel() {
-        if (!finished) H.streamAbort(id);
+        abortStream();
       },
     }, { highWaterMark: 0 });
 

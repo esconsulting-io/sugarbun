@@ -237,3 +237,145 @@ fn hostile_frame_flood_and_blocked_reply_cannot_pin_the_supervisor() {
         assert_eq!(unsafe { libc::kill(pid, 0) }, -1, "hostile worker survived");
     }
 }
+
+/// A compromised worker that opens host streams during its first call, then
+/// does what `scenario` names and never answers.
+fn stream_fixture(scenario: &str) {
+    use std::os::fd::FromRawFd;
+    use std::os::unix::net::UnixStream;
+    use sugarbun::protocol::{self, Init, ParentMsg, STREAM_CHUNK, STREAM_WINDOW, WorkerMsg};
+    let mut s = unsafe { UnixStream::from_raw_fd(protocol::WORKER_FD) };
+    let read = |s: &mut UnixStream| {
+        protocol::read_frame::<_, ParentMsg>(s, 64 << 20)
+            .unwrap()
+            .unwrap()
+            .0
+    };
+    protocol::read_frame::<_, Init>(&mut s, 64 << 20)
+        .unwrap()
+        .unwrap();
+    protocol::write_frame(&mut s, &WorkerMsg::Ready {}, &[]).unwrap();
+    let ParentMsg::Load { hash, .. } = read(&mut s) else {
+        panic!("expected load")
+    };
+    protocol::write_frame(&mut s, &WorkerMsg::Loaded { hash, error: None }, &[]).unwrap();
+    read(&mut s);
+    // Writes after the parent killed the worker fail; that is the point.
+    let send = |s: &mut UnixStream, msg: WorkerMsg, body: &[u8]| {
+        let _ = protocol::write_frame(s, &msg, body);
+    };
+    let open = |s: &mut UnixStream, id| {
+        let name = "x".to_string();
+        send(s, WorkerMsg::StreamOpen { id, name }, b"{}")
+    };
+    let chunk = |s: &mut UnixStream, id, len| send(s, WorkerMsg::StreamChunk { id }, &vec![7; len]);
+    match scenario {
+        "third_stream" => (1..=3).for_each(|id| open(&mut s, id)),
+        "past_credit" => {
+            open(&mut s, 1);
+            (0..=STREAM_WINDOW).for_each(|_| chunk(&mut s, 1, 16));
+        }
+        "credit_inflation" => {
+            open(&mut s, 1);
+            send(&mut s, WorkerMsg::StreamCredit { id: 1, n: 1 }, &[]);
+        }
+        "chunk_after_end" => {
+            open(&mut s, 1);
+            send(&mut s, WorkerMsg::StreamEnd { id: 1 }, &[]);
+            chunk(&mut s, 1, 16);
+        }
+        "oversized_chunk" => {
+            open(&mut s, 1);
+            chunk(&mut s, 1, STREAM_CHUNK + 1);
+        }
+        "short_bytes" => {
+            let msg = WorkerMsg::HostCall {
+                id: 1,
+                name: "x".into(),
+                bin: 10,
+            };
+            send(&mut s, msg, b"{}");
+        }
+        // Everything the protocol allows at once: two streams, each a full
+        // window of full chunks ahead of a host that never reads, then ended.
+        "full_windows" => {
+            open(&mut s, 1);
+            open(&mut s, 2);
+            for _ in 0..STREAM_WINDOW {
+                chunk(&mut s, 1, STREAM_CHUNK);
+                chunk(&mut s, 2, STREAM_CHUNK);
+            }
+            send(&mut s, WorkerMsg::StreamEnd { id: 1 }, &[]);
+            send(&mut s, WorkerMsg::StreamEnd { id: 2 }, &[]);
+        }
+        _ => panic!("unknown scenario {scenario}"),
+    }
+    std::thread::sleep(Duration::from_secs(60));
+}
+
+macro_rules! stream_fixtures {
+    ($($name:ident),*) => {$(
+        #[test]
+        #[ignore = "executed only as a deliberately hostile worker subprocess"]
+        fn $name() {
+            stream_fixture(stream_fixtures!(@strip stringify!($name)));
+        }
+    )*};
+    (@strip $s:expr) => { $s.strip_prefix("fixture_stream_").unwrap() };
+}
+stream_fixtures!(
+    fixture_stream_third_stream,
+    fixture_stream_past_credit,
+    fixture_stream_credit_inflation,
+    fixture_stream_chunk_after_end,
+    fixture_stream_oversized_chunk,
+    fixture_stream_short_bytes,
+    fixture_stream_full_windows
+);
+
+/// The parent, not the worker, enforces the stream protocol: a compromised
+/// worker that breaks it is killed with the reason, and one that stays
+/// inside it is left to the call's deadline like any other.
+#[test]
+fn hostile_stream_frames_kill_the_worker() {
+    // A host that never reads, writes or answers until the call ends.
+    let mut host = HostExecutor::new(|_, _, reply| drop(reply)).with_streams(|_, _, stream| {
+        while !stream.is_cancelled() {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    });
+    for (scenario, reason) in [
+        ("third_stream", "host-stream admission budget exceeded"),
+        ("past_credit", "it wrote past its stream credit"),
+        (
+            "credit_inflation",
+            "it granted more stream credit than the window",
+        ),
+        ("chunk_after_end", "it wrote to a stream after closing it"),
+        ("oversized_chunk", "over this message's cap of 65536"),
+        ("short_bytes", "a host call is shorter than its bytes"),
+        ("full_windows", "wall-clock limit"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut worker = hostile_worker(dir.path(), &format!("fixture_stream_{scenario}"));
+        let start = Instant::now();
+        let err = worker
+            .call(
+                "ask",
+                &serde_json::json!({}),
+                &Default::default(),
+                Duration::from_secs(1),
+                Some(&mut host),
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains(reason), "{scenario}: {err}");
+        assert!(!worker.alive(), "{scenario}: the worker lived");
+        if scenario != "full_windows" {
+            assert!(
+                start.elapsed() < Duration::from_millis(900),
+                "{scenario}: killed only at the deadline"
+            );
+        }
+    }
+}
