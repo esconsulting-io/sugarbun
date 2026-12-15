@@ -19,7 +19,7 @@ class BootstrapTests(unittest.TestCase):
         shell = '''set -euo pipefail
 source "$1/scripts/android-bootstrap.sh"
 NDK_SHA256="$2"
-curl() { printf 'mock pinned zip' > "$5"; }
+curl() { local o; while [ $# -gt 0 ]; do [ "$1" = -o ] && o="$2"; shift; done; printf 'mock pinned zip' > "$o"; }
 unzip() {
  mkdir -p "$5/android-ndk-r27b/toolchains/llvm/prebuilt/linux-x86_64/bin"
  touch "$5/android-ndk-r27b/toolchains/llvm/prebuilt/linux-x86_64/bin/clang"
@@ -89,12 +89,12 @@ resolve_ndk
     def test_failed_download_does_not_poison_cache(self):
         with tempfile.TemporaryDirectory() as base:
             digest = hashlib.sha256(b'mock pinned zip').hexdigest()
-            shell = 'source "$1/scripts/android-bootstrap.sh"; curl() { printf partial > "$5"; return 22; }; download_verified url "$2/input.zip" "$3"'
+            shell = 'source "$1/scripts/android-bootstrap.sh"; curl() { local o; while [ $# -gt 0 ]; do [ "$1" = -o ] && o="$2"; shift; done; printf partial > "$o"; return 22; }; download_verified url "$2/input.zip" "$3"'
             failed = subprocess.run(['bash', '-c', shell, 'test', str(ROOT), base, digest], capture_output=True)
             self.assertNotEqual(failed.returncode, 0)
             self.assertFalse((Path(base) / 'input.zip').exists())
             self.assertEqual(list(Path(base).iterdir()), [])
-            shell = 'source "$1/scripts/android-bootstrap.sh"; curl() { printf "mock pinned zip" > "$5"; }; download_verified url "$2/input.zip" "$3"'
+            shell = 'source "$1/scripts/android-bootstrap.sh"; curl() { local o; while [ $# -gt 0 ]; do [ "$1" = -o ] && o="$2"; shift; done; printf "mock pinned zip" > "$o"; }; download_verified url "$2/input.zip" "$3"'
             retry = subprocess.run(['bash', '-c', shell, 'test', str(ROOT), base, digest], capture_output=True)
             self.assertEqual(retry.returncode, 0, retry.stderr)
             self.assertEqual((Path(base) / 'input.zip').read_bytes(), b'mock pinned zip')
