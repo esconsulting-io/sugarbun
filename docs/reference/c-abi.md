@@ -1,7 +1,7 @@
 # C ABI
 
 The generated [sugarbun.h](../../crates/sugarbun-ffi/include/sugarbun.h) is the
-authority for declarations, ownership and thread safety. ABI version is 5 and
+authority for declarations, ownership and thread safety. ABI version is 6 and
 is unstable before 1.0. Check `sugarbun_abi_version()` against
 `SUGARBUN_ABI_VERSION` at startup and rebuild callers when structs change.
 

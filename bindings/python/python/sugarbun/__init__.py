@@ -50,8 +50,10 @@ within one trusted session:
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import os
+import queue
 import contextlib
 import inspect as inspect_module
 import shutil
@@ -83,6 +85,9 @@ __all__ = [
     "Worker",
     "AsyncWorker",
     "CallResult",
+    "HostAnswer",
+    "HostStream",
+    "StreamError",
     "Context",
     "AsyncContext",
     "RunResult",
@@ -269,11 +274,13 @@ class _Options:
     max_stderr_bytes: int = DEFAULT_MAX_STDERR
     max_body_mb: int = 1
     allow_private_hosts: list = field(default_factory=list)
+    allow_write: list = field(default_factory=list)
+    max_write_mb: int = 16
 
     @staticmethod
     def make(allow_net, allow_env, allow_read, allow_private_net, ca_certs, timeout_s, memory_mb, cpu, cli,
              max_stdout_bytes=DEFAULT_MAX_STDOUT, max_stderr_bytes=DEFAULT_MAX_STDERR, max_body_mb=1,
-             allow_private_hosts=None):
+             allow_private_hosts=None, allow_write=None, max_write_mb=16):
         for name, v in (("max_stdout_bytes", max_stdout_bytes), ("max_stderr_bytes", max_stderr_bytes)):
             if int(v) < 16:
                 raise ValueError(f"{name} must be at least 16")
@@ -291,6 +298,8 @@ class _Options:
             int(max_stderr_bytes),
             int(max_body_mb),
             _list("allow_private_hosts", allow_private_hosts),
+            _list("allow_write", allow_write),
+            int(max_write_mb),
         )
 
     def argv(self, command: str, target: str, args: Any = None, export: Optional[str] = None) -> tuple[str, list[str]]:
@@ -299,6 +308,7 @@ class _Options:
             command, target, self.allow_net, self.allow_env, self.allow_read, self.allow_private_net,
             self.ca_certs, args_json, self.timeout_s, self.memory_mb, self.cpu,
             self.max_stdout_bytes, self.max_stderr_bytes, self.max_body_mb, export, self.allow_private_hosts,
+            self.allow_write, self.max_write_mb,
         )
         return _cli(self.cli), argv
 
@@ -370,9 +380,10 @@ async def _spawn_async(cli: str, argv: list[str], max_stdout: int = DEFAULT_MAX_
 
 def _options(allow_net=None, allow_env=None, allow_read=None, allow_private_net=False, ca_certs=None,
              timeout_s=30, memory_mb=128, cpu=1, cli=None, max_stdout_bytes=DEFAULT_MAX_STDOUT,
-             max_stderr_bytes=DEFAULT_MAX_STDERR, max_body_mb=1, allow_private_hosts=None) -> _Options:
+             max_stderr_bytes=DEFAULT_MAX_STDERR, max_body_mb=1, allow_private_hosts=None, allow_write=None,
+             max_write_mb=16) -> _Options:
     return _Options.make(allow_net, allow_env, allow_read, allow_private_net, ca_certs, timeout_s, memory_mb, cpu, cli,
-                         max_stdout_bytes, max_stderr_bytes, max_body_mb, allow_private_hosts)
+                         max_stdout_bytes, max_stderr_bytes, max_body_mb, allow_private_hosts, allow_write, max_write_mb)
 
 
 def run(
@@ -381,6 +392,7 @@ def run(
     allow_net: Optional[Iterable[str]] = None,
     allow_env: Optional[Iterable[str]] = None,
     allow_read: Optional[Iterable[str]] = None,
+    allow_write: Optional[Iterable[PathLike]] = None,
     allow_private_net: bool = False,
     ca_certs: Optional[Iterable[PathLike]] = None,
     args: Any = None,
@@ -391,6 +403,7 @@ def run(
     max_stdout_bytes: int = DEFAULT_MAX_STDOUT,
     max_stderr_bytes: int = DEFAULT_MAX_STDERR,
     max_body_mb: int = 1,
+    max_write_mb: int = 16,
     export: Optional[str] = None,
     modules: Optional[dict] = None,
     allow_private_hosts: Optional[Iterable[str]] = None,
@@ -406,12 +419,14 @@ def run(
     names to source for a source toolkit. ``ca_certs`` are PEM
     files added to the built-in Mozilla roots for ``fetch``. ``max_body_mb``
     caps each ``fetch`` request and response body (1 to 1024 MiB).
-    ``allow_private_hosts`` names the granted hosts that may resolve to
+    ``allow_write`` names directories or single files the tool may change
+    through ``sugarbun.writeText`` and friends; ``max_write_mb`` caps the total
+    written per run. ``allow_private_hosts`` names the granted hosts that may resolve to
     private addresses; every other granted host stays public-only. Raises a
     :class:`SugarbunError` subclass on failure. Ctrl-C kills the run.
     """
     o = _options(allow_net, allow_env, allow_read, allow_private_net, ca_certs, timeout_s, memory_mb, cpu, cli,
-                 max_stdout_bytes, max_stderr_bytes, max_body_mb, allow_private_hosts)
+                 max_stdout_bytes, max_stderr_bytes, max_body_mb, allow_private_hosts, allow_write, max_write_mb)
     cli_path, argv = o.argv("run", os.fspath(path), args, export)
     with _module_flags(modules) as flags:
         return o.spawn(cli_path, argv + flags)
@@ -423,6 +438,7 @@ async def run_async(
     allow_net: Optional[Iterable[str]] = None,
     allow_env: Optional[Iterable[str]] = None,
     allow_read: Optional[Iterable[str]] = None,
+    allow_write: Optional[Iterable[PathLike]] = None,
     allow_private_net: bool = False,
     ca_certs: Optional[Iterable[PathLike]] = None,
     args: Any = None,
@@ -433,13 +449,14 @@ async def run_async(
     max_stdout_bytes: int = DEFAULT_MAX_STDOUT,
     max_stderr_bytes: int = DEFAULT_MAX_STDERR,
     max_body_mb: int = 1,
+    max_write_mb: int = 16,
     export: Optional[str] = None,
     modules: Optional[dict] = None,
     allow_private_hosts: Optional[Iterable[str]] = None,
 ) -> RunResult:
     """Async :func:`run`. Cancelling the task kills the worker's process group."""
     o = _options(allow_net, allow_env, allow_read, allow_private_net, ca_certs, timeout_s, memory_mb, cpu, cli,
-                 max_stdout_bytes, max_stderr_bytes, max_body_mb, allow_private_hosts)
+                 max_stdout_bytes, max_stderr_bytes, max_body_mb, allow_private_hosts, allow_write, max_write_mb)
     cli_path, argv = o.argv("run", os.fspath(path), args, export)
     with _module_flags(modules) as flags:
         return await o.spawn_async(cli_path, argv + flags)
@@ -598,6 +615,7 @@ class Context:
         allow_net: Optional[Iterable[str]] = None,
         allow_env: Optional[Iterable[str]] = None,
         allow_read: Optional[Iterable[str]] = None,
+        allow_write: Optional[Iterable[PathLike]] = None,
         allow_private_net: bool = False,
         ca_certs: Optional[Iterable[PathLike]] = None,
         timeout_s: float = 30,
@@ -607,10 +625,12 @@ class Context:
         max_stdout_bytes: int = DEFAULT_MAX_STDOUT,
         max_stderr_bytes: int = DEFAULT_MAX_STDERR,
         max_body_mb: int = 1,
+        max_write_mb: int = 16,
         allow_private_hosts: Optional[Iterable[str]] = None,
     ):
         self._o = _options(allow_net, allow_env, allow_read, allow_private_net, ca_certs, timeout_s, memory_mb, cpu, cli,
-                           max_stdout_bytes, max_stderr_bytes, max_body_mb, allow_private_hosts)
+                           max_stdout_bytes, max_stderr_bytes, max_body_mb, allow_private_hosts, allow_write,
+                           max_write_mb)
 
     def eval(self, code: str) -> Any:
         """The JSON value of one expression (awaited if it is a promise)."""
@@ -645,26 +665,28 @@ class CallResult:
     """From sending the call to its result, timed by the supervisor."""
 
 
-def _serve_argv(memory_mb, cpu, max_stdout_bytes, max_stderr_bytes, max_body_mb, stateful=False) -> list[str]:
+def _serve_argv(memory_mb, cpu, max_stdout_bytes, max_stderr_bytes, max_body_mb, stateful=False,
+                max_write_mb=16) -> list[str]:
     for name, v in (("max_stdout_bytes", max_stdout_bytes), ("max_stderr_bytes", max_stderr_bytes)):
         if int(v) < 16:
             raise ValueError(f"{name} must be at least 16")
     argv = ["serve", f"--memory-mb={int(memory_mb)}", f"--cpu={int(cpu)}",
             f"--max-stdout-bytes={int(max_stdout_bytes)}", f"--max-stderr-bytes={int(max_stderr_bytes)}",
-            f"--max-body-mb={int(max_body_mb)}"]
+            f"--max-body-mb={int(max_body_mb)}", f"--max-write-mb={int(max_write_mb)}"]
     if stateful:
         argv.append("--stateful")
     return argv
 
 
-def _grants(allow_net, allow_env, allow_read, allow_private_net, ca_certs, allow_private_hosts=None) -> dict:
+def _grants(allow_net, allow_env, allow_read, allow_private_net, ca_certs, allow_private_hosts=None,
+            allow_write=None) -> dict:
     """Grant keys for a serve request. ``None`` leaves a key out: at load
     that grants nothing, on a call it keeps the load-time grant. ``[]``
     grants nothing explicitly. ``allow_private_hosts`` names the granted
     hosts that may resolve to private addresses; the others stay public-only."""
     g = {}
     for key, v in (("allow_net", allow_net), ("allow_env", allow_env), ("allow_read", allow_read),
-                   ("allow_private_hosts", allow_private_hosts), ("ca_certs", ca_certs)):
+                   ("allow_write", allow_write), ("allow_private_hosts", allow_private_hosts), ("ca_certs", ca_certs)):
         if v is not None:
             g[key] = _list(key, v)
     if allow_private_net is not None:
@@ -713,16 +735,50 @@ def _call_request(export, args, grants: dict, timeout_s) -> dict:
     return req
 
 
+@dataclass(frozen=True)
+class HostAnswer:
+    """A host-call answer that carries bytes as well as JSON.
+
+    Return it from a ``host_call`` handler to answer the guest's
+    ``sugarbun.hostCallBytes`` with ``{value, bytes}``. A plain
+    ``sugarbun.hostCall`` rejects an answer that carries bytes. JSON and bytes
+    together must fit ``max_body_mb``.
+    """
+
+    value: Any = None
+    data: bytes = b""
+
+
+class StreamError(Exception):
+    """The guest aborted a host stream, or the call ended."""
+
+
+#: Each direction of a host stream sends at most this much per chunk.
+STREAM_CHUNK = 64 * 1024
+#: Chunks either side may have unacknowledged.
+STREAM_WINDOW = 4
+
+
 def _host_result(id_, value=None, error: Optional[BaseException] = None, max_bytes: int = 1 << 20) -> bytes:
     if error is not None:
         msg = {"op": "host_result", "id": id_, "ok": False, "error": (str(error) or type(error).__name__)[:4096]}
+    elif isinstance(value, HostAnswer):
+        data = bytes(value.data)
+        msg = {"op": "host_result", "id": id_, "ok": True, "value": value.value}
+        if data:
+            if len(data) > max_bytes:
+                return _host_result(id_, error=ValueError("host answer exceeds max_body_mb budget"))
+            msg["bytes"] = base64.b64encode(data).decode("ascii")
     else:
         msg = {"op": "host_result", "id": id_, "ok": True, "value": value}
+    # base64 makes bytes a third larger on the line; serve enforces the exact
+    # JSON-plus-bytes cap.
+    line_budget = max_bytes + (max_bytes + 2) // 3 + 4096 if "bytes" in msg else max_bytes
     chunks, size = [], 0
     for chunk in json.JSONEncoder().iterencode(msg):
         encoded = chunk.encode()
         size += len(encoded)
-        if size > max_bytes:
+        if size > line_budget:
             return _host_result(id_, error=ValueError("host answer exceeds max_body_mb budget"))
         chunks.append(encoded)
     return b"".join(chunks) + b"\n"
@@ -732,6 +788,24 @@ def _host_result(id_, value=None, error: Optional[BaseException] = None, max_byt
 # cannot be interrupted. Across ALL workers, eight jobs may remain outstanding
 # until their code (including cooperative async cleanup) actually finishes.
 _HOST_SLOTS = threading.BoundedSemaphore(8)
+# Stream handlers do not use those slots. The guest decides how long a stream
+# stays open (up to the call's deadline), so a shared pool would let one
+# guest's open streams refuse everyone else's. Each worker has its own
+# STREAM_SLOTS instead, held until the handler returns: a guest that leaves
+# streams open delays only its own worker, and stream threads stay bounded by
+# the workers you run.
+#: Stream handlers that may run at once for one worker; also the most streams
+#: one call may open.
+STREAM_SLOTS = 2
+
+
+def _accepts_bytes(fn) -> bool:
+    """Whether ``fn(name, payload, data)`` is a valid call."""
+    try:
+        inspect_module.signature(fn).bind("name", None, b"")
+        return True
+    except (TypeError, ValueError):
+        return False
 
 
 def _launch_host(host_call, hc, complete, active, max_bytes, schedule=None):
@@ -746,7 +820,13 @@ def _launch_host(host_call, hc, complete, active, max_bytes, schedule=None):
                 return
             if host_call is None:
                 raise LookupError(f"no host_call handler for {hc['name']!r}")
-            value = host_call(hc["name"], hc["payload"])
+            if "bytes" in hc:
+                if not _accepts_bytes(host_call):
+                    raise TypeError("this host does not accept bytes in host calls "
+                                    "(give host_call a third parameter to receive them)")
+                value = host_call(hc["name"], hc["payload"], base64.b64decode(hc["bytes"]))
+            else:
+                value = host_call(hc["name"], hc["payload"])
             if inspect_module.isawaitable(value):
                 if schedule is not None:
                     transferred = schedule(value, hc, complete)
@@ -766,6 +846,186 @@ def _launch_host(host_call, hc, complete, active, max_bytes, schedule=None):
     except BaseException:
         _HOST_SLOTS.release()
         raise
+
+
+_END = object()
+
+
+class HostStream:
+    """The host's end of one ``sugarbun.hostStream(name, payload)``.
+
+    Iterate it (or call :meth:`read`) for the chunks the guest writes, as
+    ``bytes`` of at most 64 KiB; iteration ends when the guest closes its
+    writable side. :meth:`write` sends bytes to the guest's readable side and
+    blocks while the guest has not read enough of what was already sent.
+    Both raise :class:`StreamError` when the guest aborts the stream or the
+    call ends. The ``host_stream`` handler's return value (JSON) settles the
+    guest's ``result``; an exception rejects it.
+
+    Reads and writes are flow-controlled: at most four chunks wait in each
+    direction, so a slow handler slows the guest rather than growing memory.
+    """
+
+    def __init__(self, id_: int, name: str, payload: Any, send: Callable[[bytes], None],
+                 active: threading.Event):
+        self.id = id_
+        self.name = name
+        self.payload = payload
+        self._send = send
+        self._active = active
+        self._inbox: "queue.Queue[Any]" = queue.Queue()
+        self._credit = threading.Semaphore(STREAM_WINDOW)
+        self._error: Optional[str] = None
+        self._ended = False
+        self._write_lock = threading.Lock()
+
+    # Called from the line reader.
+    def _chunk(self, data: bytes) -> None:
+        self._inbox.put(data)
+
+    def _end(self) -> None:
+        self._inbox.put(_END)
+
+    def _fail(self, error: str) -> None:
+        if self._error is None:
+            self._error = error
+        self._inbox.put(StreamError(error))
+        for _ in range(STREAM_WINDOW):
+            self._credit.release()  # wake blocked writers; they see the error
+
+    def _granted(self, n: int) -> None:
+        for _ in range(n):
+            self._credit.release()
+
+    @property
+    def cancelled(self) -> bool:
+        """True once the guest call has ended."""
+        return not self._active.is_set()
+
+    def read(self, timeout: Optional[float] = None) -> Optional[bytes]:
+        """The next chunk, or ``None`` once the guest closed its side."""
+        if self._ended:
+            return None
+        while True:
+            if not self._active.is_set():
+                raise StreamError("the call ended")
+            try:
+                item = self._inbox.get(timeout=0.05 if timeout is None else min(timeout, 0.05))
+            except queue.Empty:
+                if timeout is not None:
+                    timeout -= 0.05
+                    if timeout <= 0:
+                        raise TimeoutError("no chunk arrived in time") from None
+                continue
+            if item is _END:
+                self._ended = True
+                return None
+            if isinstance(item, StreamError):
+                self._inbox.put(item)  # keep failing
+                raise item
+            self._send(json.dumps({"op": "stream_ack", "id": self.id}).encode() + b"\n")
+            return item
+
+    def __iter__(self):
+        while True:
+            chunk = self.read()
+            if chunk is None:
+                return
+            yield chunk
+
+    def write(self, data: Union[bytes, bytearray, memoryview]) -> None:
+        """Send bytes to the guest, in chunks of at most 64 KiB."""
+        view = memoryview(data).cast("B")
+        with self._write_lock:
+            for off in range(0, len(view), STREAM_CHUNK):
+                while not self._credit.acquire(timeout=0.05):
+                    if not self._active.is_set():
+                        raise StreamError("the call ended")
+                if self._error is not None:
+                    raise StreamError(self._error)
+                if not self._active.is_set():
+                    raise StreamError("the call ended")
+                piece = base64.b64encode(view[off:off + STREAM_CHUNK]).decode("ascii")
+                self._send(json.dumps({"op": "stream_chunk", "id": self.id, "data": piece}).encode() + b"\n")
+
+
+class _Streams:
+    """The open host streams of one call, fed by the line reader."""
+
+    def __init__(self, handler, complete, active, max_bytes, slots):
+        self.handler = handler
+        self.slots = slots
+        self.complete = complete
+        self.active = active
+        self.max_bytes = max_bytes
+        self.open: dict = {}
+
+    def line(self, line: bytes) -> bool:
+        """Handle a stream line; False when it is not one."""
+        if line.startswith(b'{"host_stream"'):
+            self._start(json.loads(line)["host_stream"])
+        elif line.startswith(b'{"stream_chunk"'):
+            m = json.loads(line)["stream_chunk"]
+            st = self.open.get(m["id"])
+            if st is not None:
+                st._chunk(base64.b64decode(m["data"]))
+        elif line.startswith(b'{"stream_end"'):
+            st = self.open.get(json.loads(line)["stream_end"]["id"])
+            if st is not None:
+                st._end()
+        elif line.startswith(b'{"stream_error"'):
+            m = json.loads(line)["stream_error"]
+            st = self.open.get(m["id"])
+            if st is not None:
+                st._fail(m.get("error", "the stream failed"))
+        elif line.startswith(b'{"stream_credit"'):
+            m = json.loads(line)["stream_credit"]
+            st = self.open.get(m["id"])
+            if st is not None:
+                st._granted(int(m.get("n", 1)))
+        else:
+            return False
+        return True
+
+    def close(self) -> None:
+        for st in self.open.values():
+            st._fail("the call ended")
+        self.open.clear()
+
+    def _start(self, hs: dict) -> None:
+        id_ = hs["id"]
+        if self.handler is None:
+            self.complete(_host_result(id_, error=LookupError(f"no host_stream handler for {hs['name']!r}")))
+            return
+        if not self.slots.acquire(blocking=False):
+            self.complete(_host_result(id_, error=RuntimeError(
+                f"host stream capacity exhausted (this worker's {STREAM_SLOTS} stream handlers have not returned)")))
+            return
+        st = HostStream(id_, hs["name"], hs.get("payload"), self.complete, self.active)
+        self.open[id_] = st
+
+        def run():
+            try:
+                if not self.active.is_set():
+                    return
+                value = self.handler(st.name, st.payload, st)
+                if inspect_module.isawaitable(value):
+                    if inspect_module.iscoroutine(value):
+                        value.close()
+                    raise TypeError("host_stream handlers must be synchronous functions")
+                if isinstance(value, HostAnswer):
+                    raise TypeError("a stream's answer cannot carry bytes; write them to the stream")
+                self.complete(_host_result(id_, value, max_bytes=self.max_bytes))
+            except BaseException as e:
+                self.complete(_host_result(id_, error=e, max_bytes=self.max_bytes))
+            finally:
+                self.slots.release()
+
+        try:
+            threading.Thread(target=run, name="sugarbun-host-stream", daemon=True).start()
+        except BaseException:
+            self.slots.release()
+            raise
 
 
 class _Answers:
@@ -854,6 +1114,7 @@ class Worker(_Answers):
         self._lock = threading.RLock()
         self._drain = None
         self._max_body_bytes = ready.get("max_body_bytes", 1 << 20)
+        self._stream_slots = threading.BoundedSemaphore(STREAM_SLOTS)
         self.pid = ready["worker_pid"]
         """The worker process id."""
         self.memory_limit = ready.get("memory_limit", "")
@@ -862,8 +1123,8 @@ class Worker(_Answers):
     @classmethod
     def spawn(cls, *, memory_mb: int = 128, cpu: int = 1, max_stdout_bytes: int = DEFAULT_MAX_STDOUT,
               max_stderr_bytes: int = DEFAULT_MAX_STDERR, max_body_mb: int = 1,
-              stateful: bool = False, cli: Optional[PathLike] = None) -> "Worker":
-        argv = _serve_argv(memory_mb, cpu, max_stdout_bytes, max_stderr_bytes, max_body_mb, stateful)
+              stateful: bool = False, cli: Optional[PathLike] = None, max_write_mb: int = 16) -> "Worker":
+        argv = _serve_argv(memory_mb, cpu, max_stdout_bytes, max_stderr_bytes, max_body_mb, stateful, max_write_mb)
         exe = _cli(cli)
         try:
             proc = subprocess.Popen([exe, *argv], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -883,7 +1144,8 @@ class Worker(_Answers):
         worker._drain.start()
         return worker
 
-    def _ask(self, req: dict, host_call: Optional[Callable[[str, Any], Any]] = None) -> bytes:
+    def _ask(self, req: dict, host_call: Optional[Callable[..., Any]] = None,
+             host_stream: Optional[Callable[[str, Any, HostStream], Any]] = None) -> bytes:
         with self._lock:
             if not self.alive:
                 raise SandboxError("error: the worker is gone; spawn a new one", 5, "")
@@ -900,23 +1162,27 @@ class Worker(_Answers):
                         except (OSError, ValueError):
                             pass
 
+            streams = _Streams(host_stream, complete, active, self._max_body_bytes, self._stream_slots)
             try:
                 self._proc.stdin.write((json.dumps(req) + "\n").encode())
                 self._proc.stdin.flush()
                 while True:
                     line = self._proc.stdout.readline()
-                    if not line.startswith(b'{"host_call"'):
+                    if line.startswith(b'{"host_call"'):
+                        hc = json.loads(line)["host_call"]
+                        _launch_host(host_call, hc, complete, active, self._max_body_bytes)
+                    elif not streams.line(line):
                         return line
-                    hc = json.loads(line)["host_call"]
-                    _launch_host(host_call, hc, complete, active, self._max_body_bytes)
             except BaseException:
                 self._kill()
                 raise
             finally:
                 active.clear()  # late replies are ignored; host effects may continue
+                streams.close()
 
     def load(self, bundle: Union[PathLike, Artifact, bytes], *, allow_net: Optional[Iterable[str]] = None,
              allow_env: Optional[Iterable[str]] = None, allow_read: Optional[Iterable[PathLike]] = None,
+             allow_write: Optional[Iterable[PathLike]] = None,
              allow_private_net: Optional[bool] = None, ca_certs: Optional[Iterable[PathLike]] = None,
              allow_private_hosts: Optional[Iterable[str]] = None,
              modules: Optional[dict] = None, toolkit: bool = True) -> str:
@@ -926,33 +1192,44 @@ class Worker(_Answers):
         source path. ``toolkit=False`` binds a default-export bundle instead,
         which may import npm packages and has no tools. Returns the bundle
         hash. Loading the bound bundle again replaces the grants."""
-        g = _grants(allow_net, allow_env, allow_read, allow_private_net, ca_certs, allow_private_hosts)
+        g = _grants(allow_net, allow_env, allow_read, allow_private_net, ca_certs, allow_private_hosts, allow_write)
         return self._loaded(self._ask(_load_request(bundle, g, modules, toolkit)))
 
     def load_source(self, source: str, *, name: str = "toolkit.ts", allow_net: Optional[Iterable[str]] = None,
                     allow_env: Optional[Iterable[str]] = None, allow_read: Optional[Iterable[PathLike]] = None,
+                    allow_write: Optional[Iterable[PathLike]] = None,
                     allow_private_net: Optional[bool] = None, ca_certs: Optional[Iterable[PathLike]] = None,
                     allow_private_hosts: Optional[Iterable[str]] = None,
                     modules: Optional[dict] = None, toolkit: bool = True) -> str:
         """Bundle source text (no ``node_modules``) and bind to it: a toolkit,
         or with ``toolkit=False`` a default-export module."""
-        g = _grants(allow_net, allow_env, allow_read, allow_private_net, ca_certs, allow_private_hosts)
+        g = _grants(allow_net, allow_env, allow_read, allow_private_net, ca_certs, allow_private_hosts, allow_write)
         return self._loaded(self._ask(_load_source_request(source, name, g, modules, toolkit)))
 
     def call(self, export: Optional[str], args: Optional[dict] = None, *, allow_net: Optional[Iterable[str]] = None,
              allow_env: Optional[Iterable[str]] = None, allow_read: Optional[Iterable[PathLike]] = None,
+             allow_write: Optional[Iterable[PathLike]] = None,
              allow_private_net: Optional[bool] = None, ca_certs: Optional[Iterable[PathLike]] = None,
              allow_private_hosts: Optional[Iterable[str]] = None,
-             timeout_s: float = 30, host_call: Optional[Callable[[str, Any], Any]] = None) -> CallResult:
+             timeout_s: float = 30, host_call: Optional[Callable[..., Any]] = None,
+             host_stream: Optional[Callable[[str, Any, HostStream], Any]] = None) -> CallResult:
         """Call one export with named ``args``, or with ``export=None`` the
         default export of a bundle loaded with ``toolkit=False``, which gets
         ``args`` as its one argument. ``host_call(name, payload)`` answers the
         guest's host calls on a bounded background scheduler (eight jobs across
-        all workers, no queue). Timeout discards late replies but cannot stop
-        arbitrary synchronous host code or undo effects. Callbacks must be
-        thread-safe; authorize every operation and make retries idempotent."""
-        g = _grants(allow_net, allow_env, allow_read, allow_private_net, ca_certs, allow_private_hosts)
-        return self._called(self._ask(_call_request(export, args, g, timeout_s), host_call))
+        all workers, no queue). A guest call that attaches bytes calls
+        ``host_call(name, payload, data)`` instead, so give the handler a third
+        parameter to accept them; return :class:`HostAnswer` to answer with
+        bytes. ``host_stream(name, payload, stream)`` serves the guest's
+        ``sugarbun.hostStream`` on this worker's own :data:`STREAM_SLOTS` slots
+        (at most two streams per call), held until the handler returns, so a
+        guest's open streams cannot starve host calls or other workers'
+        streams; see :class:`HostStream`.
+        Timeout discards late replies but cannot stop arbitrary synchronous
+        host code or undo effects. Callbacks must be thread-safe; authorize
+        every operation and make retries idempotent."""
+        g = _grants(allow_net, allow_env, allow_read, allow_private_net, ca_certs, allow_private_hosts, allow_write)
+        return self._called(self._ask(_call_request(export, args, g, timeout_s), host_call, host_stream))
 
     def _kill(self) -> None:
         self.alive = False
@@ -1018,6 +1295,7 @@ class AsyncWorker(_Answers):
         self._reset()
         self._proc = proc
         self._max_body_bytes = ready.get("max_body_bytes", 1 << 20)
+        self._stream_slots = threading.BoundedSemaphore(STREAM_SLOTS)
         self.pid = ready["worker_pid"]
         self.memory_limit = ready.get("memory_limit", "")
         self.stateful = bool(ready.get("stateful", False))
@@ -1026,8 +1304,9 @@ class AsyncWorker(_Answers):
     @classmethod
     async def spawn(cls, *, memory_mb: int = 128, cpu: int = 1, max_stdout_bytes: int = DEFAULT_MAX_STDOUT,
                     max_stderr_bytes: int = DEFAULT_MAX_STDERR, max_body_mb: int = 1,
-                    stateful: bool = False, cli: Optional[PathLike] = None) -> "AsyncWorker":
-        argv = _serve_argv(memory_mb, cpu, max_stdout_bytes, max_stderr_bytes, max_body_mb, stateful)
+                    stateful: bool = False, cli: Optional[PathLike] = None,
+                    max_write_mb: int = 16) -> "AsyncWorker":
+        argv = _serve_argv(memory_mb, cpu, max_stdout_bytes, max_stderr_bytes, max_body_mb, stateful, max_write_mb)
         exe = _cli(cli)
         # One answer line carries a result and its stderr, JSON-escaped; a
         # host-call line carries a payload of up to max_body_mb.
@@ -1050,7 +1329,7 @@ class AsyncWorker(_Answers):
         w._drain = asyncio.ensure_future(proc.stderr.read())
         return w
 
-    async def _ask(self, req: dict, host_call=None) -> bytes:
+    async def _ask(self, req: dict, host_call=None, host_stream=None) -> bytes:
         async with self._lock:
             if not self.alive:
                 raise SandboxError("error: the worker is gone; spawn a new one", 5, "")
@@ -1110,46 +1389,55 @@ class AsyncWorker(_Answers):
                         awaitable.close()
                     return False
 
+            streams = _Streams(host_stream, complete, active, self._max_body_bytes, self._stream_slots)
             try:
                 self._proc.stdin.write((json.dumps(req) + "\n").encode())
                 await self._proc.stdin.drain()
                 while True:
                     line = await self._proc.stdout.readline()
-                    if not line.startswith(b'{"host_call"'):
+                    if line.startswith(b'{"host_call"'):
+                        hc = json.loads(line)["host_call"]
+                        _launch_host(host_call, hc, complete, active, self._max_body_bytes, schedule)
+                    elif not streams.line(line):
                         return line
-                    hc = json.loads(line)["host_call"]
-                    _launch_host(host_call, hc, complete, active, self._max_body_bytes, schedule)
             except BaseException:
                 await self._kill()
                 raise
             finally:
                 active.clear()
+                streams.close()
                 for task in tuple(tasks):
                     task.cancel()  # cooperative; do not await arbitrary callback cleanup
 
     async def load(self, bundle: Union[PathLike, Artifact, bytes], *, allow_net: Optional[Iterable[str]] = None,
                    allow_env: Optional[Iterable[str]] = None, allow_read: Optional[Iterable[PathLike]] = None,
+                   allow_write: Optional[Iterable[PathLike]] = None,
                    allow_private_net: Optional[bool] = None, ca_certs: Optional[Iterable[PathLike]] = None,
                    allow_private_hosts: Optional[Iterable[str]] = None,
                    modules: Optional[dict] = None, toolkit: bool = True) -> str:
-        g = _grants(allow_net, allow_env, allow_read, allow_private_net, ca_certs, allow_private_hosts)
+        g = _grants(allow_net, allow_env, allow_read, allow_private_net, ca_certs, allow_private_hosts, allow_write)
         return self._loaded(await self._ask(_load_request(bundle, g, modules, toolkit)))
 
     async def load_source(self, source: str, *, name: str = "toolkit.ts", allow_net: Optional[Iterable[str]] = None,
                           allow_env: Optional[Iterable[str]] = None, allow_read: Optional[Iterable[PathLike]] = None,
+                          allow_write: Optional[Iterable[PathLike]] = None,
                           allow_private_net: Optional[bool] = None, ca_certs: Optional[Iterable[PathLike]] = None,
                           allow_private_hosts: Optional[Iterable[str]] = None,
                           modules: Optional[dict] = None, toolkit: bool = True) -> str:
-        g = _grants(allow_net, allow_env, allow_read, allow_private_net, ca_certs, allow_private_hosts)
+        g = _grants(allow_net, allow_env, allow_read, allow_private_net, ca_certs, allow_private_hosts, allow_write)
         return self._loaded(await self._ask(_load_source_request(source, name, g, modules, toolkit)))
 
     async def call(self, export: Optional[str], args: Optional[dict] = None, *, allow_net: Optional[Iterable[str]] = None,
                    allow_env: Optional[Iterable[str]] = None, allow_read: Optional[Iterable[PathLike]] = None,
+                   allow_write: Optional[Iterable[PathLike]] = None,
                    allow_private_net: Optional[bool] = None, ca_certs: Optional[Iterable[PathLike]] = None,
                    allow_private_hosts: Optional[Iterable[str]] = None,
-                   timeout_s: float = 30, host_call=None) -> CallResult:
-        g = _grants(allow_net, allow_env, allow_read, allow_private_net, ca_certs, allow_private_hosts)
-        return self._called(await self._ask(_call_request(export, args, g, timeout_s), host_call))
+                   timeout_s: float = 30, host_call=None, host_stream=None) -> CallResult:
+        """As :meth:`Worker.call`. ``host_call`` may be async; a
+        ``host_stream`` handler is synchronous and runs on a scheduler thread,
+        so it does not block the event loop."""
+        g = _grants(allow_net, allow_env, allow_read, allow_private_net, ca_certs, allow_private_hosts, allow_write)
+        return self._called(await self._ask(_call_request(export, args, g, timeout_s), host_call, host_stream))
 
     async def _kill(self) -> None:
         self.alive = False

@@ -61,9 +61,14 @@ sugarbun serve        one warm worker
                                 <-     Loaded
   Call {export, args, grants}   ->     new JSC context by default; stateful retains it
   fetch frames, this call's grants <->
-  HostCall {id, name} + payload <-     sugarbun.hostCall(name, payload)
+  HostCall {id, name, bin} + payload + bytes <-  sugarbun.hostCall(name, payload, bytes?)
     host's handler answers
-  HostResult {id, ok} + answer  ->     the guest's promise settles
+  HostResult {id, ok, bin} + answer + bytes ->  the guest's promise settles
+  StreamOpen {id, name} + payload <-   sugarbun.hostStream(name, payload)
+  StreamChunk {id} + bytes      <->    ≤ 64 KiB, each spends one credit
+  StreamCredit {id, n}          <->    the receiver consumed n chunks
+  StreamEnd {id} / StreamAbort {id} <- the tool closed / gave up
+  HostResult {id, ok}           ->     settles `result` and ends `readable`
                                 <-     Result {status} + value + captured stderr
   deadline passed / crash / OOM:  SIGKILL the group, reap, worker gone
 ```

@@ -196,7 +196,8 @@ SUGARBUN_DEMO=hello sugarbun eval 'sugarbun.env.get("SUGARBUN_DEMO")' --allow-en
 | --- | --- | --- |
 | HTTPS requests | `--allow-net=api.example.com` | Exact hostname on port 443; use `HOST:PORT` for another port |
 | Environment values | `--allow-env=APP_REGION` | Only named values, through `sugarbun.env.get` |
-| File reads | `--allow-read=/absolute/data` | Bounded regular-file reads beneath the granted path; no write/delete/list API |
+| File reads | `--allow-read=/absolute/data` | Bounded regular-file reads beneath the granted path; no list API |
+| File writes | `--allow-write=/absolute/out` | Create, overwrite, append, insert lines, mkdir, remove and rename beneath the granted directory (or on one granted file), performed by the parent |
 
 Destinations are checked again on redirects; private and metadata addresses are
 blocked unless explicitly allowed. File reads require supported local
@@ -209,7 +210,10 @@ host-side handler. Keep credentials in your application and expose a narrow
 operation—for example, the authenticated customer's order status. The handler
 must validate the operation, payload and session; callback code remains trusted
 host code with its own deadlines and side effects. Follow the complete
-[authorized host-operation example](docs/guides/host-calls.md).
+[authorized host-operation example](docs/guides/host-calls.md). Host calls can
+also carry bytes, such as a `Float32Array` tensor, and `sugarbun.hostStream`
+moves larger data in chunks; the [SqueezeNet example](examples/onnx-squeezenet/README.md)
+runs ONNX inference in the host this way.
 
 ## Reuse a worker when it makes sense
 

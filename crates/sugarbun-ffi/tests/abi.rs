@@ -80,6 +80,8 @@ fn empty_config() -> sugarbun_config {
         ca_cert_count: 0,
         private_hosts: ptr::null(),
         private_host_count: 0,
+        write_prefixes: ptr::null(),
+        write_prefix_count: 0,
     }
 }
 
@@ -107,6 +109,7 @@ fn eval_runs_in_a_sandboxed_worker() {
         max_stdout_bytes: 0,
         max_stderr_bytes: 0,
         max_body_mb: 0,
+        max_write_mb: 0,
     };
     unsafe { std::env::set_var("FFI_EVAL_TOKEN", "tok") };
     let engine = unsafe { sugarbun_engine_new(&cfg, &limits) };
@@ -175,6 +178,7 @@ fn eval_runs_in_a_sandboxed_worker() {
     // With max_body_mb = 2 it reaches the parent, which refuses the host instead.
     let roomy = sugarbun_limits {
         max_body_mb: 2,
+        max_write_mb: 0,
         ..limits
     };
     let engine = unsafe { sugarbun_engine_new(&cfg, &roomy) };
@@ -187,6 +191,7 @@ fn eval_runs_in_a_sandboxed_worker() {
     unsafe { sugarbun_engine_free(engine) };
     let too_big = sugarbun_limits {
         max_body_mb: 4096,
+        max_write_mb: 0,
         ..limits
     };
     let engine = unsafe { sugarbun_engine_new(&cfg, &too_big) };
@@ -308,6 +313,7 @@ fn run_and_bundle_through_the_abi() {
         max_stdout_bytes: 0,
         max_stderr_bytes: 0,
         max_body_mb: 0,
+        max_write_mb: 0,
     };
     let args = CString::new(r#"{"n":7}"#).unwrap();
     unsafe { std::env::set_var("FFI_TEST_TOKEN", "t0k") };
@@ -448,7 +454,7 @@ fn c_program_links_against_the_header() {
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
-    assert_eq!(String::from_utf8_lossy(&out.stdout), "abi 5\n42\nerr 1\n");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "abi 6\n42\nerr 1\n");
 }
 
 #[test]
@@ -468,6 +474,7 @@ fn captured_output_is_capped() {
         max_stdout_bytes: 1000,
         max_stderr_bytes: 4096,
         max_body_mb: 0,
+        max_write_mb: 0,
     };
     let engine = unsafe { sugarbun_engine_new(ptr::null(), &limits) };
     assert!(!engine.is_null());
@@ -598,6 +605,7 @@ fn toolkits_and_warm_workers_through_the_abi() {
         max_stdout_bytes: 0,
         max_stderr_bytes: 0,
         max_body_mb: 0,
+        max_write_mb: 0,
     };
     let cfg = empty_config();
     assert_eq!(
@@ -796,4 +804,96 @@ fn toolkits_and_warm_workers_through_the_abi() {
 unsafe extern "C" {
     #[link_name = "kill"]
     fn libc_kill(pid: i32, sig: i32) -> i32;
+}
+
+#[test]
+fn write_grants_through_the_abi() {
+    if cfg!(target_os = "linux") && std::env::var_os("SUGARBUN_CGROUP").is_none() {
+        panic!(
+            "SUGARBUN_CGROUP is not set. Run the tests with: scripts/setup-cgroup.sh -- cargo test"
+        );
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("out");
+    std::fs::create_dir(&out).unwrap();
+    let tool = dir.path().join("tool.ts");
+    std::fs::write(
+        &tool,
+        "export default (a: { path: string, size: number }) => { try { sugarbun.writeText(a.path, 'x'.repeat(a.size)); return 'ok'; } catch (e) { return e.name; } }",
+    )
+    .unwrap();
+    let path = CString::new(tool.to_str().unwrap()).unwrap();
+    let grant = CString::new(out.to_str().unwrap()).unwrap();
+    let grants = [grant.as_ptr()];
+    let worker = CString::new(cli().to_str().unwrap()).unwrap();
+    let limits = sugarbun_limits {
+        version: SUGARBUN_ABI_VERSION,
+        memory_mb: 0,
+        cpus: 0,
+        timeout_ms: 5000,
+        worker_path: worker.as_ptr(),
+        max_stdout_bytes: 0,
+        max_stderr_bytes: 0,
+        max_body_mb: 2,
+        max_write_mb: 1,
+    };
+    let run = |cfg: &sugarbun_config, file: &str, size: usize| {
+        let args = serde_json::json!({"path": out.join(file), "size": size}).to_string();
+        let args = CString::new(args).unwrap();
+        let (mut json, mut err) = (ptr::null_mut(), ptr::null_mut());
+        let rc = unsafe {
+            sugarbun_run(
+                path.as_ptr(),
+                cfg,
+                &limits,
+                args.as_ptr(),
+                &mut json,
+                &mut err,
+            )
+        };
+        assert_eq!(
+            rc,
+            SUGARBUN_OK,
+            "{}",
+            if err.is_null() {
+                String::new()
+            } else {
+                take(err)
+            }
+        );
+        take(json)
+    };
+    let granted = sugarbun_config {
+        write_prefixes: grants.as_ptr(),
+        write_prefix_count: 1,
+        ..empty_config()
+    };
+    assert_eq!(run(&granted, "a.txt", 3), r#""ok""#);
+    assert_eq!(std::fs::read_to_string(out.join("a.txt")).unwrap(), "xxx");
+    assert_eq!(run(&empty_config(), "b.txt", 3), r#""PermissionDenied""#);
+    assert_eq!(
+        run(&granted, "big.txt", 1024 * 1024 + 1),
+        r#""QuotaExceededError""#
+    );
+    assert!(!out.join("b.txt").exists() && !out.join("big.txt").exists());
+    let broad = CString::new("/tmp").unwrap();
+    let broad = [broad.as_ptr()];
+    let cfg = sugarbun_config {
+        write_prefixes: broad.as_ptr(),
+        write_prefix_count: 1,
+        ..empty_config()
+    };
+    let (mut json, mut err) = (ptr::null_mut(), ptr::null_mut());
+    let rc = unsafe {
+        sugarbun_run(
+            path.as_ptr(),
+            &cfg,
+            &limits,
+            ptr::null(),
+            &mut json,
+            &mut err,
+        )
+    };
+    assert_eq!(rc, SUGARBUN_ERR_USAGE);
+    assert!(take(err).contains("too broad"));
 }

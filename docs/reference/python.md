@@ -20,7 +20,7 @@ Inspection.ok is false when error diagnostics exist; inspection does not always 
 ## run
 
 ```python
-def run(path: PathLike, *, allow_net: Optional[Iterable[str]]=None, allow_env: Optional[Iterable[str]]=None, allow_read: Optional[Iterable[str]]=None, allow_private_net: bool=False, ca_certs: Optional[Iterable[PathLike]]=None, args: Any=None, timeout_s: float=30, memory_mb: int=128, cpu: int=1, cli: Optional[PathLike]=None, max_stdout_bytes: int=DEFAULT_MAX_STDOUT, max_stderr_bytes: int=DEFAULT_MAX_STDERR, max_body_mb: int=1, export: Optional[str]=None, modules: Optional[dict]=None, allow_private_hosts: Optional[Iterable[str]]=None) -> RunResult
+def run(path: PathLike, *, allow_net: Optional[Iterable[str]]=None, allow_env: Optional[Iterable[str]]=None, allow_read: Optional[Iterable[str]]=None, allow_write: Optional[Iterable[PathLike]]=None, allow_private_net: bool=False, ca_certs: Optional[Iterable[PathLike]]=None, args: Any=None, timeout_s: float=30, memory_mb: int=128, cpu: int=1, cli: Optional[PathLike]=None, max_stdout_bytes: int=DEFAULT_MAX_STDOUT, max_stderr_bytes: int=DEFAULT_MAX_STDERR, max_body_mb: int=1, max_write_mb: int=16, export: Optional[str]=None, modules: Optional[dict]=None, allow_private_hosts: Optional[Iterable[str]]=None) -> RunResult
 ```
 
 Run a source file or a ``.sugar`` file in the sandbox and return its JSON result.
@@ -34,14 +34,16 @@ nothing in the toolkit adds to them. ``modules`` maps virtual module
 names to source for a source toolkit. ``ca_certs`` are PEM
 files added to the built-in Mozilla roots for ``fetch``. ``max_body_mb``
 caps each ``fetch`` request and response body (1 to 1024 MiB).
-``allow_private_hosts`` names the granted hosts that may resolve to
+``allow_write`` names directories or single files the tool may change
+through ``sugarbun.writeText`` and friends; ``max_write_mb`` caps the total
+written per run. ``allow_private_hosts`` names the granted hosts that may resolve to
 private addresses; every other granted host stays public-only. Raises a
 :class:`SugarbunError` subclass on failure. Ctrl-C kills the run.
 
 ## run_async
 
 ```python
-async def run_async(path: PathLike, *, allow_net: Optional[Iterable[str]]=None, allow_env: Optional[Iterable[str]]=None, allow_read: Optional[Iterable[str]]=None, allow_private_net: bool=False, ca_certs: Optional[Iterable[PathLike]]=None, args: Any=None, timeout_s: float=30, memory_mb: int=128, cpu: int=1, cli: Optional[PathLike]=None, max_stdout_bytes: int=DEFAULT_MAX_STDOUT, max_stderr_bytes: int=DEFAULT_MAX_STDERR, max_body_mb: int=1, export: Optional[str]=None, modules: Optional[dict]=None, allow_private_hosts: Optional[Iterable[str]]=None) -> RunResult
+async def run_async(path: PathLike, *, allow_net: Optional[Iterable[str]]=None, allow_env: Optional[Iterable[str]]=None, allow_read: Optional[Iterable[str]]=None, allow_write: Optional[Iterable[PathLike]]=None, allow_private_net: bool=False, ca_certs: Optional[Iterable[PathLike]]=None, args: Any=None, timeout_s: float=30, memory_mb: int=128, cpu: int=1, cli: Optional[PathLike]=None, max_stdout_bytes: int=DEFAULT_MAX_STDOUT, max_stderr_bytes: int=DEFAULT_MAX_STDERR, max_body_mb: int=1, max_write_mb: int=16, export: Optional[str]=None, modules: Optional[dict]=None, allow_private_hosts: Optional[Iterable[str]]=None) -> RunResult
 ```
 
 Async :func:`run`. Cancelling the task kills the worker's process group.
@@ -209,13 +211,13 @@ thread, including during a call.
 ### Worker.spawn
 
 ```python
-def spawn(cls, *, memory_mb: int=128, cpu: int=1, max_stdout_bytes: int=DEFAULT_MAX_STDOUT, max_stderr_bytes: int=DEFAULT_MAX_STDERR, max_body_mb: int=1, stateful: bool=False, cli: Optional[PathLike]=None) -> 'Worker'
+def spawn(cls, *, memory_mb: int=128, cpu: int=1, max_stdout_bytes: int=DEFAULT_MAX_STDOUT, max_stderr_bytes: int=DEFAULT_MAX_STDERR, max_body_mb: int=1, stateful: bool=False, cli: Optional[PathLike]=None, max_write_mb: int=16) -> 'Worker'
 ```
 
 ### Worker.load
 
 ```python
-def load(self, bundle: Union[PathLike, Artifact, bytes], *, allow_net: Optional[Iterable[str]]=None, allow_env: Optional[Iterable[str]]=None, allow_read: Optional[Iterable[PathLike]]=None, allow_private_net: Optional[bool]=None, ca_certs: Optional[Iterable[PathLike]]=None, allow_private_hosts: Optional[Iterable[str]]=None, modules: Optional[dict]=None, toolkit: bool=True) -> str
+def load(self, bundle: Union[PathLike, Artifact, bytes], *, allow_net: Optional[Iterable[str]]=None, allow_env: Optional[Iterable[str]]=None, allow_read: Optional[Iterable[PathLike]]=None, allow_write: Optional[Iterable[PathLike]]=None, allow_private_net: Optional[bool]=None, ca_certs: Optional[Iterable[PathLike]]=None, allow_private_hosts: Optional[Iterable[str]]=None, modules: Optional[dict]=None, toolkit: bool=True) -> str
 ```
 
 Bind to a toolkit: a path (source or toolkit ``.sugar``), an
@@ -228,7 +230,7 @@ hash. Loading the bound bundle again replaces the grants.
 ### Worker.load_source
 
 ```python
-def load_source(self, source: str, *, name: str='toolkit.ts', allow_net: Optional[Iterable[str]]=None, allow_env: Optional[Iterable[str]]=None, allow_read: Optional[Iterable[PathLike]]=None, allow_private_net: Optional[bool]=None, ca_certs: Optional[Iterable[PathLike]]=None, allow_private_hosts: Optional[Iterable[str]]=None, modules: Optional[dict]=None, toolkit: bool=True) -> str
+def load_source(self, source: str, *, name: str='toolkit.ts', allow_net: Optional[Iterable[str]]=None, allow_env: Optional[Iterable[str]]=None, allow_read: Optional[Iterable[PathLike]]=None, allow_write: Optional[Iterable[PathLike]]=None, allow_private_net: Optional[bool]=None, ca_certs: Optional[Iterable[PathLike]]=None, allow_private_hosts: Optional[Iterable[str]]=None, modules: Optional[dict]=None, toolkit: bool=True) -> str
 ```
 
 Bundle source text (no ``node_modules``) and bind to it: a toolkit,
@@ -237,16 +239,24 @@ or with ``toolkit=False`` a default-export module.
 ### Worker.call
 
 ```python
-def call(self, export: Optional[str], args: Optional[dict]=None, *, allow_net: Optional[Iterable[str]]=None, allow_env: Optional[Iterable[str]]=None, allow_read: Optional[Iterable[PathLike]]=None, allow_private_net: Optional[bool]=None, ca_certs: Optional[Iterable[PathLike]]=None, allow_private_hosts: Optional[Iterable[str]]=None, timeout_s: float=30, host_call: Optional[Callable[[str, Any], Any]]=None) -> CallResult
+def call(self, export: Optional[str], args: Optional[dict]=None, *, allow_net: Optional[Iterable[str]]=None, allow_env: Optional[Iterable[str]]=None, allow_read: Optional[Iterable[PathLike]]=None, allow_write: Optional[Iterable[PathLike]]=None, allow_private_net: Optional[bool]=None, ca_certs: Optional[Iterable[PathLike]]=None, allow_private_hosts: Optional[Iterable[str]]=None, timeout_s: float=30, host_call: Optional[Callable[..., Any]]=None, host_stream: Optional[Callable[[str, Any, HostStream], Any]]=None) -> CallResult
 ```
 
 Call one export with named ``args``, or with ``export=None`` the
 default export of a bundle loaded with ``toolkit=False``, which gets
 ``args`` as its one argument. ``host_call(name, payload)`` answers the
 guest's host calls on a bounded background scheduler (eight jobs across
-all workers, no queue). Timeout discards late replies but cannot stop
-arbitrary synchronous host code or undo effects. Callbacks must be
-thread-safe; authorize every operation and make retries idempotent.
+all workers, no queue). A guest call that attaches bytes calls
+``host_call(name, payload, data)`` instead, so give the handler a third
+parameter to accept them; return :class:`HostAnswer` to answer with
+bytes. ``host_stream(name, payload, stream)`` serves the guest's
+``sugarbun.hostStream`` on this worker's own :data:`STREAM_SLOTS` slots
+(at most two streams per call), held until the handler returns, so a
+guest's open streams cannot starve host calls or other workers'
+streams; see :class:`HostStream`.
+Timeout discards late replies but cannot stop arbitrary synchronous
+host code or undo effects. Callbacks must be thread-safe; authorize
+every operation and make retries idempotent.
 
 ### Worker.kill
 
@@ -279,26 +289,30 @@ worker.
 ### AsyncWorker.spawn
 
 ```python
-async def spawn(cls, *, memory_mb: int=128, cpu: int=1, max_stdout_bytes: int=DEFAULT_MAX_STDOUT, max_stderr_bytes: int=DEFAULT_MAX_STDERR, max_body_mb: int=1, stateful: bool=False, cli: Optional[PathLike]=None) -> 'AsyncWorker'
+async def spawn(cls, *, memory_mb: int=128, cpu: int=1, max_stdout_bytes: int=DEFAULT_MAX_STDOUT, max_stderr_bytes: int=DEFAULT_MAX_STDERR, max_body_mb: int=1, stateful: bool=False, cli: Optional[PathLike]=None, max_write_mb: int=16) -> 'AsyncWorker'
 ```
 
 ### AsyncWorker.load
 
 ```python
-async def load(self, bundle: Union[PathLike, Artifact, bytes], *, allow_net: Optional[Iterable[str]]=None, allow_env: Optional[Iterable[str]]=None, allow_read: Optional[Iterable[PathLike]]=None, allow_private_net: Optional[bool]=None, ca_certs: Optional[Iterable[PathLike]]=None, allow_private_hosts: Optional[Iterable[str]]=None, modules: Optional[dict]=None, toolkit: bool=True) -> str
+async def load(self, bundle: Union[PathLike, Artifact, bytes], *, allow_net: Optional[Iterable[str]]=None, allow_env: Optional[Iterable[str]]=None, allow_read: Optional[Iterable[PathLike]]=None, allow_write: Optional[Iterable[PathLike]]=None, allow_private_net: Optional[bool]=None, ca_certs: Optional[Iterable[PathLike]]=None, allow_private_hosts: Optional[Iterable[str]]=None, modules: Optional[dict]=None, toolkit: bool=True) -> str
 ```
 
 ### AsyncWorker.load_source
 
 ```python
-async def load_source(self, source: str, *, name: str='toolkit.ts', allow_net: Optional[Iterable[str]]=None, allow_env: Optional[Iterable[str]]=None, allow_read: Optional[Iterable[PathLike]]=None, allow_private_net: Optional[bool]=None, ca_certs: Optional[Iterable[PathLike]]=None, allow_private_hosts: Optional[Iterable[str]]=None, modules: Optional[dict]=None, toolkit: bool=True) -> str
+async def load_source(self, source: str, *, name: str='toolkit.ts', allow_net: Optional[Iterable[str]]=None, allow_env: Optional[Iterable[str]]=None, allow_read: Optional[Iterable[PathLike]]=None, allow_write: Optional[Iterable[PathLike]]=None, allow_private_net: Optional[bool]=None, ca_certs: Optional[Iterable[PathLike]]=None, allow_private_hosts: Optional[Iterable[str]]=None, modules: Optional[dict]=None, toolkit: bool=True) -> str
 ```
 
 ### AsyncWorker.call
 
 ```python
-async def call(self, export: Optional[str], args: Optional[dict]=None, *, allow_net: Optional[Iterable[str]]=None, allow_env: Optional[Iterable[str]]=None, allow_read: Optional[Iterable[PathLike]]=None, allow_private_net: Optional[bool]=None, ca_certs: Optional[Iterable[PathLike]]=None, allow_private_hosts: Optional[Iterable[str]]=None, timeout_s: float=30, host_call=None) -> CallResult
+async def call(self, export: Optional[str], args: Optional[dict]=None, *, allow_net: Optional[Iterable[str]]=None, allow_env: Optional[Iterable[str]]=None, allow_read: Optional[Iterable[PathLike]]=None, allow_write: Optional[Iterable[PathLike]]=None, allow_private_net: Optional[bool]=None, ca_certs: Optional[Iterable[PathLike]]=None, allow_private_hosts: Optional[Iterable[str]]=None, timeout_s: float=30, host_call=None, host_stream=None) -> CallResult
 ```
+
+As :meth:`Worker.call`. ``host_call`` may be async; a
+``host_stream`` handler is synchronous and runs on a scheduler thread,
+so it does not block the event loop.
 
 ### AsyncWorker.kill
 
@@ -338,6 +352,84 @@ wall_ms: float
 
 From sending the call to its result, timed by the supervisor.
 
+## HostAnswer
+
+```python
+class HostAnswer
+```
+
+A host-call answer that carries bytes as well as JSON.
+
+Return it from a ``host_call`` handler to answer the guest's
+``sugarbun.hostCallBytes`` with ``{value, bytes}``. A plain
+``sugarbun.hostCall`` rejects an answer that carries bytes. JSON and bytes
+together must fit ``max_body_mb``.
+
+```python
+value: Any = None
+```
+
+```python
+data: bytes = b''
+```
+
+## HostStream
+
+```python
+class HostStream
+```
+
+The host's end of one ``sugarbun.hostStream(name, payload)``.
+
+Iterate it (or call :meth:`read`) for the chunks the guest writes, as
+``bytes`` of at most 64 KiB; iteration ends when the guest closes its
+writable side. :meth:`write` sends bytes to the guest's readable side and
+blocks while the guest has not read enough of what was already sent.
+Both raise :class:`StreamError` when the guest aborts the stream or the
+call ends. The ``host_stream`` handler's return value (JSON) settles the
+guest's ``result``; an exception rejects it.
+
+Reads and writes are flow-controlled: at most four chunks wait in each
+direction, so a slow handler slows the guest rather than growing memory.
+
+### HostStream.__init__
+
+```python
+def __init__(self, id_: int, name: str, payload: Any, send: Callable[[bytes], None], active: threading.Event)
+```
+
+### HostStream.cancelled
+
+```python
+def cancelled(self) -> bool
+```
+
+True once the guest call has ended.
+
+### HostStream.read
+
+```python
+def read(self, timeout: Optional[float]=None) -> Optional[bytes]
+```
+
+The next chunk, or ``None`` once the guest closed its side.
+
+### HostStream.write
+
+```python
+def write(self, data: Union[bytes, bytearray, memoryview]) -> None
+```
+
+Send bytes to the guest, in chunks of at most 64 KiB.
+
+## StreamError
+
+```python
+class StreamError(Exception)
+```
+
+The guest aborted a host stream, or the call ended.
+
 ## Context
 
 ```python
@@ -351,7 +443,7 @@ between calls. ``fetch`` works through the parent proxy as in ``run``.
 ### Context.__init__
 
 ```python
-def __init__(self, *, allow_net: Optional[Iterable[str]]=None, allow_env: Optional[Iterable[str]]=None, allow_read: Optional[Iterable[str]]=None, allow_private_net: bool=False, ca_certs: Optional[Iterable[PathLike]]=None, timeout_s: float=30, memory_mb: int=128, cpu: int=1, cli: Optional[PathLike]=None, max_stdout_bytes: int=DEFAULT_MAX_STDOUT, max_stderr_bytes: int=DEFAULT_MAX_STDERR, max_body_mb: int=1, allow_private_hosts: Optional[Iterable[str]]=None)
+def __init__(self, *, allow_net: Optional[Iterable[str]]=None, allow_env: Optional[Iterable[str]]=None, allow_read: Optional[Iterable[str]]=None, allow_write: Optional[Iterable[PathLike]]=None, allow_private_net: bool=False, ca_certs: Optional[Iterable[PathLike]]=None, timeout_s: float=30, memory_mb: int=128, cpu: int=1, cli: Optional[PathLike]=None, max_stdout_bytes: int=DEFAULT_MAX_STDOUT, max_stderr_bytes: int=DEFAULT_MAX_STDERR, max_body_mb: int=1, max_write_mb: int=16, allow_private_hosts: Optional[Iterable[str]]=None)
 ```
 
 ### Context.eval

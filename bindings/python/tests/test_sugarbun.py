@@ -47,6 +47,55 @@ def test_grants_are_passed(tool, tmp_path, monkeypatch):
     assert r.value == ["tok", None, "hi"]
 
 
+def test_write_grants_are_passed(tool, tmp_path):
+    out = tmp_path / "out"
+    out.mkdir()
+    p = tool("w.ts", """
+        export default (a: { dir: string }) => {
+          sugarbun.mkdir(a.dir + "/sub", { recursive: true });
+          sugarbun.writeText(a.dir + "/sub/a.txt", "one\\n");
+          sugarbun.appendText(a.dir + "/sub/a.txt", "three\\n");
+          const n = sugarbun.insertLines(a.dir + "/sub/a.txt", 2, "two");
+          sugarbun.rename(a.dir + "/sub/a.txt", a.dir + "/b.txt");
+          sugarbun.remove(a.dir + "/sub");
+          return n;
+        }
+    """)
+    r = sugarbun.run(p, args={"dir": str(out)}, allow_write=[out], allow_read=[out])
+    assert r.value == {"lines": 3}
+    assert (out / "b.txt").read_text() == "one\ntwo\nthree\n"
+    assert not (out / "sub").exists()
+    denied = tool("d.ts", """
+        export default (a: { dir: string }) => {
+          try { sugarbun.writeText(a.dir + "/x", "x"); return "written"; } catch (e) { return e.name; }
+        }
+    """)
+    assert sugarbun.run(denied, args={"dir": str(out)}).value == "PermissionDenied"
+    big = tool("big.ts", """
+        export default (a: { dir: string }) => {
+          try { sugarbun.writeText(a.dir + "/big", "x".repeat(1024 * 1024 + 1)); return "written"; }
+          catch (e) { return e.name; }
+        }
+    """)
+    r = sugarbun.run(big, args={"dir": str(out)}, allow_write=[out], max_write_mb=1, max_body_mb=2)
+    assert r.value == "QuotaExceededError"
+
+
+def test_worker_write_grants_are_per_call(tool, tmp_path):
+    out = tmp_path / "out"
+    out.mkdir()
+    with sugarbun.Worker.spawn() as w:
+        w.load_source(
+            "export function put(path: string) { sugarbun.writeText(path, 'x', { mode: 'overwrite' }); return 'ok'; }",
+            allow_write=[out],
+        )
+        assert w.call("put", {"path": str(out / "a")}).value == "ok"
+        with pytest.raises(sugarbun.GuestError) as e:
+            w.call("put", {"path": str(out / "a")}, allow_write=[])
+        assert "PermissionDenied" in str(e.value) + e.value.stderr
+    assert (out / "a").read_text() == "x"
+
+
 def test_guest_error(tool):
     p = tool("t.js", "export default () => { throw new TypeError('nope'); }")
     with pytest.raises(sugarbun.GuestError) as e:

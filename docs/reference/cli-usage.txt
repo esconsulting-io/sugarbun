@@ -19,6 +19,7 @@ Grants (default deny; values are exact; flags may go before or after the file):
   --allow-net=HOST[,HOST...]     hostnames fetch may reach (https only)
   --allow-env=NAME[,NAME...]     names sugarbun.env.get may read
   --allow-read=PATH[,PATH...]    path prefixes sugarbun.readText/readBytes may read
+  --allow-write=PATH[,PATH...]   directories or files sugarbun.writeText/writeBytes/mkdir may change
   --allow-private-net            lab only: let fetch reach loopback/private/metadata addresses
   --allow-private-host=NAME[,NAME...]
                                  only these granted names may resolve to such addresses
@@ -31,6 +32,7 @@ Limits:
   --max-stdout-bytes=N   a result larger than this fails the run (exit 4); default 1048576
   --max-stderr-bytes=N   keep at most this much of the tool's stderr; default 1048576
   --max-body-mb=N        cap on each fetch request and response body, 1 to 1024; default 1
+  --max-write-mb=N       total MiB written through --allow-write per run (per call when warm), 1 to 1024; default 16
 
 Other:
   --args=JSON     the single argument passed to the default export (with --export:

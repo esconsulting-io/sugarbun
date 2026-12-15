@@ -29,6 +29,7 @@ use std::time::{Duration, Instant};
 use base64::Engine as _;
 
 use crate::engine::{Context, HostResult, Throw, Value};
+use crate::fs_write::WriteOp;
 use crate::protocol::{
     self, CallStatus, Init, MAX_IN_FLIGHT, Mode, ParentMsg, WORKER_FD, WorkerMsg,
 };
@@ -96,6 +97,8 @@ struct State {
     capture: Option<HeadTail>,
     /// The `pending` ids that are host calls rather than fetches.
     host_calls: HashSet<u32>,
+    /// The `host_calls` ids that are streams.
+    streams: HashSet<u32>,
     reads: Rc<mpsc::Receiver<(ParentMsg, Vec<u8>)>>,
 }
 
@@ -111,7 +114,7 @@ struct Job<'a> {
     capture: Option<usize>,
 }
 
-// The reader sends ReadResult exclusively to `reads`. Matches on `events`
+// The reader sends ReadResult and WriteResult exclusively to `reads`. Matches on `events`
 // retain that variant for exhaustiveness, but it cannot arrive there.
 struct Inbox {
     events: mpsc::Receiver<(ParentMsg, Vec<u8>)>,
@@ -155,7 +158,10 @@ fn worker(mut chan: UnixStream) -> Result<i32, String> {
         loop {
             match protocol::read_frame(&mut reader, usize::MAX) {
                 Ok(Some(msg)) => {
-                    let target = if matches!(msg.0, ParentMsg::ReadResult { .. }) {
+                    let target = if matches!(
+                        msg.0,
+                        ParentMsg::ReadResult { .. } | ParentMsg::WriteResult { .. }
+                    ) {
                         &read_tx
                     } else {
                         &tx
@@ -231,6 +237,7 @@ fn evaluate(
         max_body: job.max_body,
         capture: job.capture.map(|cap| HeadTail::new(cap.max(2))),
         host_calls: HashSet::new(),
+        streams: HashSet::new(),
         reads: rx.reads.clone(),
     }));
 
@@ -407,7 +414,10 @@ fn warm(
             | ParentMsg::Error { .. }
             | ParentMsg::Aborted { .. }
             | ParentMsg::HostResult { .. }
-            | ParentMsg::ReadResult { .. } => {}
+            | ParentMsg::StreamChunk { .. }
+            | ParentMsg::StreamCredit { .. }
+            | ParentMsg::ReadResult { .. }
+            | ParentMsg::WriteResult { .. } => {}
         }
     }
 }
@@ -436,6 +446,7 @@ fn warm_stateful(
         max_body: protocol::MAX_BODY,
         capture: None,
         host_calls: HashSet::new(),
+        streams: HashSet::new(),
         reads: rx.reads.clone(),
     }));
 
@@ -486,6 +497,7 @@ fn warm_stateful(
                     s.pending.clear();
                     s.aborted.clear();
                     s.host_calls.clear();
+                    s.streams.clear();
                     s.timers.clear();
                     s.live_timers.clear();
                 }
@@ -544,7 +556,10 @@ fn warm_stateful(
             | ParentMsg::Error { .. }
             | ParentMsg::Aborted { .. }
             | ParentMsg::HostResult { .. }
-            | ParentMsg::ReadResult { .. } => {}
+            | ParentMsg::StreamChunk { .. }
+            | ParentMsg::StreamCredit { .. }
+            | ParentMsg::ReadResult { .. }
+            | ParentMsg::WriteResult { .. } => {}
         }
     }
 }
@@ -687,19 +702,62 @@ fn pump(
                 release(state, id);
                 continue;
             }
-            (ParentMsg::HostResult { id, ok }, body) => {
+            (ParentMsg::HostResult { id, ok, bin }, mut body) => {
                 if !release(state, id) {
                     continue;
                 }
-                state.borrow_mut().host_calls.remove(&id);
+                {
+                    let mut s = state.borrow_mut();
+                    s.host_calls.remove(&id);
+                    s.streams.remove(&id);
+                }
+                if bin > body.len() {
+                    eprintln!("sugarbun worker: a host answer is shorter than its bytes");
+                    unsafe { libc::_exit(EXIT_INTERNAL) }
+                }
+                let bytes = body.split_off(body.len() - bin);
                 let text = String::from_utf8_lossy(&body).into_owned();
+                let bytes = if bin > 0 {
+                    match ctx.bytes(&bytes) {
+                        Ok(b) => b,
+                        Err(e) => {
+                            fail_from_js_error(state, e, source_url);
+                            continue;
+                        }
+                    }
+                } else {
+                    ctx.undefined()
+                };
                 api.get("settleHost").call(&[
                     ctx.number(id as f64),
                     ctx.boolean(ok),
                     ctx.string(&text),
+                    bytes,
                 ])
             }
-            (ParentMsg::Load { .. } | ParentMsg::Call { .. } | ParentMsg::ReadResult { .. }, _) => {
+            (ParentMsg::StreamChunk { id }, body) => {
+                if !state.borrow().host_calls.contains(&id) {
+                    continue;
+                }
+                match ctx.bytes(&body) {
+                    Ok(b) => api.get("streamChunk").call(&[ctx.number(id as f64), b]),
+                    Err(e) => Err(e),
+                }
+            }
+            (ParentMsg::StreamCredit { id, n }, _) => {
+                if !state.borrow().host_calls.contains(&id) {
+                    continue;
+                }
+                api.get("streamCredit")
+                    .call(&[ctx.number(id as f64), ctx.number(n as f64)])
+            }
+            (
+                ParentMsg::Load { .. }
+                | ParentMsg::Call { .. }
+                | ParentMsg::ReadResult { .. }
+                | ParentMsg::WriteResult { .. },
+                _,
+            ) => {
                 eprintln!("sugarbun worker: the parent sent a warm frame during a call");
                 unsafe { libc::_exit(EXIT_INTERNAL) }
             }
@@ -876,6 +934,105 @@ fn install_host(ctx: &Context, host: &Value<'_>, state: &Rc<RefCell<State>>) {
     let r = read.clone();
     ctx.set_function(host, "readBytes", move |ctx, args| {
         bytes_out(ctx, &r(args)?)
+    });
+
+    // Writes: the parent checks `--allow-write` and performs the I/O. Same
+    // synchronous wait under the parent-controlled call deadline as reads.
+    let st = state.clone();
+    let write = move |path: String, op: WriteOp, data: &[u8]| -> Result<Option<u64>, Throw> {
+        let (id, reads) = {
+            let mut s = st.borrow_mut();
+            let id = s.next_id.get();
+            s.next_id.set(id.wrapping_add(1));
+            protocol::write_frame(&mut s.chan, &WorkerMsg::Write { id, path, op }, data)
+                .map_err(|e| Throw::error(e.to_string()))?;
+            (id, s.reads.clone())
+        };
+        match reads.recv() {
+            Ok((
+                ParentMsg::WriteResult {
+                    id: got,
+                    error,
+                    lines,
+                },
+                _,
+            )) if got == id => match error {
+                Some((name, message)) => Err(Throw::named(
+                    match name.as_str() {
+                        "PermissionDenied" => "PermissionDenied",
+                        "NotFound" => "NotFound",
+                        "AlreadyExists" => "AlreadyExists",
+                        "TypeError" => "TypeError",
+                        "QuotaExceededError" => "QuotaExceededError",
+                        "RangeError" => "RangeError",
+                        _ => "Error",
+                    },
+                    message,
+                )),
+                None => Ok(lines),
+            },
+            _ => Err(Throw::error("parent write channel failed")),
+        }
+    };
+    let write = Rc::new(write);
+    let w = write.clone();
+    ctx.set_function(host, "writeFile", move |ctx, args| {
+        let path = str_arg(args, 0, "path")?;
+        let data = bytes_arg(args, 1, "data")?;
+        let op = match str_arg(args, 2, "mode")?.as_str() {
+            "create" => WriteOp::Create,
+            "overwrite" => WriteOp::Overwrite,
+            other => {
+                return Err(Throw::type_error(format!(
+                    "mode must be \"create\" or \"overwrite\", not {other:?}"
+                )));
+            }
+        };
+        w(path, op, &data)?;
+        Ok(ctx.undefined())
+    });
+    let w = write.clone();
+    ctx.set_function(host, "mkdir", move |ctx, args| {
+        let path = str_arg(args, 0, "path")?;
+        let recursive = arg(args, 1).is_some_and(|v| v.to_bool());
+        w(path, WriteOp::Mkdir { recursive }, &[])?;
+        Ok(ctx.undefined())
+    });
+    let w = write.clone();
+    ctx.set_function(host, "appendFile", move |ctx, args| {
+        let path = str_arg(args, 0, "path")?;
+        let data = bytes_arg(args, 1, "data")?;
+        w(path, WriteOp::Append, &data)?;
+        Ok(ctx.undefined())
+    });
+    let w = write.clone();
+    ctx.set_function(host, "insertLines", move |ctx, args| {
+        let path = str_arg(args, 0, "path")?;
+        let line = arg(args, 1).map(|v| v.to_number()).unwrap_or(f64::NAN);
+        if !(line >= 1.0 && line.fract() == 0.0 && line <= 9_007_199_254_740_991.0) {
+            return Err(Throw::named(
+                "RangeError",
+                "line must be a whole number of at least 1",
+            ));
+        }
+        let text = str_arg(args, 2, "text")?;
+        let lines = w(path, WriteOp::Insert { line: line as u64 }, text.as_bytes())?;
+        Ok(ctx.number(lines.unwrap_or(0) as f64))
+    });
+    let w = write.clone();
+    ctx.set_function(host, "remove", move |ctx, args| {
+        let path = str_arg(args, 0, "path")?;
+        let recursive = arg(args, 1).is_some_and(|v| v.to_bool());
+        w(path, WriteOp::Remove { recursive }, &[])?;
+        Ok(ctx.undefined())
+    });
+    let w = write.clone();
+    ctx.set_function(host, "rename", move |ctx, args| {
+        let from = str_arg(args, 0, "from")?;
+        let to = str_arg(args, 1, "to")?;
+        let overwrite = arg(args, 2).is_some_and(|v| v.to_bool());
+        w(from, WriteOp::Rename { to, overwrite }, &[])?;
+        Ok(ctx.undefined())
     });
 
     ctx.set_function(host, "randomBytes", |ctx, args| {
@@ -1123,10 +1280,15 @@ fn install_host(ctx: &Context, host: &Value<'_>, state: &Rc<RefCell<State>>) {
         Ok(ctx.number(id as f64))
     });
 
-    let st = state.clone();
-    ctx.set_function(host, "hostSend", move |ctx, args| {
+    // hostSend(name, json, bytes?) and streamOpen(name, json) open a host
+    // request; both share the host-call admission budget.
+    fn open_host(st: &Rc<RefCell<State>>, args: &[Value<'_>], stream: bool) -> Result<u32, Throw> {
         let name = str_arg(args, 0, "name")?;
         let payload = str_arg(args, 1, "payload")?;
+        let bytes = match arg(args, 2) {
+            Some(v) if !stream && !v.is_undefined() && !v.is_null() => bytes_arg(args, 2, "bytes")?,
+            _ => Vec::new(),
+        };
         if name.is_empty() || name.len() > protocol::MAX_HOST_CALL_NAME {
             return Err(Throw::type_error(format!(
                 "a host call name must be 1 to {} bytes",
@@ -1134,30 +1296,112 @@ fn install_host(ctx: &Context, host: &Value<'_>, state: &Rc<RefCell<State>>) {
             )));
         }
         let mut s = st.borrow_mut();
-        if payload.len() > s.max_body {
+        let size = payload.len() + bytes.len();
+        if size > s.max_body {
             return Err(Throw::type_error(format!(
-                "the host call payload is {} bytes; the cap is {} (--max-body-mb)",
-                payload.len(),
+                "the host call payload is {size} bytes; the cap is {} (--max-body-mb)",
                 s.max_body
             )));
         }
         if s.host_calls.len() >= protocol::MAX_HOST_CALLS_IN_FLIGHT {
             return Err(Throw::type_error(format!(
-                "at most {} host calls may be in flight",
+                "at most {} host calls and streams may be in flight",
                 protocol::MAX_HOST_CALLS_IN_FLIGHT
+            )));
+        }
+        if stream && s.streams.len() >= protocol::MAX_STREAMS_IN_FLIGHT {
+            return Err(Throw::type_error(format!(
+                "at most {} host streams may be open in one call",
+                protocol::MAX_STREAMS_IN_FLIGHT
             )));
         }
         let id = s.next_id.get();
         s.next_id.set(id.wrapping_add(1).max(1));
-        protocol::write_frame(
-            &mut s.chan,
-            &WorkerMsg::HostCall { id, name },
-            payload.as_bytes(),
-        )
-        .map_err(|e| Throw::type_error(format!("the channel to the host failed: {e}")))?;
+        let sent = if stream {
+            protocol::write_frame(
+                &mut s.chan,
+                &WorkerMsg::StreamOpen { id, name },
+                payload.as_bytes(),
+            )
+        } else {
+            let mut body = payload.into_bytes();
+            let bin = bytes.len();
+            body.extend_from_slice(&bytes);
+            protocol::write_frame(&mut s.chan, &WorkerMsg::HostCall { id, name, bin }, &body)
+        };
+        sent.map_err(|e| Throw::type_error(format!("the channel to the host failed: {e}")))?;
         s.pending.insert(id);
         s.host_calls.insert(id);
-        Ok(ctx.number(id as f64))
+        if stream {
+            s.streams.insert(id);
+        }
+        Ok(id)
+    }
+
+    let st = state.clone();
+    ctx.set_function(host, "hostSend", move |ctx, args| {
+        Ok(ctx.number(open_host(&st, args, false)? as f64))
+    });
+
+    let st = state.clone();
+    ctx.set_function(host, "streamOpen", move |ctx, args| {
+        Ok(ctx.number(open_host(&st, args, true)? as f64))
+    });
+
+    // Frames on an open stream. The prelude keeps the credit count; the
+    // parent enforces it too.
+    fn stream_id(st: &Rc<RefCell<State>>, args: &[Value<'_>]) -> Result<u32, Throw> {
+        let id = arg(args, 0).map(|v| v.to_number()).unwrap_or(f64::NAN);
+        if !(id >= 1.0 && id <= u32::MAX as f64) || id.fract() != 0.0 {
+            return Err(Throw::type_error("bad stream id"));
+        }
+        let id = id as u32;
+        if !st.borrow().host_calls.contains(&id) {
+            return Err(Throw::type_error("the stream has already finished"));
+        }
+        Ok(id)
+    }
+    fn stream_send(st: &Rc<RefCell<State>>, msg: &WorkerMsg, body: &[u8]) -> Result<(), Throw> {
+        protocol::write_frame(&mut st.borrow_mut().chan, msg, body)
+            .map_err(|e| Throw::type_error(format!("the channel to the host failed: {e}")))
+    }
+
+    let st = state.clone();
+    ctx.set_function(host, "streamChunk", move |ctx, args| {
+        let id = stream_id(&st, args)?;
+        let data = bytes_arg(args, 1, "chunk")?;
+        if data.len() > protocol::STREAM_CHUNK {
+            return Err(Throw::type_error("a stream chunk is over the chunk size"));
+        }
+        stream_send(&st, &WorkerMsg::StreamChunk { id }, &data)?;
+        Ok(ctx.undefined())
+    });
+
+    let st = state.clone();
+    ctx.set_function(host, "streamEnd", move |ctx, args| {
+        let id = stream_id(&st, args)?;
+        stream_send(&st, &WorkerMsg::StreamEnd { id }, &[])?;
+        Ok(ctx.undefined())
+    });
+
+    let st = state.clone();
+    ctx.set_function(host, "streamAbort", move |ctx, args| {
+        // Aborting a stream that already finished is not an error.
+        if let Ok(id) = stream_id(&st, args) {
+            stream_send(&st, &WorkerMsg::StreamAbort { id }, &[])?;
+        }
+        Ok(ctx.undefined())
+    });
+
+    let st = state.clone();
+    ctx.set_function(host, "streamCredit", move |ctx, args| {
+        if let Ok(id) = stream_id(&st, args) {
+            let n = arg(args, 1).map(|v| v.to_number()).unwrap_or(0.0);
+            if n >= 1.0 && n <= protocol::STREAM_WINDOW as f64 {
+                stream_send(&st, &WorkerMsg::StreamCredit { id, n: n as u32 }, &[])?;
+            }
+        }
+        Ok(ctx.undefined())
     });
 
     ctx.set_function(host, "loadStreams", |ctx, _| {
