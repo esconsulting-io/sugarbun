@@ -26,7 +26,7 @@ use std::io::Read;
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -134,19 +134,59 @@ enum Event {
     Closed,
     Host {
         id: u32,
-        result: std::result::Result<serde_json::Value, String>,
+        result: HostAnswer,
     },
 }
 
-/// The embedder's side of `sugarbun.hostCall(name, payload)` in the guest.
+/// A host's answer: JSON plus an optional binary attachment, or an error
+/// message.
+type HostAnswer = std::result::Result<(serde_json::Value, Vec<u8>), String>;
+
+/// The embedder's side of `sugarbun.hostCall` and `sugarbun.hostStream` in
+/// the guest.
 ///
-/// `call` is a borrowed, synchronous dispatch hook on the supervisor thread.
-/// It MUST return promptly: the supervisor cannot enforce a deadline while
-/// arbitrary borrowed code blocks it. Use [`HostExecutor`] for blocking owned
-/// work, or enqueue work yourself and return. A reply sent after the call ends
-/// is discarded. Timeout never rolls back external host side effects.
+/// Each method is a borrowed, synchronous dispatch hook on the supervisor
+/// thread. It MUST return promptly: the supervisor cannot enforce a deadline
+/// while arbitrary borrowed code blocks it. Use [`HostExecutor`] for blocking
+/// owned work, or enqueue work yourself and return. A reply sent after the
+/// call ends is discarded. Timeout never rolls back external host side
+/// effects.
 pub trait HostHandler {
+    /// `sugarbun.hostCall(name, payload)` with no binary attachment.
     fn call(&mut self, name: &str, payload: serde_json::Value, reply: HostReply);
+
+    /// `sugarbun.hostCall(name, payload, bytes)`: a JSON payload plus a
+    /// binary attachment. Answer with [`HostReply::send`] or
+    /// [`HostReply::send_bytes`]. The default refuses.
+    fn call_bytes(
+        &mut self,
+        name: &str,
+        payload: serde_json::Value,
+        bytes: Vec<u8>,
+        reply: HostReply,
+    ) {
+        let _ = (name, payload, bytes);
+        reply.send(Err("this host does not accept bytes in host calls".into()));
+    }
+
+    /// `sugarbun.hostStream(name, payload)`. `stream` is `Send + Sync`: move
+    /// it to a thread that reads with [`HostStream::recv`], writes with
+    /// [`HostStream::send`] and answers with [`HostStream::finish`]. The
+    /// default refuses.
+    ///
+    /// Do not call `recv` or `send` inside this method: it runs on the
+    /// supervisor thread, which is the thread that delivers the guest's
+    /// chunks and credit, so either call would wait until the deadline.
+    /// [`HostExecutor::with_streams`] moves the stream to a thread for you.
+    /// The guest decides how long a stream stays open (up to the call's
+    /// deadline). Each warm worker has [`protocol::MAX_STREAMS_IN_FLIGHT`]
+    /// stream slots, and a `HostStream` holds one until it is dropped, so
+    /// drop it when your work is done: while a worker's slots are held, its
+    /// further streams are refused.
+    fn stream(&mut self, name: &str, payload: serde_json::Value, stream: HostStream) {
+        let _ = (name, payload);
+        stream.finish(Err("this host does not accept streams".into()));
+    }
 }
 
 impl<F: FnMut(&str, serde_json::Value, HostReply)> HostHandler for F {
@@ -157,15 +197,31 @@ impl<F: FnMut(&str, serde_json::Value, HostReply)> HostHandler for F {
 
 /// An owned scheduler for blocking host operations. Jobs hold their own data
 /// and callback (`Send + Sync + 'static`); no borrowed handler or C context is
-/// detached. Across all executors at most eight jobs run, with no waiting queue.
-/// Saturation rejects immediately. Jobs that ignore cancellation keep a slot
-/// until they actually return, even after the guest times out.
+/// detached. Across all executors at most eight host-call jobs run, with no
+/// waiting queue. Saturation rejects immediately. Jobs that ignore
+/// cancellation keep a slot until they actually return, even after the guest
+/// times out.
+///
+/// Stream jobs do not use those eight slots. The guest decides how long a
+/// stream stays open (up to the call's deadline), so a shared pool would let
+/// one guest's open streams refuse everyone else's. Instead each warm worker
+/// has [`protocol::MAX_STREAMS_IN_FLIGHT`] stream slots of its own, and a
+/// stream job holds its slot until its handler returns. A guest that leaves
+/// streams open delays only its own worker's streams, and stream threads
+/// stay bounded by the workers you run.
 #[derive(Clone)]
 pub struct HostExecutor {
     handler: Arc<OwnedHostOperation>,
+    bytes: Option<Arc<OwnedBytesOperation>>,
+    streams: Option<Arc<OwnedStreamOperation>>,
 }
 type OwnedHostOperation = dyn Fn(&str, serde_json::Value, HostReply) + Send + Sync;
-static HOST_JOBS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+type OwnedBytesOperation = dyn Fn(&str, serde_json::Value, Vec<u8>, HostReply) + Send + Sync;
+type OwnedStreamOperation = dyn Fn(&str, serde_json::Value, HostStream) + Send + Sync;
+/// Host-call jobs running across all executors.
+static HOST_JOBS: AtomicUsize = AtomicUsize::new(0);
+/// Host-call jobs that run at once.
+const HOST_JOB_SLOTS: usize = 8;
 struct HostPermit;
 impl Drop for HostPermit {
     fn drop(&mut self) {
@@ -178,7 +234,50 @@ impl HostExecutor {
     ) -> Self {
         Self {
             handler: Arc::new(handler),
+            bytes: None,
+            streams: None,
         }
+    }
+
+    /// Also answer host calls that carry bytes. Without this they are refused.
+    pub fn with_bytes(
+        mut self,
+        handler: impl Fn(&str, serde_json::Value, Vec<u8>, HostReply) + Send + Sync + 'static,
+    ) -> Self {
+        self.bytes = Some(Arc::new(handler));
+        self
+    }
+
+    /// Also serve host streams. Without this they are refused.
+    pub fn with_streams(
+        mut self,
+        handler: impl Fn(&str, serde_json::Value, HostStream) + Send + Sync + 'static,
+    ) -> Self {
+        self.streams = Some(Arc::new(handler));
+        self
+    }
+
+    /// Run `job` on its own thread under a host-call permit, or hand the
+    /// refusal to `refuse` when all eight are busy.
+    fn spawn(job: impl FnOnce() + Send + 'static, refuse: impl FnOnce(String)) {
+        if HOST_JOBS
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
+                (n < HOST_JOB_SLOTS).then_some(n + 1)
+            })
+            .is_err()
+        {
+            refuse("host callback capacity exhausted (eight active jobs)".into());
+            return;
+        }
+        let permit = HostPermit;
+        // If spawning fails the closure drops its reply (an error response)
+        // and its permit. Panic in user code likewise releases both.
+        let _ = thread::Builder::new()
+            .name("sugarbun-host".into())
+            .spawn(move || {
+                let _permit = permit;
+                job();
+            });
     }
 }
 impl HostHandler for HostExecutor {
@@ -186,28 +285,81 @@ impl HostHandler for HostExecutor {
         if reply.is_cancelled() {
             return;
         }
-        if HOST_JOBS
-            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
-                (n < 8).then_some(n + 1)
-            })
-            .is_err()
-        {
-            reply.send(Err(
-                "host callback capacity exhausted (eight active jobs)".into()
-            ));
-            return;
-        }
-        let permit = HostPermit;
         let handler = self.handler.clone();
         let name = name.to_owned();
-        // If spawning fails the closure drops its reply (an error response)
-        // and its permit. Panic in user code likewise releases both.
-        let _ = thread::Builder::new()
-            .name("sugarbun-host".into())
-            .spawn(move || {
-                let _permit = permit;
-                if !reply.is_cancelled() {
+        let slot = Arc::new(Mutex::new(Some(reply)));
+        let job_slot = slot.clone();
+        Self::spawn(
+            move || {
+                let taken = job_slot.lock().unwrap().take();
+                if let Some(reply) = taken
+                    && !reply.is_cancelled()
+                {
                     handler(&name, payload, reply);
+                }
+            },
+            |e| {
+                if let Some(reply) = slot.lock().unwrap().take() {
+                    reply.send(Err(e));
+                }
+            },
+        );
+    }
+
+    fn call_bytes(
+        &mut self,
+        name: &str,
+        payload: serde_json::Value,
+        bytes: Vec<u8>,
+        reply: HostReply,
+    ) {
+        let Some(handler) = self.bytes.clone() else {
+            reply.send(Err("this host does not accept bytes in host calls".into()));
+            return;
+        };
+        if reply.is_cancelled() {
+            return;
+        }
+        let name = name.to_owned();
+        let slot = Arc::new(Mutex::new(Some(reply)));
+        let job_slot = slot.clone();
+        Self::spawn(
+            move || {
+                let taken = job_slot.lock().unwrap().take();
+                if let Some(reply) = taken
+                    && !reply.is_cancelled()
+                {
+                    handler(&name, payload, bytes, reply);
+                }
+            },
+            |e| {
+                if let Some(reply) = slot.lock().unwrap().take() {
+                    reply.send(Err(e));
+                }
+            },
+        );
+    }
+
+    fn stream(&mut self, name: &str, payload: serde_json::Value, stream: HostStream) {
+        let Some(handler) = self.streams.clone() else {
+            stream.finish(Err("this host does not accept streams".into()));
+            return;
+        };
+        if stream.is_cancelled() {
+            return;
+        }
+        let name = name.to_owned();
+        // The worker's stream slot, held until the handler returns even if
+        // it drops the stream earlier: this thread is what the slot bounds.
+        let slot = stream.slot.clone();
+        // If spawning fails the closure drops the stream (an error answer)
+        // and the slot. Panic in user code likewise releases both.
+        let _ = thread::Builder::new()
+            .name("sugarbun-host-stream".into())
+            .spawn(move || {
+                let _slot = slot;
+                if !stream.is_cancelled() {
+                    handler(&name, payload, stream);
                 }
             });
     }
@@ -272,7 +424,19 @@ impl HostReply {
 
     /// The value (any JSON) or an error message, which the guest's promise
     /// rejects with.
-    pub fn send(mut self, result: std::result::Result<serde_json::Value, String>) {
+    pub fn send(self, result: std::result::Result<serde_json::Value, String>) {
+        self.answer(result.map(|v| (v, Vec::new())));
+    }
+
+    /// The value plus a binary attachment, or an error message. Only
+    /// `sugarbun.hostCallBytes` receives the bytes; a plain `hostCall`
+    /// rejects an answer that carries any. JSON and bytes together must fit
+    /// the body cap.
+    pub fn send_bytes(self, result: std::result::Result<(serde_json::Value, Vec<u8>), String>) {
+        self.answer(result);
+    }
+
+    fn answer(mut self, result: HostAnswer) {
         if self.is_cancelled() {
             self.tx.take();
             return;
@@ -282,6 +446,211 @@ impl HostReply {
                 id: self.id,
                 result,
             });
+        }
+    }
+}
+
+/// Outgoing credit of one stream: how many more chunks the host may send to
+/// the guest, and whether the stream can still take any.
+struct StreamCredit {
+    /// The credit, and why the stream takes no more chunks once it does not.
+    state: Mutex<(u32, Option<&'static str>)>,
+    changed: std::sync::Condvar,
+}
+impl StreamCredit {
+    fn new() -> Self {
+        StreamCredit {
+            state: Mutex::new((protocol::STREAM_WINDOW, None)),
+            changed: std::sync::Condvar::new(),
+        }
+    }
+    /// Returns false when the credit would pass the window.
+    fn add(&self, n: u32) -> bool {
+        let mut st = self.state.lock().unwrap();
+        let total = st.0.saturating_add(n);
+        if total > protocol::STREAM_WINDOW {
+            return false;
+        }
+        st.0 = total;
+        self.changed.notify_all();
+        true
+    }
+    /// Fail later sends with `why`. The first reason given stays.
+    fn close(&self, why: &'static str) {
+        self.state.lock().unwrap().1.get_or_insert(why);
+        self.changed.notify_all();
+    }
+}
+
+const GUEST_ABORTED: &str = "the guest aborted the stream";
+const HOST_ANSWERED: &str = "the host already answered the stream";
+const CALL_ENDED: &str = "the call ended";
+
+/// What a guest wrote on a stream, as the host reads it.
+enum StreamIn {
+    Chunk(Vec<u8>),
+    End,
+}
+
+/// One of a warm worker's [`protocol::MAX_STREAMS_IN_FLIGHT`] stream
+/// slots, given back when the last holder drops it: the [`HostStream`], and
+/// for [`HostExecutor`] the thread running its handler.
+struct StreamSlot(Arc<AtomicUsize>);
+impl StreamSlot {
+    /// One of the worker's slots, or `None` when all are held.
+    fn take(slots: &Arc<AtomicUsize>) -> Option<Arc<StreamSlot>> {
+        slots
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
+                (n < protocol::MAX_STREAMS_IN_FLIGHT).then_some(n + 1)
+            })
+            .ok()?;
+        Some(Arc::new(StreamSlot(slots.clone())))
+    }
+}
+impl Drop for StreamSlot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// The supervisor's side of one open stream.
+struct LiveStream {
+    tx: mpsc::SyncSender<StreamIn>,
+    credit: Arc<StreamCredit>,
+    /// Chunks the guest wrote that the host has not read yet: the guest's
+    /// spent credit. More than [`protocol::STREAM_WINDOW`] breaks the
+    /// protocol.
+    unread: Arc<AtomicU32>,
+    ended: bool,
+}
+
+/// The host's end of one `sugarbun.hostStream`. It is `Send + Sync`, so one
+/// thread can read while another writes. Answer it once with
+/// [`finish`](Self::finish); dropping it unanswered rejects the guest's
+/// `result`.
+pub struct HostStream {
+    id: u32,
+    rx: Mutex<mpsc::Receiver<StreamIn>>,
+    input_done: AtomicBool,
+    credit: Arc<StreamCredit>,
+    unread: Arc<AtomicU32>,
+    writer: Arc<Mutex<Channel>>,
+    reply: Mutex<Option<HostReply>>,
+    deadline: Instant,
+    active: Arc<AtomicBool>,
+    slot: Arc<StreamSlot>,
+}
+
+/// How long a blocked stream read or write waits before it checks for
+/// cancellation again.
+const STREAM_POLL: Duration = Duration::from_millis(50);
+
+impl HostStream {
+    /// Wall-clock deadline of the guest call.
+    pub fn deadline(&self) -> Instant {
+        self.deadline
+    }
+
+    /// True after timeout or any end of the guest call.
+    pub fn is_cancelled(&self) -> bool {
+        !self.active.load(Ordering::SeqCst) || Instant::now() >= self.deadline
+    }
+
+    /// True once [`finish`](Self::finish) has answered the stream.
+    pub fn is_finished(&self) -> bool {
+        self.reply.lock().unwrap().is_none()
+    }
+
+    /// The next chunk the guest wrote, blocking until one arrives.
+    /// `Ok(None)` once the guest closed its writable side. An error when the
+    /// guest aborted the stream, or the call ended or timed out. Each chunk
+    /// read returns one credit to the guest, so a host that stops reading
+    /// stops the guest's writes.
+    pub fn recv(&self) -> std::result::Result<Option<Vec<u8>>, String> {
+        if self.input_done.load(Ordering::SeqCst) {
+            return Ok(None);
+        }
+        let rx = self.rx.lock().unwrap();
+        loop {
+            if self.is_cancelled() {
+                return Err(CALL_ENDED.into());
+            }
+            let left = self.deadline.saturating_duration_since(Instant::now());
+            match rx.recv_timeout(left.min(STREAM_POLL)) {
+                Ok(StreamIn::Chunk(chunk)) => {
+                    // Before the credit goes out, so the guest's next chunk
+                    // never finds this one still counted.
+                    self.unread.fetch_sub(1, Ordering::SeqCst);
+                    let _ = protocol::write_frame(
+                        &mut *self.writer.lock().unwrap(),
+                        &ParentMsg::StreamCredit { id: self.id, n: 1 },
+                        &[],
+                    );
+                    return Ok(Some(chunk));
+                }
+                Ok(StreamIn::End) => {
+                    self.input_done.store(true, Ordering::SeqCst);
+                    return Ok(None);
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err(if self.is_cancelled() {
+                        CALL_ENDED.into()
+                    } else if self.is_finished() {
+                        HOST_ANSWERED.into()
+                    } else {
+                        GUEST_ABORTED.into()
+                    });
+                }
+            }
+        }
+    }
+
+    /// Send bytes to the guest's readable side, split into chunks of at
+    /// most [`protocol::STREAM_CHUNK`]. Blocks while the guest has not read
+    /// enough of what was already sent. An error when the guest aborted or
+    /// cancelled the stream, or the call ended or timed out.
+    pub fn send(&self, data: &[u8]) -> std::result::Result<(), String> {
+        for chunk in data.chunks(protocol::STREAM_CHUNK) {
+            {
+                let mut st = self.credit.state.lock().unwrap();
+                loop {
+                    if self.is_cancelled() {
+                        return Err(CALL_ENDED.into());
+                    }
+                    if let Some(why) = st.1 {
+                        return Err(why.into());
+                    }
+                    if st.0 > 0 {
+                        st.0 -= 1;
+                        break;
+                    }
+                    let left = self.deadline.saturating_duration_since(Instant::now());
+                    st = self
+                        .credit
+                        .changed
+                        .wait_timeout(st, left.min(STREAM_POLL))
+                        .unwrap()
+                        .0;
+                }
+            }
+            protocol::write_frame(
+                &mut *self.writer.lock().unwrap(),
+                &ParentMsg::StreamChunk { id: self.id },
+                chunk,
+            )
+            .map_err(|e| format!("the channel to the worker failed: {e}"))?;
+        }
+        Ok(())
+    }
+
+    /// Answer the stream. The guest's `result` settles with this; its
+    /// readable side ends after the chunks already sent. Later calls are
+    /// ignored, and so are later sends.
+    pub fn finish(&self, result: std::result::Result<serde_json::Value, String>) {
+        if let Some(reply) = self.reply.lock().unwrap().take() {
+            self.credit.close(HOST_ANSWERED);
+            reply.send(result);
         }
     }
 }
@@ -313,6 +682,12 @@ pub struct WarmWorker {
     sock: UnixStream,
     writer: Arc<Mutex<Channel>>,
     frames: mpsc::Receiver<Event>,
+    /// Body bytes of the frames waiting in `frames`, against
+    /// [`queue_budget`].
+    queued: Arc<AtomicUsize>,
+    /// Stream slots held by live [`HostStream`]s and their handlers, which
+    /// can outlast the call that opened them.
+    stream_slots: Arc<AtomicUsize>,
     events: mpsc::SyncSender<Event>,
     exited: mpsc::Receiver<()>,
     threads: Vec<thread::JoinHandle<()>>,
@@ -330,6 +705,26 @@ pub struct WarmWorker {
     next_call: u64,
 }
 
+/// How many frames may wait between the reader thread and the call loop:
+/// the usual requests, plus a full window of chunks and an end on every
+/// stream a call may have open.
+#[cfg(not(target_os = "android"))]
+fn queue_frames() -> usize {
+    16 + protocol::MAX_STREAMS_IN_FLIGHT * (protocol::STREAM_WINDOW as usize + 1)
+}
+
+/// How many body bytes may wait in that queue. Only stream chunks were added
+/// to the frame count above, and their bodies are at most
+/// [`protocol::STREAM_CHUNK`], so the budget is sixteen full frames plus
+/// those chunks. A worker that sends more than this without the parent
+/// reading it (between calls, say) is killed rather than buffered.
+#[cfg(not(target_os = "android"))]
+fn queue_budget(max_frame: usize) -> usize {
+    16usize.saturating_mul(max_frame).saturating_add(
+        protocol::MAX_STREAMS_IN_FLIGHT * protocol::STREAM_WINDOW as usize * protocol::STREAM_CHUNK,
+    )
+}
+
 fn worker_exe(options: &WorkerOptions) -> Result<PathBuf> {
     if let Some(p) = &options.worker_exe {
         return Ok(p.clone());
@@ -342,6 +737,16 @@ fn worker_exe(options: &WorkerOptions) -> Result<PathBuf> {
 }
 
 impl WarmWorker {
+    /// The next event from the reader thread or a host answer. A frame's
+    /// body leaves the queue's byte budget here.
+    fn recv_event(&self, timeout: Duration) -> std::result::Result<Event, mpsc::RecvTimeoutError> {
+        let event = self.frames.recv_timeout(timeout)?;
+        if let Event::Frame(_, body) = &event {
+            self.queued.fetch_sub(body.len(), Ordering::SeqCst);
+        }
+        Ok(event)
+    }
+
     /// Start a worker process. It holds no bundle until [`load`](Self::load).
     /// Android has no worker subprocess; this returns [`Error::Sandbox`].
     #[cfg(target_os = "android")]
@@ -484,15 +889,29 @@ call sugarbun_eval or sugarbun_run_export, which run in-process"
         let mut reader = parent_sock
             .try_clone()
             .map_err(|e| Error::Sandbox(e.to_string()))?;
-        let (frames_tx, frames_rx) = mpsc::sync_channel::<Event>(16);
+        // Room for the usual requests plus a full window of chunks (and an
+        // end) on every stream a call may have open. A reader that still
+        // finds this full, or finds the bodies already queued over their byte
+        // budget, is facing a flood and kills the worker.
+        let (frames_tx, frames_rx) = mpsc::sync_channel::<Event>(queue_frames());
+        let queued = Arc::new(AtomicUsize::new(0));
+        let budget = queue_budget(max_frame);
+        let charged = queued.clone();
         let events = frames_tx.clone();
         threads.push(thread::spawn(move || {
             loop {
-                match protocol::read_frame::<_, WorkerMsg>(&mut reader, max_frame) {
+                match protocol::read_frame_capped::<_, WorkerMsg>(
+                    &mut reader,
+                    max_frame,
+                    WorkerMsg::fixed_body_cap,
+                ) {
                     Ok(Some((msg, body))) => {
-                        if frames_tx.try_send(Event::Frame(msg, body)).is_err() {
+                        let n = body.len();
+                        let over = charged.fetch_add(n, Ordering::SeqCst) + n > budget;
+                        if over || frames_tx.try_send(Event::Frame(msg, body)).is_err() {
                             // The reader owns this live worker until it exits;
                             // queue saturation is a hostile protocol failure.
+                            charged.fetch_sub(n, Ordering::SeqCst);
                             unsafe {
                                 libc::kill(-pid, libc::SIGKILL);
                             }
@@ -534,6 +953,8 @@ call sugarbun_eval or sugarbun_run_export, which run in-process"
             sock: parent_sock,
             writer,
             frames: frames_rx,
+            queued,
+            stream_slots: Arc::new(AtomicUsize::new(0)),
             events,
             exited: exited_rx,
             threads,
@@ -567,7 +988,7 @@ call sugarbun_eval or sugarbun_run_export, which run in-process"
             w.kill(msg.clone());
             return Err(Error::Sandbox(msg));
         }
-        match w.frames.recv_timeout(LOAD_TIMEOUT) {
+        match w.recv_event(LOAD_TIMEOUT) {
             Ok(Event::Frame(WorkerMsg::Ready {}, body)) if body.is_empty() => Ok(w),
             Ok(Event::Frame(WorkerMsg::StartupFailed { message }, _)) => {
                 w.kill(message.clone());
@@ -659,10 +1080,7 @@ call sugarbun_eval or sugarbun_run_export, which run in-process"
         }
         let deadline = Instant::now() + LOAD_TIMEOUT;
         let event = loop {
-            match self
-                .frames
-                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-            {
+            match self.recv_event(deadline.saturating_duration_since(Instant::now())) {
                 // A late host answer from an earlier call.
                 Ok(Event::Host { .. }) => continue,
                 other => break other,
@@ -833,6 +1251,11 @@ call sugarbun_eval or sugarbun_run_export, which run in-process"
         });
         let mut server = FetchServer::new(self.writer.clone(), grants, client, deadline, max_body);
         let mut host_calls: std::collections::HashSet<u32> = std::collections::HashSet::new();
+        let mut streams: std::collections::HashMap<u32, LiveStream> =
+            std::collections::HashMap::new();
+        // Every stream id until the host answers it, with or without a
+        // handler: what MAX_STREAMS_IN_FLIGHT counts.
+        let mut open_streams: std::collections::HashSet<u32> = std::collections::HashSet::new();
         let outcome = loop {
             let left = deadline.saturating_duration_since(Instant::now());
             // recv_timeout(0) can still receive queued frames. Do not let an
@@ -840,7 +1263,7 @@ call sugarbun_eval or sugarbun_run_export, which run in-process"
             let event = if left.is_zero() {
                 Err(mpsc::RecvTimeoutError::Timeout)
             } else {
-                self.frames.recv_timeout(left)
+                self.recv_event(left)
             };
             match event {
                 Ok(Event::Frame(WorkerMsg::Read { id, path }, _)) => {
@@ -868,65 +1291,192 @@ call sugarbun_eval or sugarbun_run_export, which run in-process"
                         break Err("file task capacity exhausted".to_string());
                     }
                 }
-                Ok(Event::Frame(WorkerMsg::HostCall { id, name }, body)) => {
+                Ok(Event::Frame(WorkerMsg::HostCall { id, name, bin }, mut body)) => {
                     if host_calls.len() >= protocol::MAX_HOST_CALLS_IN_FLIGHT
                         || name.len() > protocol::MAX_HOST_CALL_NAME
                     {
                         break Err("host-call admission budget exceeded".into());
                     }
+                    if bin > body.len() {
+                        break Err("a host call is shorter than its bytes".into());
+                    }
                     if !host_calls.insert(id) {
                         break Err("it reused a live host call id".to_string());
                     }
+                    let bytes = body.split_off(body.len() - bin);
+                    let reply = HostReply {
+                        id,
+                        deadline,
+                        active: lifetime.0.clone(),
+                        tx: Some(self.events.clone()),
+                    };
+                    match (serde_json::from_slice(&body), host.as_deref_mut()) {
+                        (Err(_), _) => reply.send(Err("the host call payload is not JSON".into())),
+                        (Ok(_), None) => {
+                            reply.send(Err(format!("no host handler for host call {name:?}")))
+                        }
+                        (Ok(payload), Some(h)) if bin > 0 => {
+                            h.call_bytes(&name, payload, bytes, reply)
+                        }
+                        (Ok(payload), Some(h)) => h.call(&name, payload, reply),
+                    }
+                }
+                Ok(Event::Frame(WorkerMsg::StreamOpen { id, name }, body)) => {
+                    if host_calls.len() >= protocol::MAX_HOST_CALLS_IN_FLIGHT
+                        || name.len() > protocol::MAX_HOST_CALL_NAME
+                    {
+                        break Err("host-call admission budget exceeded".into());
+                    }
+                    // The worker refuses a third stream itself; one that
+                    // sends it anyway is hostile.
+                    if open_streams.len() >= protocol::MAX_STREAMS_IN_FLIGHT {
+                        break Err("host-stream admission budget exceeded".into());
+                    }
+                    if !host_calls.insert(id) {
+                        break Err("it reused a live host call id".to_string());
+                    }
+                    open_streams.insert(id);
+                    let reply = HostReply {
+                        id,
+                        deadline,
+                        active: lifetime.0.clone(),
+                        tx: Some(self.events.clone()),
+                    };
                     match (serde_json::from_slice(&body), host.as_deref_mut()) {
                         (Err(_), _) => {
-                            let _ = self.events.try_send(Event::Host {
-                                id,
-                                result: Err("the host call payload is not JSON".into()),
-                            });
+                            reply.send(Err("the host stream payload is not JSON".into()))
                         }
                         (Ok(_), None) => {
-                            let _ = self.events.try_send(Event::Host {
-                                id,
-                                result: Err(format!("no host handler for host call {name:?}")),
-                            });
+                            reply.send(Err(format!("no host handler for host stream {name:?}")))
                         }
-                        (Ok(payload), Some(h)) => h.call(
-                            &name,
-                            payload,
-                            HostReply {
+                        (Ok(payload), Some(h)) => 'open: {
+                            // Handlers of this worker's earlier streams that
+                            // have not returned still hold its slots. Refuse
+                            // the stream: only a handler that outlives its
+                            // call leaves this worker short of slots.
+                            let Some(slot) = StreamSlot::take(&self.stream_slots) else {
+                                reply.send(Err(format!(
+                                    "host stream capacity exhausted (this worker's {} stream \
+                                     handlers have not returned)",
+                                    protocol::MAX_STREAMS_IN_FLIGHT
+                                )));
+                                break 'open;
+                            };
+                            // Room for a full window of chunks plus the end.
+                            let (tx, rx) = mpsc::sync_channel(protocol::STREAM_WINDOW as usize + 1);
+                            let credit = Arc::new(StreamCredit::new());
+                            let unread = Arc::new(AtomicU32::new(0));
+                            streams.insert(
                                 id,
-                                deadline,
-                                active: lifetime.0.clone(),
-                                tx: Some(self.events.clone()),
-                            },
-                        ),
+                                LiveStream {
+                                    tx,
+                                    credit: credit.clone(),
+                                    unread: unread.clone(),
+                                    ended: false,
+                                },
+                            );
+                            h.stream(
+                                &name,
+                                payload,
+                                HostStream {
+                                    id,
+                                    rx: Mutex::new(rx),
+                                    input_done: AtomicBool::new(false),
+                                    credit,
+                                    unread,
+                                    writer: self.writer.clone(),
+                                    reply: Mutex::new(Some(reply)),
+                                    deadline,
+                                    active: lifetime.0.clone(),
+                                    slot,
+                                },
+                            );
+                        }
+                    }
+                }
+                Ok(Event::Frame(WorkerMsg::StreamChunk { id }, body)) => {
+                    if body.len() > protocol::STREAM_CHUNK {
+                        break Err("it sent a stream chunk over the chunk size".into());
+                    }
+                    // A stream the host already answered or the guest
+                    // aborted: the chunk raced the end and is dropped.
+                    if let Some(ls) = streams.get(&id) {
+                        if ls.ended {
+                            break Err("it wrote to a stream after closing it".into());
+                        }
+                        // Counted even when the host dropped its end: the
+                        // guest gets no credit back for those chunks.
+                        if ls.unread.fetch_add(1, Ordering::SeqCst) >= protocol::STREAM_WINDOW {
+                            break Err("it wrote past its stream credit".into());
+                        }
+                        match ls.tx.try_send(StreamIn::Chunk(body)) {
+                            Ok(()) | Err(mpsc::TrySendError::Disconnected(_)) => {}
+                            Err(mpsc::TrySendError::Full(_)) => {
+                                break Err("it wrote past its stream credit".into());
+                            }
+                        }
+                    }
+                }
+                Ok(Event::Frame(WorkerMsg::StreamEnd { id }, _)) => {
+                    if let Some(ls) = streams.get_mut(&id)
+                        && !ls.ended
+                    {
+                        ls.ended = true;
+                        match ls.tx.try_send(StreamIn::End) {
+                            Ok(()) | Err(mpsc::TrySendError::Disconnected(_)) => {}
+                            Err(mpsc::TrySendError::Full(_)) => {
+                                break Err("it wrote past its stream credit".into());
+                            }
+                        }
+                    }
+                }
+                Ok(Event::Frame(WorkerMsg::StreamAbort { id }, _)) => {
+                    // Dropping the sender ends the host's reads with an
+                    // error; closing the credit ends its writes. The host
+                    // still answers, which settles the guest's `result`.
+                    if let Some(ls) = streams.remove(&id) {
+                        ls.credit.close(GUEST_ABORTED);
+                    }
+                }
+                Ok(Event::Frame(WorkerMsg::StreamCredit { id, n }, _)) => {
+                    if let Some(ls) = streams.get(&id)
+                        && !ls.credit.add(n)
+                    {
+                        break Err("it granted more stream credit than the window".into());
                     }
                 }
                 Ok(Event::Host { id, result }) => {
                     if !host_calls.remove(&id) {
                         continue;
                     }
-                    let (ok, body) = match result {
-                        Ok(v) => {
-                            let text = v.to_string();
-                            if text.len() > max_body {
+                    open_streams.remove(&id);
+                    if let Some(ls) = streams.remove(&id) {
+                        ls.credit.close(HOST_ANSWERED);
+                    }
+                    let (ok, bin, body) = match result {
+                        Ok((v, bytes)) => {
+                            let mut body = v.to_string().into_bytes();
+                            let size = body.len() + bytes.len();
+                            if size > max_body {
                                 (
                                     false,
+                                    0,
                                     format!(
-                                        "the host's answer is {} bytes; the cap is {max_body} (max_body_mb)",
-                                        text.len()
-                                    ),
+                                        "the host's answer is {size} bytes; the cap is {max_body} (max_body_mb)"
+                                    )
+                                    .into_bytes(),
                                 )
                             } else {
-                                (true, text)
+                                body.extend_from_slice(&bytes);
+                                (true, bytes.len(), body)
                             }
                         }
-                        Err(m) => (false, m),
+                        Err(m) => (false, 0, m.into_bytes()),
                     };
                     let _ = protocol::write_frame(
                         &mut *self.writer.lock().unwrap(),
-                        &ParentMsg::HostResult { id, ok },
-                        body.as_bytes(),
+                        &ParentMsg::HostResult { id, ok, bin },
+                        &body,
                     );
                 }
                 Ok(Event::Frame(
@@ -979,6 +1529,9 @@ call sugarbun_eval or sugarbun_run_export, which run in-process"
                 }
             }
         };
+        for (_, ls) in streams.drain() {
+            ls.credit.close(CALL_ENDED);
+        }
         if outcome.is_err() {
             self.kill("invalid worker protocol".into());
         }

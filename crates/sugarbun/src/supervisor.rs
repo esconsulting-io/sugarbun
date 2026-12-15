@@ -946,8 +946,12 @@ fn serve(
                     break;
                 }
             }
-            Ok(Some((WorkerMsg::HostCall { id, .. }, _))) => {
-                let msg = ParentMsg::HostResult { id, ok: false };
+            Ok(Some((WorkerMsg::HostCall { id, .. } | WorkerMsg::StreamOpen { id, .. }, _))) => {
+                let msg = ParentMsg::HostResult {
+                    id,
+                    ok: false,
+                    bin: 0,
+                };
                 let text = "host calls are only answered on a warm worker with a host handler";
                 let _ = protocol::write_frame(
                     &mut *server.writer.lock().unwrap(),
@@ -955,6 +959,14 @@ fn serve(
                     text.as_bytes(),
                 );
             }
+            // Chunks of a stream that was refused above.
+            Ok(Some((
+                WorkerMsg::StreamChunk { .. }
+                | WorkerMsg::StreamEnd { .. }
+                | WorkerMsg::StreamAbort { .. }
+                | WorkerMsg::StreamCredit { .. },
+                _,
+            ))) => {}
             Ok(None) | Err(FrameError::Io(_)) => break,
             // Hostile or broken input (a warm-worker frame here is too).
             // Stop serving this worker.
