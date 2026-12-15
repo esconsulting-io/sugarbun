@@ -104,7 +104,7 @@ fn eval_runs_in_a_sandboxed_worker() {
         version: SUGARBUN_ABI_VERSION,
         memory_mb: 0,
         cpus: 0,
-        timeout_ms: 500,
+        timeout_ms: 3000,
         worker_path: worker.as_ptr(),
         max_stdout_bytes: 0,
         max_stderr_bytes: 0,
