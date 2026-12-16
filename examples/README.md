@@ -15,6 +15,7 @@ Commands below run from the repository root, with a built `sugarbun` on `PATH` (
 | [`agents/pydantic-ai-codemode/`](agents/pydantic-ai-codemode/README.md) | A Python pydantic-ai agent in code mode: the model writes one JavaScript program against the Star Wars API, and sugarbun runs it through the async Python API | the program gets only `allow_net=["swapi.dev"]`, 30 s, 128 MiB |
 | [`pyodide/`](pyodide/README.md) | Python through Pyodide (CPython on WebAssembly): `run.sh` pipes a program from stdin into one bundled tool. `timeseries.py` is the pandas time series walkthrough | `--allow-net=cdn.jsdelivr.net --max-body-mb=32 --memory-mb=512` |
 | [`page-to-markdown/`](page-to-markdown/README.md) | A web page's main article as Markdown: linkedom's worker build for the DOM, Mozilla's Readability, and Turndown, with its own `package.json` and lockfile | `--allow-net=` the page's host |
+| [`onnx-squeezenet/`](onnx-squeezenet/README.md) | Image classification with SqueezeNet: the tool sends image bytes and float32 tensors to the host's ONNX Runtime with `sugarbun.hostCallBytes`, or streams an image with `sugarbun.hostStream`. Python host, offline tests with a stand-in model | `allow_read=` the images' folders; inference runs in the host |
 
 ## pyodide/
 
