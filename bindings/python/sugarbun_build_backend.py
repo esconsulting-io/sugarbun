@@ -18,6 +18,21 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 
 
+def _check_native_cli(binary, host):
+    with binary.open('rb') as stream:
+        header = stream.read(64)
+    if 'linux' in host and header.startswith(b'\x7fELF') and len(header) >= 20:
+        machine = struct.unpack('<H' if header[5] == 1 else '>H', header[18:20])[0]
+        expected = 183 if host.startswith('aarch64-') else 62 if host.startswith('x86_64-') else None
+    elif 'apple-darwin' in host and header[:4] == b'\xcf\xfa\xed\xfe' and len(header) >= 8:
+        machine = struct.unpack('<I', header[4:8])[0]
+        expected = 0x100000c if host.startswith('aarch64-') else 0x1000007 if host.startswith('x86_64-') else None
+    else:
+        raise RuntimeError(f'Unsupported CLI executable format for the native {host} wheel')
+    if expected is None or machine != expected:
+        raise RuntimeError('Cargo built a non-native CLI; remove the cross target from Cargo config')
+
+
 def _prepare():
     target = os.environ.get('CARGO_BUILD_TARGET')
     host = subprocess.check_output(['rustc', '-vV'], text=True).split('host: ')[1].splitlines()[0]
@@ -44,20 +59,8 @@ def _prepare():
     if len(executables) != 1 or not executables[0].is_file():
         raise RuntimeError('Cargo did not report exactly one built sugarbun executable')
     binary = executables[0]
-    # Cargo config may specify a target even without CARGO_BUILD_TARGET.
-    # Validate the actual executable header before bundling it into a native wheel.
-    with binary.open('rb') as stream:
-        header = stream.read(64)
-    if header.startswith(b'\x7fELF'):
-        machine = struct.unpack('<H' if header[5] == 1 else '>H', header[18:20])[0]
-        expected = 183 if host.startswith('aarch64-') else 62 if host.startswith('x86_64-') else None
-    elif header[:4] == b'\xcf\xfa\xed\xfe':
-        machine = struct.unpack('<I', header[4:8])[0]
-        expected = 0x100000c if host.startswith('aarch64-') else 0x1000007 if host.startswith('x86_64-') else None
-    else:
-        raise RuntimeError('Unsupported executable format for the native wheel')
-    if expected is None or machine != expected:
-        raise RuntimeError('Cargo built a non-native CLI; remove the cross target from Cargo config')
+    # Cargo config can select a target without CARGO_BUILD_TARGET.
+    _check_native_cli(binary, host)
     bin_dir.mkdir(parents=True)
     shutil.copy2(binary, bin_dir / 'sugarbun')
     spec = importlib.util.spec_from_file_location('distribution', ROOT / 'scripts/distribution.py')
