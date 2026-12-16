@@ -56,9 +56,12 @@ def inspect(path):
                 for required in ['LICENSE', 'THIRD-PARTY-NOTICES.txt', 'sbom.cdx.json', 'README.md', 'docs/architecture.md']:
                     if not (required in relative):
                         raise AssertionError(required)
-                validate_bom(json.load(archive.extractfile(root + '/sbom.cdx.json')), archive.extractfile(root + '/sugarbun').read())
-                if not ('sugarbun' in relative or 'libsugarbun.so' in relative):
-                    raise AssertionError("Release validation failed: 'sugarbun' in relative or 'libsugarbun.so' in relative")
+                if 'sugarbun' not in relative:
+                    raise AssertionError('CLI archive must include a sugarbun executable')
+                executable = archive.getmember(root + '/sugarbun')
+                if not executable.isfile() or not executable.mode & 0o111:
+                    raise AssertionError('Archived sugarbun CLI must be a regular executable file')
+                validate_bom(json.load(archive.extractfile(root + '/sbom.cdx.json')), archive.extractfile(executable).read())
     else:
         raise AssertionError('Expected .whl or .tar.gz: ' + str(path))
     print('PASS', path.name)
