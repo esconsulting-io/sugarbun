@@ -67,8 +67,9 @@ def destinations(text):
     return [value.split(' "')[0].strip('<>') for value in re.findall(r'\]\(([^)]+)\)', text)] + html.destinations
 
 def anchors(text):
+    text = without_code(text)
     counts, result = {}, set()
-    for title in re.findall(r'^#{1,6}\s+(.+?)\s*#*$', without_code(text), re.M):
+    for title in re.findall(r'^#{1,6}\s+(.+?)\s*#*$', text, re.M):
         title = re.sub(r'[`*_]', '', title).lower()
         title = re.sub(r'[^\w\- ]', '', title).replace(' ', '-')
         count = counts.get(title, 0); counts[title] = count+1
