@@ -90,6 +90,16 @@ class DocumentationGateTests(unittest.TestCase):
         self.assertIn('no checks were passed', result.stderr)
         self.assertNotIn('PASS', result.stdout)
 
+    def test_percent_encoded_filename_hash_is_not_a_fragment_separator(self):
+        check = module('check-docs.py')
+        with tempfile.TemporaryDirectory() as directory:
+            check.ROOT = Path(directory)
+            for name in ('README.md', 'CONTRIBUTING.md', 'SECURITY.md', 'CHANGELOG.md'):
+                (check.ROOT / name).write_text('# Document\n')
+            (check.ROOT / 'release#notes.md').write_text('# Update\n')
+            (check.ROOT / 'README.md').write_text('[Notes](release%23notes.md#%75pdate)\n')
+            check.static_checks(links_only=True)
+
     def test_broken_archive_link_fails(self):
         check = module('check-docs.py')
         with tempfile.TemporaryDirectory() as directory:
