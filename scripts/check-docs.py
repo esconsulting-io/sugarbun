@@ -89,7 +89,8 @@ def static_checks(links_only=False):
         if len(re.findall(r'^```', text, re.M)) % 2: failures.append(f'{path}: unbalanced code fences')
         for destination in destinations(text):
             if re.match(r'\w+:', destination) or destination.startswith('//'): continue
-            filename, _, fragment = unquote(destination).partition('#')
+            filename, _, fragment = destination.partition('#')
+            filename, fragment = unquote(filename), unquote(fragment)
             target = (path.parent/filename).resolve() if filename else path
             links += 1
             if not target.exists(): failures.append(f'{path.relative_to(ROOT)}: missing {destination}')
