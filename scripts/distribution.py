@@ -19,6 +19,14 @@ def output(*args):
     return subprocess.check_output(args, cwd=ROOT, text=True).strip()
 
 
+def sha256_path(path):
+    digest = hashlib.sha256()
+    with path.open('rb') as binary:
+        for chunk in iter(lambda: binary.read(1024 * 1024), b''):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
 def source_files():
     """Only tracked sources, or the same manifest carried inside an sdist."""
     if (ROOT / '.git').exists():
@@ -157,7 +165,7 @@ def stage(destination, target, packages, binary=None):
             'properties': [{'name': 'sugarbun:target', 'value': target}],
             'licenses': [{'expression': 'MIT'}]}
     if binary:
-        root['hashes'] = [{'alg': 'SHA-256', 'content': hashlib.sha256(Path(binary).read_bytes()).hexdigest()}]
+        root['hashes'] = [{'alg': 'SHA-256', 'content': sha256_path(Path(binary))}]
     (destination / 'THIRD-PARTY-NOTICES.txt').write_text('\n'.join(notices))
     (destination / 'sbom.cdx.json').write_text(json.dumps({'bomFormat': 'CycloneDX', 'specVersion': '1.5', 'version': 1,
         'metadata': {'component': root}, 'components': components,
