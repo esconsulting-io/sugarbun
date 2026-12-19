@@ -22,7 +22,9 @@ def output(*args):
 def source_files():
     """Only tracked sources, or the same manifest carried inside an sdist."""
     if (ROOT / '.git').exists():
-        names = output('git', 'ls-files', '-z').split('\0')
+        names = subprocess.check_output(
+            ['git', 'ls-files', '-z'], cwd=ROOT, text=True
+        ).split('\0')
     else:
         names = json.loads((ROOT / 'SOURCE-FILES.json').read_text())
     files = []
