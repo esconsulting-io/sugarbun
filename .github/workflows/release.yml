@@ -12,8 +12,31 @@ on:
         type: boolean
         default: true
   pull_request:
-    # Packaging and validation contracts can change anywhere in the repository.
+    # The full dry run (about 19 macOS jobs) is billed at GitHub's macOS rate, so pull requests run it only when
+    # packaging or release files change. Packaging and validation contracts can change anywhere in the repository,
+    # so a nightly dry run on main covers everything else.
     types: [opened, synchronize, reopened, ready_for_review]
+    paths:
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'rust-toolchain.toml'
+      - 'bindings/python/**'
+      - 'scripts/build-*.sh'
+      - 'scripts/check-distributions.py'
+      - 'scripts/check-macos.sh'
+      - 'scripts/check-release-ref.sh'
+      - 'scripts/distribution*.py'
+      - 'scripts/macos-entitlements.plist'
+      - 'scripts/package-*.sh'
+      - 'scripts/select-pypi.py'
+      - 'scripts/smoke-*.sh'
+      - 'scripts/smoke-installed.py'
+      - 'scripts/test-installed-wheel.sh'
+      - 'scripts/validate-candidate.sh'
+      - '.github/workflows/release.yml'
+      - '.github/workflows/candidate-validation.yml'
+  schedule:
+    - cron: '37 5 * * *'
 
 permissions:
   contents: read
