@@ -35,7 +35,7 @@ def inspect(path):
                 raise AssertionError('Wheel name and metadata Name differ')
             if metadata.get('Version') != str(version):
                 raise AssertionError('Wheel version and metadata Version differ')
-            if not metadata.get('Project-URL') or metadata.get('Description-Content-Type') != 'text/markdown':
+            if not metadata.get('Project-URL') or metadata.get('Description-Content-Type', '').split(';')[0].strip() != 'text/markdown':
                 raise AssertionError('Wheel metadata needs a project URL and a Markdown description')
             if not (any('.dist-info/licenses/' in n and n.endswith('LICENSE') for n in names)):
                 raise AssertionError("Release validation failed: any('.dist-info/licenses/' in n and n.endswith('LICENSE') for n in names)")
