@@ -50,7 +50,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
-      - run: sudo apt-get update && sudo apt-get install -y libjavascriptcoregtk-6.0-dev
+      - run: scripts/ci-apt-install.sh libjavascriptcoregtk-6.0-dev
       - name: Record external engine (not covered by registry scan)
         run: python3 scripts/engine-inventory.py > engine-inventory.json
       - name: Install instrumented toolchain and fuzzer
