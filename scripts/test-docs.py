@@ -84,11 +84,26 @@ class DocumentationGateTests(unittest.TestCase):
                     self.assertNotIn('PASS', result.stdout)
                     (assets/name).touch()
 
+    def test_a_code_example_cannot_supply_a_link_anchor(self):
+        check = module('check-docs.py')
+        text = '<a id="real-anchor"></a>\n\n```html\n<a id="example-only"></a>\n```\n'
+        self.assertEqual(check.anchors(text), {'real-anchor'})
+
     def test_optimized_python_cannot_report_a_pass(self):
         result = subprocess.run([sys.executable, '-O', str(ROOT/'scripts/check-docs.py')], capture_output=True, text=True)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('no checks were passed', result.stderr)
         self.assertNotIn('PASS', result.stdout)
+
+    def test_percent_encoded_filename_hash_is_not_a_fragment_separator(self):
+        check = module('check-docs.py')
+        with tempfile.TemporaryDirectory() as directory:
+            check.ROOT = Path(directory)
+            for name in ('README.md', 'CONTRIBUTING.md', 'SECURITY.md', 'CHANGELOG.md'):
+                (check.ROOT / name).write_text('# Document\n')
+            (check.ROOT / 'release#notes.md').write_text('# Update\n')
+            (check.ROOT / 'README.md').write_text('[Notes](release%23notes.md#%75pdate)\n')
+            check.static_checks(links_only=True)
 
     def test_broken_archive_link_fails(self):
         check = module('check-docs.py')

@@ -12,8 +12,31 @@ on:
         type: boolean
         default: true
   pull_request:
-    # Packaging and validation contracts can change anywhere in the repository.
+    # The full dry run (about 19 macOS jobs) is billed at GitHub's macOS rate, so pull requests run it only when
+    # packaging or release files change. Packaging and validation contracts can change anywhere in the repository,
+    # so a nightly dry run on main covers everything else.
     types: [opened, synchronize, reopened, ready_for_review]
+    paths:
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'rust-toolchain.toml'
+      - 'bindings/python/**'
+      - 'scripts/build-*.sh'
+      - 'scripts/check-distributions.py'
+      - 'scripts/check-macos.sh'
+      - 'scripts/check-release-ref.sh'
+      - 'scripts/distribution*.py'
+      - 'scripts/macos-entitlements.plist'
+      - 'scripts/package-*.sh'
+      - 'scripts/select-pypi.py'
+      - 'scripts/smoke-*.sh'
+      - 'scripts/smoke-installed.py'
+      - 'scripts/test-installed-wheel.sh'
+      - 'scripts/validate-candidate.sh'
+      - '.github/workflows/release.yml'
+      - '.github/workflows/candidate-validation.yml'
+  schedule:
+    - cron: '37 5 * * *'
 
 permissions:
   contents: read
@@ -161,7 +184,7 @@ jobs:
       - name: Free disposable Linux runner disk
         run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
       - name: Install libjavascriptcoregtk-6.0
-        run: sudo apt-get update && sudo apt-get install -y libjavascriptcoregtk-6.0-dev python3-venv
+        run: scripts/ci-apt-install.sh libjavascriptcoregtk-6.0-dev python3-venv
       - name: Toolchain
         run: rustup show
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
@@ -216,7 +239,7 @@ jobs:
       - name: Toolchain
         run: rustup show
       - name: Native runtime prerequisites
-        run: sudo apt-get update && sudo apt-get install -y libjavascriptcoregtk-6.0-dev
+        run: scripts/ci-apt-install.sh libjavascriptcoregtk-6.0-dev
       - name: Prepare scoped Linux user namespaces
         run: scripts/setup-ci-userns.sh
       - name: Build the sdist
@@ -267,11 +290,7 @@ jobs:
 
       - name: Install the runtime library only (no -dev package, no Rust)
         if: matrix.container == ''
-        run: |
-          sudo=""; [[ "$(id -u)" == 0 ]] || sudo=sudo
-          $sudo apt-get update
-          $sudo apt-get install -y --no-install-recommends libjavascriptcoregtk-6.0-1 python3 python3-venv
-        shell: bash
+        run: scripts/ci-apt-install.sh --no-install-recommends libjavascriptcoregtk-6.0-1 python3 python3-venv
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: linux-${{ matrix.arch }}
@@ -289,8 +308,8 @@ jobs:
             --security-opt apparmor=sugarbun-ci-container \
             -e VERSION -e TARGET -e RUNNER_TEMP=/tmp/sugarbun-smoke \
             -v "$PWD:/src:ro" -w /src debian:trixie bash -euo pipefail -c '
-              apt-get update
-              apt-get install -y --no-install-recommends ca-certificates libjavascriptcoregtk-6.0-1 python3 python3-venv
+              apt-get -o Acquire::Retries=5 update
+              apt-get -o Acquire::Retries=5 install -y --no-install-recommends ca-certificates libjavascriptcoregtk-6.0-1 python3 python3-venv
               scripts/smoke-linux-artifacts.sh
             '
 
@@ -326,7 +345,7 @@ jobs:
           PYTHON_VERSION: ${{ matrix.python }}
         run: |
           if [[ "$RUNNER_OS" == Linux ]]; then
-            sudo apt-get update && sudo apt-get install -y libjavascriptcoregtk-6.0-1
+            scripts/ci-apt-install.sh libjavascriptcoregtk-6.0-1
           fi
           uv venv --managed-python --python "$PYTHON_VERSION" --seed "$RUNNER_TEMP/wheel-api-venv"
           "$RUNNER_TEMP/wheel-api-venv/bin/python" -c 'import platform,sys; print(sys.version, platform.machine())'
