@@ -67,8 +67,9 @@ def destinations(text):
     return [value.split(' "')[0].strip('<>') for value in re.findall(r'\]\(([^)]+)\)', text)] + html.destinations
 
 def anchors(text):
+    text = without_code(text)
     counts, result = {}, set()
-    for title in re.findall(r'^#{1,6}\s+(.+?)\s*#*$', without_code(text), re.M):
+    for title in re.findall(r'^#{1,6}\s+(.+?)\s*#*$', text, re.M):
         title = re.sub(r'[`*_]', '', title).lower()
         title = re.sub(r'[^\w\- ]', '', title).replace(' ', '-')
         count = counts.get(title, 0); counts[title] = count+1
@@ -89,7 +90,8 @@ def static_checks(links_only=False):
         if len(re.findall(r'^```', text, re.M)) % 2: failures.append(f'{path}: unbalanced code fences')
         for destination in destinations(text):
             if re.match(r'\w+:', destination) or destination.startswith('//'): continue
-            filename, _, fragment = unquote(destination).partition('#')
+            filename, _, fragment = destination.partition('#')
+            filename, fragment = unquote(filename), unquote(fragment)
             target = (path.parent/filename).resolve() if filename else path
             links += 1
             if not target.exists(): failures.append(f'{path.relative_to(ROOT)}: missing {destination}')
