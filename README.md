@@ -14,13 +14,12 @@ keeps logs separate from results, and exposes network, environment and file APIs
 through explicit grants. Use it from the command line, Python, Rust or C.
 SugarBun is built by [ES Consulting](https://github.com/esconsulting-io).
 
-**Status:** experimental prerelease. These docs describe the RC2 source
-candidate. Follow the source setup below to try it; the
-[release list](https://github.com/esconsulting-io/sugarbun/releases) is the
-inventory of available downloads. The older RC1 release has been withdrawn
-from distribution and predates the changes shown here. Check the
-[changelog](CHANGELOG.md) and your installed `sugarbun --version` when using
-a release. Platform security boundaries differ—see [security](#security-and-limits).
+**Status:** experimental prerelease. These docs describe this source revision.
+Use the [release list](https://github.com/esconsulting-io/sugarbun/releases) to
+find available downloads, and check the [changelog](CHANGELOG.md) against your
+installed `sugarbun --version` before using a feature from main. The older RC1
+release was withdrawn from distribution. See [security](#security-and-limits)
+for platform-specific limits.
 
 [Quickstart](#quickstart) · [Python](#use-it-from-python) ·
 [Toolkits](#turn-functions-into-tools) · [Permissions](#grant-only-the-access-a-tool-needs) ·

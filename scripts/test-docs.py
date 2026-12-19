@@ -84,6 +84,11 @@ class DocumentationGateTests(unittest.TestCase):
                     self.assertNotIn('PASS', result.stdout)
                     (assets/name).touch()
 
+    def test_a_code_example_cannot_supply_a_link_anchor(self):
+        check = module('check-docs.py')
+        text = '<a id="real-anchor"></a>\n\n```html\n<a id="example-only"></a>\n```\n'
+        self.assertEqual(check.anchors(text), {'real-anchor'})
+
     def test_optimized_python_cannot_report_a_pass(self):
         result = subprocess.run([sys.executable, '-O', str(ROOT/'scripts/check-docs.py')], capture_output=True, text=True)
         self.assertNotEqual(result.returncode, 0)
