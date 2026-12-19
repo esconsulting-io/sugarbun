@@ -97,7 +97,7 @@ jobs:
             --security-opt seccomp=unconfined \
             --security-opt apparmor=sugarbun-ci-container \
             -e CARGO_BUILD_JOBS=2 -e CARGO_PROFILE_DEV_DEBUG=0 -e CARGO_PROFILE_TEST_DEBUG=0 \
-            -v "$PWD:/src" -w /src debian:trixie bash -euo pipefail -c '
+            -v "$PWD:/src" -w /src public.ecr.aws/docker/library/debian:trixie bash -euo pipefail -c '
               apt-get update
               apt-get install -y --no-install-recommends ca-certificates curl git build-essential pkg-config libjavascriptcoregtk-6.0-dev
               curl --proto "=https" --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none

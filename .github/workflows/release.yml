@@ -254,8 +254,8 @@ jobs:
         include:
           - { arch: x86_64, runner: ubuntu-24.04, os: Ubuntu 24.04, container: '' }
           - { arch: aarch64, runner: ubuntu-24.04-arm, os: Ubuntu 24.04, container: '' }
-          - { arch: x86_64, runner: ubuntu-24.04, os: Debian 13, container: 'debian:trixie' }
-          - { arch: aarch64, runner: ubuntu-24.04-arm, os: Debian 13, container: 'debian:trixie' }
+          - { arch: x86_64, runner: ubuntu-24.04, os: Debian 13, container: 'public.ecr.aws/docker/library/debian:trixie' }
+          - { arch: aarch64, runner: ubuntu-24.04-arm, os: Debian 13, container: 'public.ecr.aws/docker/library/debian:trixie' }
     env:
       VERSION: ${{ needs.plan.outputs.version }}
       TARGET: ${{ matrix.arch }}-unknown-linux-gnu
@@ -288,7 +288,7 @@ jobs:
             --security-opt seccomp=unconfined \
             --security-opt apparmor=sugarbun-ci-container \
             -e VERSION -e TARGET -e RUNNER_TEMP=/tmp/sugarbun-smoke \
-            -v "$PWD:/src:ro" -w /src debian:trixie bash -euo pipefail -c '
+            -v "$PWD:/src:ro" -w /src public.ecr.aws/docker/library/debian:trixie bash -euo pipefail -c '
               apt-get update
               apt-get install -y --no-install-recommends ca-certificates libjavascriptcoregtk-6.0-1 python3 python3-venv
               scripts/smoke-linux-artifacts.sh
