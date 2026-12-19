@@ -64,7 +64,7 @@ jobs:
         run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
       - name: Linux prerequisites
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y libjavascriptcoregtk-6.0-dev python3-venv
+        run: scripts/ci-apt-install.sh libjavascriptcoregtk-6.0-dev python3-venv
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: '22'
@@ -98,8 +98,8 @@ jobs:
             --security-opt apparmor=sugarbun-ci-container \
             -e CARGO_BUILD_JOBS=2 -e CARGO_PROFILE_DEV_DEBUG=0 -e CARGO_PROFILE_TEST_DEBUG=0 \
             -v "$PWD:/src" -w /src debian:trixie bash -euo pipefail -c '
-              apt-get update
-              apt-get install -y --no-install-recommends ca-certificates curl git build-essential pkg-config libjavascriptcoregtk-6.0-dev
+              apt-get -o Acquire::Retries=5 update
+              apt-get -o Acquire::Retries=5 install -y --no-install-recommends ca-certificates curl git build-essential pkg-config libjavascriptcoregtk-6.0-dev
               curl --proto "=https" --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
               . "$HOME/.cargo/env"
               cargo build --locked -p sugarbun-cli
