@@ -19,3 +19,6 @@ jobs:
     uses: ./.github/workflows/candidate-validation.yml
     with:
       candidate: ${{ github.sha }}
+    secrets:
+      DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+      DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}

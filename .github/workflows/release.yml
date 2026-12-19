@@ -117,6 +117,9 @@ jobs:
     uses: ./.github/workflows/candidate-validation.yml
     with:
       candidate: ${{ needs.plan.outputs.candidate }}
+    secrets:
+      DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+      DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
 
   assurance:
     name: Candidate docs and dependency assurance
@@ -254,8 +257,8 @@ jobs:
         include:
           - { arch: x86_64, runner: ubuntu-24.04, os: Ubuntu 24.04, container: '' }
           - { arch: aarch64, runner: ubuntu-24.04-arm, os: Ubuntu 24.04, container: '' }
-          - { arch: x86_64, runner: ubuntu-24.04, os: Debian 13, container: 'public.ecr.aws/docker/library/debian:trixie' }
-          - { arch: aarch64, runner: ubuntu-24.04-arm, os: Debian 13, container: 'public.ecr.aws/docker/library/debian:trixie' }
+          - { arch: x86_64, runner: ubuntu-24.04, os: Debian 13, container: 'docker.io/library/debian:trixie' }
+          - { arch: aarch64, runner: ubuntu-24.04-arm, os: Debian 13, container: 'docker.io/library/debian:trixie' }
     env:
       VERSION: ${{ needs.plan.outputs.version }}
       TARGET: ${{ matrix.arch }}-unknown-linux-gnu
@@ -281,6 +284,19 @@ jobs:
       - name: Ubuntu CLI, delegated cgroup and installed wheel
         if: matrix.container == ''
         run: scripts/smoke-linux-artifacts.sh --cgroup
+      - name: Log in to Docker Hub for the Debian image pull
+        # Anonymous pulls from shared GitHub runner addresses are refused or rate-limited.
+        # Fork pull requests get no secrets and fall back to an anonymous pull.
+        if: matrix.container != ''
+        env:
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          if [[ -n "$DOCKERHUB_USERNAME" && -n "$DOCKERHUB_TOKEN" ]]; then
+            printf '%s' "$DOCKERHUB_TOKEN" | docker login docker.io --username "$DOCKERHUB_USERNAME" --password-stdin
+          else
+            echo '::warning::Docker Hub secrets are not available; pulling debian:trixie anonymously.'
+          fi
       - name: Debian CLI and installed wheel with runtime dependencies only
         if: matrix.container != ''
         run: |
@@ -288,7 +304,7 @@ jobs:
             --security-opt seccomp=unconfined \
             --security-opt apparmor=sugarbun-ci-container \
             -e VERSION -e TARGET -e RUNNER_TEMP=/tmp/sugarbun-smoke \
-            -v "$PWD:/src:ro" -w /src public.ecr.aws/docker/library/debian:trixie bash -euo pipefail -c '
+            -v "$PWD:/src:ro" -w /src docker.io/library/debian:trixie bash -euo pipefail -c '
               apt-get update
               apt-get install -y --no-install-recommends ca-certificates libjavascriptcoregtk-6.0-1 python3 python3-venv
               scripts/smoke-linux-artifacts.sh
