@@ -31,6 +31,11 @@ of JSON). Named toolkit exports receive arguments by parameter name.
 | `Buffer` | No. A tool that needs it installs the `buffer` npm package and imports it |
 | `self`, `WorkerGlobalScope`, `location`, `EventTarget`, `Event` | No. sugarbun does not present itself as a web worker |
 
+`URLSearchParams`, `FormData`, and `Headers` iterators and `forEach` observe changes
+at their current position. Yielded name/value pairs remain snapshots, and each
+iterator keeps its own position. An iterator can read newly appended entries
+after returning `done`.
+
 Bodies: `Response.body` and `Request.body` are `ReadableStream`s. A body is single-use, `clone()` tees it, and a `ReadableStream` request body is read to the end in the worker under the body cap. A body crosses the parent/worker channel whole, so a streamed response (such as server-sent events) arrives all at once.
 
 ## Host calls, bytes and streams

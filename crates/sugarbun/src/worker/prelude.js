@@ -462,6 +462,21 @@
 
   const paramsUrl = new WeakMap();
 
+  // Pair iterators read the owner's current list at each position. Unlike a
+  // generator, reaching the end does not prevent a later append being read.
+  const ITERATOR_PROTOTYPE = Object.getPrototypeOf(Object.getPrototypeOf([][Symbol.iterator]()));
+  function livePairIterator(getPairs, kind = "entries") {
+    let index = 0;
+    const iterator = Object.create(ITERATOR_PROTOTYPE);
+    define(iterator, "next", function next() {
+      const pairs = getPairs();
+      if (index >= pairs.length) return { value: undefined, done: true };
+      const [key, value] = pairs[index++];
+      return { value: kind === "keys" ? key : kind === "values" ? value : [key, value], done: false };
+    });
+    return iterator;
+  }
+
   if (typeof G.URLSearchParams !== "function") {
     class URLSearchParams {
       #list = [];
@@ -516,10 +531,10 @@
         this.#update();
       }
       sort() { this.#list.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)); this.#update(); }
-      forEach(cb, thisArg) { for (const [k, v] of this.#list) cb.call(thisArg, v, k, this); }
-      *entries() { for (const [k, v] of this.#list) yield [k, v]; }
-      *keys() { for (const [k] of this.#list) yield k; }
-      *values() { for (const [, v] of this.#list) yield v; }
+      forEach(cb, thisArg) { for (const [k, v] of livePairIterator(() => this.#list)) cb.call(thisArg, v, k, this); }
+      entries() { return livePairIterator(() => this.#list); }
+      keys() { return livePairIterator(() => this.#list, "keys"); }
+      values() { return livePairIterator(() => this.#list, "values"); }
       [Symbol.iterator]() { return this.entries(); }
       toString() { return this.#list.map(([k, v]) => `${formEncode(k)}=${formEncode(v)}`).join("&"); }
     }
@@ -591,6 +606,7 @@
 
   class Headers {
     #m = new Map();
+    #pairsCache = null;
     constructor(init) {
       if (init == null) return;
       if (init instanceof Headers) {
@@ -622,21 +638,28 @@
       const list = this.#m.get(n);
       if (list) list.push(this.#value(v));
       else this.#m.set(n, [this.#value(v)]);
+      this.#pairsCache = null;
     }
-    set(k, v) { this.#m.set(this.#name(k), [this.#value(v)]); }
+    set(k, v) { this.#m.set(this.#name(k), [this.#value(v)]); this.#pairsCache = null; }
     get(k) { const l = this.#m.get(this.#name(k)); return l ? l.join(", ") : null; }
     getSetCookie() { return (this.#m.get("set-cookie") || []).slice(); }
     has(k) { return this.#m.has(this.#name(k)); }
-    delete(k) { this.#m.delete(this.#name(k)); }
+    delete(k) { this.#m.delete(this.#name(k)); this.#pairsCache = null; }
     forEach(cb, thisArg) { for (const [k, v] of this.entries()) cb.call(thisArg, v, k, this); }
-    *entries() {
-      for (const k of Array.from(this.#m.keys()).sort()) {
-        if (k === "set-cookie") for (const v of this.#m.get(k)) yield [k, v];
-        else yield [k, this.#m.get(k).join(", ")];
+    #pairs() {
+      if (this.#pairsCache === null) {
+        const pairs = [];
+        for (const k of Array.from(this.#m.keys()).sort()) {
+          if (k === "set-cookie") for (const v of this.#m.get(k)) pairs.push([k, v]);
+          else pairs.push([k, this.#m.get(k).join(", ")]);
+        }
+        this.#pairsCache = pairs;
       }
+      return this.#pairsCache;
     }
-    *keys() { for (const [k] of this.entries()) yield k; }
-    *values() { for (const [, v] of this.entries()) yield v; }
+    entries() { return livePairIterator(() => this.#pairs()); }
+    keys() { return livePairIterator(() => this.#pairs(), "keys"); }
+    values() { return livePairIterator(() => this.#pairs(), "values"); }
     [Symbol.iterator]() { return this.entries(); }
   }
 
@@ -830,10 +853,10 @@
     getAll(name) { name = String(name); return this.#list.filter(([n]) => n === name).map(([, v]) => v); }
     has(name) { name = String(name); return this.#list.some(([n]) => n === name); }
     delete(name) { name = String(name); this.#list = this.#list.filter(([n]) => n !== name); }
-    forEach(cb, thisArg) { for (const [k, v] of this.#list) cb.call(thisArg, v, k, this); }
-    *entries() { for (const [k, v] of this.#list) yield [k, v]; }
-    *keys() { for (const [k] of this.#list) yield k; }
-    *values() { for (const [, v] of this.#list) yield v; }
+    forEach(cb, thisArg) { for (const [k, v] of livePairIterator(() => this.#list)) cb.call(thisArg, v, k, this); }
+    entries() { return livePairIterator(() => this.#list); }
+    keys() { return livePairIterator(() => this.#list, "keys"); }
+    values() { return livePairIterator(() => this.#list, "values"); }
     [Symbol.iterator]() { return this.entries(); }
     get [Symbol.toStringTag]() { return "FormData"; }
   }
