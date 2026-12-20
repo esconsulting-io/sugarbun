@@ -2,17 +2,20 @@
 """Inspect built archives; fail on incomplete licenses, docs, CLI or version tags."""
 import json
 import hashlib
+from email.parser import BytesParser
 from pathlib import Path
 import sys
 import tarfile
 import zipfile
 
-from packaging.utils import parse_sdist_filename, parse_wheel_filename
+from packaging.utils import canonicalize_name, parse_sdist_filename, parse_wheel_filename
 
 
 def inspect(path):
     if path.suffix == '.whl':
-        _, version, _, tags = parse_wheel_filename(path.name)
+        name, version, _, tags = parse_wheel_filename(path.name)
+        if name != 'sugarbun':
+            raise AssertionError(f'Expected a sugarbun wheel: {path.name}')
         if not (all('manylinux' not in t.platform and 'musllinux' not in t.platform for t in tags)):
             raise AssertionError('external JSC cannot use a portable Linux tag')
         with zipfile.ZipFile(path) as archive:
@@ -20,14 +23,20 @@ def inspect(path):
             required = ['sugarbun/_bin/sugarbun', 'sugarbun/__main__.py',
                         'sugarbun/_distribution/LICENSE', 'sugarbun/_distribution/THIRD-PARTY-NOTICES.txt',
                         'sugarbun/_distribution/sbom.cdx.json', 'sugarbun/_distribution/_docs/README.md']
-            for name in required:
-                if not (name in names):
-                    raise AssertionError(name)
+            for member in required:
+                if member not in names:
+                    raise AssertionError(member)
             if not (any(n.endswith('.dist-info/entry_points.txt') for n in names)):
                 raise AssertionError("Release validation failed: any(n.endswith('.dist-info/entry_points.txt') for n in names)")
-            metadata = archive.read(next(n for n in names if n.endswith('.dist-info/METADATA'))).decode()
-            if not (f'Version: {version}' in metadata and 'Project-URL:' in metadata and 'Description-Content-Type: text/markdown' in metadata):
-                raise AssertionError("Release validation failed: f'Version: {version}' in metadata and 'Project-URL:' in metadata and 'Description-Content-Type: text/markdown' in metadata")
+            metadata = BytesParser().parsebytes(
+                archive.read(next(n for n in names if n.endswith('.dist-info/METADATA')))
+            )
+            if canonicalize_name(metadata.get('Name', '')) != name:
+                raise AssertionError('Wheel name and metadata Name differ')
+            if metadata.get('Version') != str(version):
+                raise AssertionError('Wheel version and metadata Version differ')
+            if not metadata.get('Project-URL') or metadata.get('Description-Content-Type', '').split(';')[0].strip() != 'text/markdown':
+                raise AssertionError('Wheel metadata needs a project URL and a Markdown description')
             if not (any('.dist-info/licenses/' in n and n.endswith('LICENSE') for n in names)):
                 raise AssertionError("Release validation failed: any('.dist-info/licenses/' in n and n.endswith('LICENSE') for n in names)")
             sbom = json.loads(archive.read('sugarbun/_distribution/sbom.cdx.json'))
