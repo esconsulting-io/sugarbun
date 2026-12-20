@@ -499,7 +499,7 @@ def _module_flags(modules: Optional[dict]):
             if not isinstance(name, str) or not isinstance(source, str) or "=" in name:
                 raise ValueError("modules maps module names (without '=') to source strings")
             f = Path(d) / f"module{i}.ts"
-            f.write_text(source)
+            f.write_text(source, encoding="utf-8")
             flags.append(f"--module={name}={f}")
         yield flags
 

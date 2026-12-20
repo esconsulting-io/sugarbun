@@ -42,6 +42,8 @@ Toolkit bare imports must be explicitly supplied modules. For example, save
 `export const unit = "items";` as `units.ts`, import `unit` from `"units"` in your
 toolkit and use `--module=units=units.ts` for bundling/running, or
 `--module=units` for inspection. Python uses `modules={"units": source_text}`.
+Python module source strings support Unicode independently of the host locale;
+their staged files use UTF-8, matching source passed on stdin.
 Relative source imports follow project-root rules. See [npm](npm.md).
 
 For reusable processes and teardown, continue with [workers](workers.md).
