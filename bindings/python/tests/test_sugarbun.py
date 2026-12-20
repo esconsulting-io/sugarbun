@@ -12,6 +12,35 @@ import pytest
 import sugarbun
 
 
+def test_dash_prefixed_eval_source():
+    assert sugarbun.Context().eval("-1") == -1
+
+    async def evaluate():
+        return await sugarbun.AsyncContext().eval("-2")
+
+    assert asyncio.run(evaluate()) == -2
+
+
+def test_dash_prefixed_path_with_modules(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    path = tmp_path / "-tool.ts"
+    path.write_text("import { n } from 'values'; export function count(): number { return n; }")
+    modules = {"values": "export const n = 42;"}
+    assert sugarbun.run("-tool.ts", modules=modules, export="count").value == 42
+    artifact = sugarbun.bundle("-tool.ts", modules=modules, toolkit=True)
+    assert artifact.bytes
+
+    async def prepare_and_run():
+        result = await sugarbun.run_async("-tool.ts", modules=modules, export="count")
+        artifact = await sugarbun.bundle_async("-tool.ts", modules=modules, toolkit=True)
+        return result.value, bool(artifact.bytes)
+
+    assert asyncio.run(prepare_and_run()) == (42, True)
+    (tmp_path / "-kit.ts").write_text("export function count(): number { return 42; }")
+    assert sugarbun.inspect("-kit.ts").ok
+    assert asyncio.run(sugarbun.inspect_async("-kit.ts")).ok
+
+
 @pytest.fixture
 def tool(tmp_path):
     def write(name, body):

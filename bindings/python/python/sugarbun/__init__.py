@@ -429,7 +429,7 @@ def run(
                  max_stdout_bytes, max_stderr_bytes, max_body_mb, allow_private_hosts, allow_write, max_write_mb)
     cli_path, argv = o.argv("run", os.fspath(path), args, export)
     with _module_flags(modules) as flags:
-        return o.spawn(cli_path, argv + flags)
+        return o.spawn(cli_path, _add_module_flags(argv, flags))
 
 
 async def run_async(
@@ -459,7 +459,7 @@ async def run_async(
                  max_stdout_bytes, max_stderr_bytes, max_body_mb, allow_private_hosts, allow_write, max_write_mb)
     cli_path, argv = o.argv("run", os.fspath(path), args, export)
     with _module_flags(modules) as flags:
-        return await o.spawn_async(cli_path, argv + flags)
+        return await o.spawn_async(cli_path, _add_module_flags(argv, flags))
 
 
 def _source_bytes(source: str) -> bytes:
@@ -508,6 +508,11 @@ def _bundle_argv(entry: PathLike, toolkit: bool, name: Optional[str] = None) -> 
     return _sugarbun.bundle_argv(Path(entry), toolkit, name)
 
 
+def _add_module_flags(argv: list[str], flags: list[str]) -> list[str]:
+    # Native argv ends in ['--', target]; options must precede that boundary.
+    return argv[:-2] + flags + argv[-2:]
+
+
 def bundle(entry: PathLike, *, toolkit: bool = False, modules: Optional[dict] = None,
            cli: Optional[PathLike] = None) -> Artifact:
     """Bundle from the installed ``node_modules`` and run both Node built-in
@@ -517,7 +522,7 @@ def bundle(entry: PathLike, *, toolkit: bool = False, modules: Optional[dict] = 
     maps virtual module names to source: an import of exactly that name
     bundles that source (in a toolkit, these are the only bare imports)."""
     with _module_flags(modules) as flags:
-        code, out, stderr, _ = _sugarbun.spawn(_cli(cli), _bundle_argv(entry, toolkit) + flags, _MAX_BUNDLE)
+        code, out, stderr, _ = _sugarbun.spawn(_cli(cli), _add_module_flags(_bundle_argv(entry, toolkit), flags), _MAX_BUNDLE)
     if code != 0:
         _raise(code, stderr)
     return _artifact(out)
@@ -526,7 +531,7 @@ def bundle(entry: PathLike, *, toolkit: bool = False, modules: Optional[dict] = 
 async def bundle_async(entry: PathLike, *, toolkit: bool = False, modules: Optional[dict] = None,
                        cli: Optional[PathLike] = None) -> Artifact:
     with _module_flags(modules) as flags:
-        code, out, stderr, _ = await _spawn_async(_cli(cli), _bundle_argv(entry, toolkit) + flags, _MAX_BUNDLE)
+        code, out, stderr, _ = await _spawn_async(_cli(cli), _add_module_flags(_bundle_argv(entry, toolkit), flags), _MAX_BUNDLE)
     if code != 0:
         _raise(code, stderr)
     return _artifact(out)
@@ -537,7 +542,7 @@ def bundle_source(source: str, *, name: str = "toolkit.ts", toolkit: bool = True
     """Bundle one module given as a string, with no ``node_modules``. ``name``
     picks TypeScript or JavaScript. A toolkit by default."""
     with _module_flags(modules) as flags:
-        argv = _bundle_argv("-", toolkit, name) + flags
+        argv = _add_module_flags(_bundle_argv("-", toolkit, name), flags)
         code, out, stderr, _ = _sugarbun.spawn(_cli(cli), argv, _MAX_BUNDLE, DEFAULT_MAX_STDERR, _source_bytes(source))
     if code != 0:
         _raise(code, stderr)
@@ -547,7 +552,7 @@ def bundle_source(source: str, *, name: str = "toolkit.ts", toolkit: bool = True
 async def bundle_source_async(source: str, *, name: str = "toolkit.ts", toolkit: bool = True,
                               modules: Optional[dict] = None, cli: Optional[PathLike] = None) -> Artifact:
     with _module_flags(modules) as flags:
-        argv = _bundle_argv("-", toolkit, name) + flags
+        argv = _add_module_flags(_bundle_argv("-", toolkit, name), flags)
         code, out, stderr, _ = await _spawn_async(_cli(cli), argv, _MAX_BUNDLE, stdin=_source_bytes(source))
     if code != 0:
         _raise(code, stderr)
@@ -555,11 +560,12 @@ async def bundle_source_async(source: str, *, name: str = "toolkit.ts", toolkit:
 
 
 def _inspect_argv(target: str, modules: Optional[Iterable[str]], name: Optional[str] = None) -> list[str]:
-    argv = ["inspect", target]
+    argv = ["inspect"]
     if name is not None:
         argv.append(f"--name={name}")
     for m in _list("modules", modules):
         argv.append(f"--module={m}")
+    argv.extend(["--", target])
     return argv
 
 

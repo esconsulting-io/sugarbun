@@ -154,7 +154,7 @@ fn argv(
             "command must be run or eval",
         ));
     }
-    let mut argv = vec![command.to_string(), target];
+    let mut argv = vec![command.to_string()];
     for (flag, items) in [
         ("--allow-net", &allow_net),
         ("--allow-env", &allow_env),
@@ -190,6 +190,7 @@ fn argv(
     argv.push(format!("--max-stderr-bytes={max_stderr_bytes}"));
     argv.push(format!("--max-body-mb={max_body_mb}"));
     argv.push(format!("--max-write-mb={max_write_mb}"));
+    argv.extend(["--".into(), target]);
     Ok(argv)
 }
 
@@ -221,18 +222,14 @@ fn artifact<'py>(py: Python<'py>, out: Vec<u8>) -> PyResult<Bound<'py, PyDict>> 
 #[pyfunction]
 #[pyo3(signature = (entry, toolkit = false, name = None))]
 fn bundle_argv(entry: PathBuf, toolkit: bool, name: Option<String>) -> Vec<String> {
-    let mut argv = vec![
-        "bundle".into(),
-        entry.to_string_lossy().into_owned(),
-        "-o".into(),
-        "-".into(),
-    ];
+    let mut argv = vec!["bundle".into(), "-o".into(), "-".into()];
     if toolkit {
         argv.push("--toolkit".into());
     }
     if let Some(n) = name {
         argv.push(format!("--name={n}"));
     }
+    argv.extend(["--".into(), entry.to_string_lossy().into_owned()]);
     argv
 }
 

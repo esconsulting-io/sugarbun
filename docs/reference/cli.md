@@ -15,6 +15,10 @@ grants require `--allow-*=value`; repeat grants or use comma-separated lists.
 
 ## Limits and units
 
+Use `--` after options to pass a literal source expression or filename that
+starts with a dash: `sugarbun eval -- -1` or `sugarbun run -- -tool.ts`.
+Arguments after `--` are positional inputs, so put options before it.
+
 | Option | Default | Accepted values |
 | --- | --- | --- |
 | `--memory-mb` | 128 | integer MiB, at least 16 |

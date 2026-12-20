@@ -128,6 +128,10 @@ fn parse(argv: &[String], allow_grants: bool) -> Result<Parsed, Error> {
     while i < argv.len() {
         let arg = &argv[i];
         i += 1;
+        if arg == "--" {
+            p.positional.extend_from_slice(&argv[i..]);
+            break;
+        }
         if !arg.starts_with('-') || arg == "-" {
             p.positional.push(arg.clone());
             continue;
