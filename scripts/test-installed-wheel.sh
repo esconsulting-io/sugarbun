@@ -5,6 +5,10 @@
 set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 python=$(command -v "${1:-python3}")
+case "$python" in
+  /*) ;;
+  *) python="$PWD/$python" ;;
+esac
 suite=$(mktemp -d)
 trap 'rm -rf "$suite"' EXIT
 mkdir -p "$suite/bindings/python" "$suite/bench"

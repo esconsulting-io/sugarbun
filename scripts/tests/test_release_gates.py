@@ -28,6 +28,14 @@ class Distributions(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     selector.select(assets, cargo, True)
 
+    def test_pypi_rejects_macos_architectures_outside_the_release_matrix(self):
+        for arch in ('x86_64', 'universal2'):
+            with self.subTest(arch=arch), tempfile.TemporaryDirectory() as tmp:
+                assets = Path(tmp)
+                (assets / f'sugarbun-0.1.0-cp39-abi3-macosx_15_0_{arch}.whl').touch()
+                with self.assertRaisesRegex(ValueError, 'Unvalidated wheel platform'):
+                    selector.select(assets, '0.1.0', False)
+
     def test_wrong_version_and_unvalidated_platform_are_rejected(self):
         for filename in ['sugarbun-0.2.0-cp39-abi3-macosx_11_0_arm64.whl',
                          'sugarbun-0.1.0-cp39-abi3-manylinux_2_39_aarch64.whl']:

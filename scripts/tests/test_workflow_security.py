@@ -63,9 +63,18 @@ class WorkflowSecurity(unittest.TestCase):
 
     def test_workflow_and_docs_only_changes_are_not_silently_skipped(self):
         for name in ['ci.yml', 'release.yml']:
-            pull_request = load(name)['on']['pull_request']
+            workflow = load(name)
+            pull_request = workflow['on']['pull_request']
             self.assertNotIn('paths-ignore', pull_request)
-            self.assertNotIn('paths', pull_request)
+            if name == 'release.yml':
+                # The release dry run is billed at the macOS rate, so pull requests run it only for
+                # packaging and release files. A scheduled run on main must cover everything else.
+                self.assertIn('schedule', workflow['on'])
+                paths = pull_request['paths']
+                self.assertIn('.github/workflows/release.yml', paths)
+                self.assertIn('.github/workflows/candidate-validation.yml', paths)
+            else:
+                self.assertNotIn('paths', pull_request)
 
 
 if __name__ == '__main__':

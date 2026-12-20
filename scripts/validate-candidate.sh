@@ -5,7 +5,12 @@ cd "$(dirname "$0")/.."
 export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}"
 export SKIP_NETWORK_TESTS=1
 export RUSTDOCFLAGS='-D warnings'
-export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/target}"
+CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-target}"
+case "$CARGO_TARGET_DIR" in
+  /*) ;;
+  *) CARGO_TARGET_DIR="$PWD/$CARGO_TARGET_DIR" ;;
+esac
+export CARGO_TARGET_DIR
 
 cargo fmt --all --check
 cargo clippy --locked --workspace --all-targets -- -D warnings
@@ -24,7 +29,11 @@ run_checks cargo test --locked --workspace --exclude sugarbun-python
 # Exercise native OS boundaries on both Linux and macOS, not only JS API grants.
 SUGARBUN_CONFINEMENT=strict cargo run --locked -p sugarbun --example native_confinement
 
-VENV="${VENV:-$(mktemp -d)/venv}"
+if [[ -z "${VENV:-}" ]]; then
+  scratch=$(mktemp -d)
+  trap 'rm -rf -- "$scratch"' EXIT
+  VENV="$scratch/venv"
+fi
 python3 -m venv "$VENV"
 "$VENV/bin/pip" install -q 'maturin==1.15.0' pytest
 (cd bindings/python && VIRTUAL_ENV="$VENV" PATH="$VENV/bin:$PATH" maturin develop --locked -q)
