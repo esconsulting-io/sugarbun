@@ -33,6 +33,11 @@ of JSON). Named toolkit exports receive arguments by parameter name.
 
 Bodies: `Response.body` and `Request.body` are `ReadableStream`s. A body is single-use, `clone()` tees it, and a `ReadableStream` request body is read to the end in the worker under the body cap. A body crosses the parent/worker channel whole, so a streamed response (such as server-sent events) arrives all at once.
 
+`new Request(existingRequest)` transfers an inherited non-null body: the original
+body becomes used and locked, and the new request can consume it. A non-null
+`init.body` replaces the body without consuming the original. `clone()` preserves
+two readable branches instead of transferring ownership.
+
 ## Host calls, bytes and streams
 
 `sugarbun.hostCall(name, payload)` sends a JSON payload to the embedder's
