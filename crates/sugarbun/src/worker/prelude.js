@@ -963,6 +963,8 @@
   }
 
   async function consumeBody(st, what, cap = Infinity) {
+    // A null body has no stream to disturb and can be consumed repeatedly.
+    if (st.bytes === null && st.source === null) return new Uint8Array(0);
     if (st.used) throw new TypeError(`${what}: body already used`);
     if (st.stream && st.stream.locked) throw new TypeError(`${what}: body stream is locked`);
     if (!st.source) {
