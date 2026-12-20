@@ -1042,7 +1042,14 @@
     static json(data, init = {}) {
       const h = new Headers(init && init.headers);
       if (!h.has("content-type")) h.set("content-type", "application/json");
-      return new Response(JSON.stringify(data), { ...init, headers: h });
+      const json = JSON.stringify(data);
+      const responseInit = { ...init, headers: h };
+      if (json === undefined) {
+        if (responseInit.status !== undefined) Number(responseInit.status);
+        if (responseInit.statusText !== undefined) String(responseInit.statusText);
+        throw new TypeError("Value is not JSON serializable");
+      }
+      return new Response(json, responseInit);
     }
     static _body(r) { return r.#b; }
     get status() { return this.#status; }

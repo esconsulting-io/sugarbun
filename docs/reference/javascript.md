@@ -33,6 +33,8 @@ of JSON). Named toolkit exports receive arguments by parameter name.
 
 Bodies: `Response.body` and `Request.body` are `ReadableStream`s. A body is single-use, `clone()` tees it, and a `ReadableStream` request body is read to the end in the worker under the body cap. A body crosses the parent/worker channel whole, so a streamed response (such as server-sent events) arrives all at once.
 
+`Response.json(value, init)` serializes the value once before constructing the response. Values without a JSON representation, including top-level `undefined`, functions and symbols, throw `TypeError`. Standard JSON rules still apply: `NaN` becomes `null`, undefined object properties are omitted, and undefined array entries become `null`.
+
 ## Host calls, bytes and streams
 
 `sugarbun.hostCall(name, payload)` sends a JSON payload to the embedder's
