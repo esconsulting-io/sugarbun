@@ -7,6 +7,9 @@ of JSON). Named toolkit exports receive arguments by parameter name.
 
 ## Host globals
 
+`Blob.stream()` and non-null buffered `Request`/`Response` bodies support byte readers
+through `getReader({ mode: "byob" })`.
+
 | Global | Present |
 | --- | --- |
 | ECMAScript built-ins | Yes, whatever that JavaScriptCore build has |

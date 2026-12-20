@@ -217,6 +217,131 @@ fn web_streams_are_globals() {
     assert_eq!(v["cloneErr"], "DataCloneError");
 }
 
+// Keep EOF regressions bounded if a pending BYOB read is never completed.
+fn byob_value(body: &str) -> serde_json::Value {
+    let t = Tool::new();
+    t.file("byob.ts", body);
+    t.run(&["run", "byob.ts", "--timeout-s=5"]).json()
+}
+
+#[test]
+fn byob_readers_accept_blob_and_buffered_body_bytes() {
+    let v = byob_value(
+        r#"export default async () => {
+  const bytes = new Uint8Array([1, 2, 3]);
+  const streams = {
+    blob: new Blob([bytes.subarray(0,2), bytes.subarray(2)]).stream(),
+    file: new File([bytes], "bytes.bin").stream(),
+    response: new Response(bytes).body, responseBlob: new Response(new Blob([bytes])).body,
+    request: new Request("https://example.test/", {method:"POST", body:bytes}).body,
+  };
+  const out = {};
+  for (const [name, stream] of Object.entries(streams)) {
+    const reader = stream.getReader({mode:"byob"});
+    const first = await reader.read(new Uint8Array(new ArrayBuffer(6), 2, 2));
+    const second = await reader.read(new Uint8Array(8));
+    const end = await reader.read(new Uint8Array(2));
+    const again = await reader.read(new Uint8Array(1));
+    out[name] = {first:Array.from(first.value), offset:first.value.byteOffset,
+      second:Array.from(second.value), done:end.done, empty:end.value.length, again:again.done};
+  }
+  return out;
+}"#,
+    );
+    for name in ["blob", "file", "response", "responseBlob", "request"] {
+        assert_eq!(
+            v[name],
+            serde_json::json!({
+                "first":[1,2], "offset":2, "second":[3], "done":true, "empty":0, "again":true
+            })
+        );
+    }
+}
+
+#[test]
+fn byob_empty_and_short_final_reads_complete() {
+    let v = byob_value(
+        r#"export default async () => {
+  const make = (bytes) => ({
+    blob: new Blob([bytes]).stream(), response: new Response(bytes).body,
+    request: new Request("https://example.test/", {method:"POST",body:bytes}).body,
+  });
+  const empty = {}, short = {};
+  for (const [name, stream] of Object.entries(make(new Uint8Array(0)))) {
+    const reader = stream.getReader({mode:"byob"});
+    const result = await reader.read(new Uint8Array(4));
+    await reader.closed;
+    const again = await reader.read(new Uint8Array(1));
+    empty[name] = [result.done, result.value.length, again.done];
+  }
+  for (const [name, stream] of Object.entries(make(new Uint8Array([1,2,3])))) {
+    const reader = stream.getReader({mode:"byob"});
+    const result = await reader.read(new Uint8Array(8), {min:5});
+    short[name] = {bytes:Array.from(result.value), done:result.done};
+  }
+  return {empty,short};
+}"#,
+    );
+    for name in ["blob", "response", "request"] {
+        assert_eq!(v["empty"][name], serde_json::json!([true, 0, true]));
+        assert_eq!(
+            v["short"][name],
+            serde_json::json!({"bytes":[1,2,3], "done":true})
+        );
+    }
+}
+
+#[test]
+fn byob_keeps_default_readers_tee_cancel_and_body_guards() {
+    let v = byob_value(
+        r#"export default async () => {
+  async function drain(stream, byob) {
+    const reader = stream.getReader(byob ? {mode:"byob"} : undefined);
+    const bytes = [];
+    for (;;) {
+      const result = await reader.read(...(byob ? [new Uint8Array(2)] : []));
+      if (result.done) return bytes;
+      bytes.push(...result.value);
+    }
+  }
+  const defaultBytes = await drain(new Response("abc").body, false);
+  const blob = new Blob(["abc"]);
+  const [a,b] = blob.stream().tee();
+  const tee = [await drain(a,true), await drain(b,false)];
+  const response = new Response("abc");
+  const before = response.bodyUsed;
+  const reader = response.body.getReader({mode:"byob"});
+  const lockedUsed = response.bodyUsed;
+  let lockedError = "", usedError = "";
+  try { await response.text(); } catch(e) {lockedError=e.name;}
+  await reader.read(new Uint8Array(2));
+  const used = response.bodyUsed;
+  await reader.cancel("stop");
+  try { await response.text(); } catch(e) {usedError=e.name;}
+  const canceled = new Response("xyz");
+  const cancelReader = canceled.body.getReader({mode:"byob"});
+  const pending = cancelReader.read(new Uint8Array(2));
+  await cancelReader.cancel("stop");
+  const result = await pending;
+  const source = new ReadableStream({start(c) {c.enqueue(new Uint8Array([9,8]));c.close();}});
+  const generic = new Response(source);
+  let genericError = "";
+  try {generic.body.getReader({mode:"byob"});} catch(e) {genericError=e.name;}
+  return {defaultBytes,tee,blobText:await blob.text(),before,lockedUsed,used,lockedError,usedError,
+    canceled:[result.done,result.value===undefined,canceled.bodyUsed],genericError,
+    genericBytes:await drain(generic.body,false),nullBody:new Response(null).body};
+}"#,
+    );
+    assert_eq!(
+        v,
+        serde_json::json!({
+            "defaultBytes":[97,98,99], "tee":[[97,98,99],[97,98,99]], "blobText":"abc",
+            "before":false, "lockedUsed":false, "used":true, "lockedError":"TypeError", "usedError":"TypeError",
+            "canceled":[true,true,true], "genericError":"TypeError", "genericBytes":[9,8], "nullBody":null
+        })
+    );
+}
+
 #[test]
 fn guest_responses_and_requests_have_stream_bodies() {
     let v = value(

@@ -740,10 +740,13 @@
   function bytesStream(u8) {
     let sent = false;
     return new (webStreams().ReadableStream)({
+      type: "bytes",
       pull(c) {
         if (!sent && u8.length) c.enqueue(u8.slice());
         sent = true;
         c.close();
+        // EOF must also finish an empty or short pending BYOB read.
+        if (c.byobRequest) c.byobRequest.respond(0);
       },
     }, { highWaterMark: 0 });
   }
@@ -941,6 +944,7 @@
     let reader = null;
     const source = st.source;
     st.stream = new (webStreams().ReadableStream)({
+      type: source ? undefined : "bytes",
       pull(c) {
         st.used = true;
         if (source) {
@@ -953,6 +957,7 @@
         if (!st.taken && st.bytes.length) c.enqueue(st.bytes.slice());
         st.taken = true;
         c.close();
+        if (c.byobRequest) c.byobRequest.respond(0);
       },
       cancel(reason) {
         st.used = true;
