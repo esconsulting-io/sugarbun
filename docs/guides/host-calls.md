@@ -141,6 +141,10 @@ run ONNX inference in the host for a sandboxed tool.
 
 ## Deadlines and cancellation
 
+The reply body limit counts compact UTF-8 JSON values plus raw attachment bytes,
+excluding protocol metadata and base64 expansion. Over-limit replies reject the
+host call and leave the worker available for subsequent calls.
+
 Payloads and replies must be JSON and fit the body limit; at most eight host
 requests wait per guest call. Callback failures reject the guest promise.
 Guest deadlines terminate the worker and discard late replies. They cannot

@@ -771,11 +771,11 @@ def _host_result(id_, value=None, error: Optional[BaseException] = None, max_byt
             msg["bytes"] = base64.b64encode(data).decode("ascii")
     else:
         msg = {"op": "host_result", "id": id_, "ok": True, "value": value}
-    # base64 makes bytes a third larger on the line; serve enforces the exact
-    # JSON-plus-bytes cap.
-    line_budget = max_bytes + (max_bytes + 2) // 3 + 4096 if "bytes" in msg else max_bytes
+    # This bounds the wire envelope, not the value's body budget. Base64 may
+    # expand bytes by a third; serve enforces the exact JSON-plus-raw-bytes cap.
+    line_budget = max_bytes + (max_bytes + 2) // 3 + 4096
     chunks, size = [], 0
-    for chunk in json.JSONEncoder().iterencode(msg):
+    for chunk in json.JSONEncoder(ensure_ascii=False, separators=(",", ":")).iterencode(msg):
         encoded = chunk.encode()
         size += len(encoded)
         if size > line_budget:
