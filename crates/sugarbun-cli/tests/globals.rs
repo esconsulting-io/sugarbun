@@ -265,6 +265,73 @@ fn guest_responses_and_requests_have_stream_bodies() {
 }
 
 #[test]
+fn null_request_and_response_bodies_remain_reusable() {
+    let v = value(
+        r#"export default async () => {
+  const bodies = [new Response(), new Response(null, { status: 204 }),
+    new Request("https://example.test/"),
+    new Request("https://example.test/", { method: "HEAD" }),
+    new Request("https://example.test/", { method: "POST", body: null })];
+  return await Promise.all(bodies.map(async body => {
+    const read = async fn => { try { return await fn(); } catch (e) { return e.name; } };
+    const values = [await read(() => body.text()),
+      await read(async () => (await body.arrayBuffer()).byteLength),
+      await read(async () => (await body.bytes()).length),
+      await read(async () => (await body.blob()).size),
+      await read(() => body.json()), await read(() => body.text()),
+      await read(() => body.clone().text())];
+    return { values, used: body.bodyUsed, body: body.body };
+  }));
+}"#,
+    );
+    let expected = serde_json::json!({
+        "values": ["", 0, 0, 0, "SyntaxError", "", ""],
+        "used": false, "body": null,
+    });
+    assert_eq!(v, serde_json::Value::Array(vec![expected; 5]));
+}
+
+#[test]
+fn concurrent_null_body_reads_do_not_disturb_each_other() {
+    let v = value(
+        r#"export default async () => {
+  const body = new Response(null);
+  const values = await Promise.all([
+    body.text(), body.arrayBuffer().then(x => x.byteLength),
+    body.bytes().then(x => x.length), body.text(),
+  ].map(p => p.catch(e => e.name)));
+  return { values, used: body.bodyUsed };
+}"#,
+    );
+    assert_eq!(
+        v,
+        serde_json::json!({ "values": ["", 0, 0, ""], "used": false })
+    );
+}
+
+#[test]
+fn empty_non_null_bodies_are_still_single_use() {
+    let v = value(
+        r#"export default async () => {
+  return await Promise.all(["", new Uint8Array(0), "payload"].map(async source => {
+    const body = new Response(source);
+    const first = await body.text();
+    let second = "allowed";
+    try { await body.text(); } catch (e) { second = e.name; }
+    return { first, second, used: body.bodyUsed, hasBody: body.body !== null };
+  }));
+}"#,
+    );
+    let mut expected = serde_json::json!({
+        "first": "", "second": "TypeError", "used": true, "hasBody": true,
+    });
+    let mut values = vec![expected.clone(), expected.clone()];
+    expected["first"] = "payload".into();
+    values.push(expected);
+    assert_eq!(v, serde_json::Value::Array(values));
+}
+
+#[test]
 fn blob_file_and_form_data() {
     let v = value(
         r#"export default async () => {

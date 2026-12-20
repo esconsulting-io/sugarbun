@@ -31,7 +31,7 @@ of JSON). Named toolkit exports receive arguments by parameter name.
 | `Buffer` | No. A tool that needs it installs the `buffer` npm package and imports it |
 | `self`, `WorkerGlobalScope`, `location`, `EventTarget`, `Event` | No. sugarbun does not present itself as a web worker |
 
-Bodies: `Response.body` and `Request.body` are `ReadableStream`s. A body is single-use, `clone()` tees it, and a `ReadableStream` request body is read to the end in the worker under the body cap. A body crosses the parent/worker channel whole, so a streamed response (such as server-sent events) arrives all at once.
+Bodies: non-null `Response.body` and `Request.body` values are `ReadableStream`s. A non-null body is single-use, and `clone()` tees it. A null body can be consumed repeatedly as empty bytes and keeps `bodyUsed` false; an explicitly empty string or byte array still creates a single-use body. A `ReadableStream` request body is read to the end in the worker under the body cap. A body crosses the parent/worker channel whole, so a streamed response (such as server-sent events) arrives all at once.
 
 ## Host calls, bytes and streams
 
