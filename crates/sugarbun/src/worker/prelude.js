@@ -785,7 +785,11 @@
     }
     async arrayBuffer() { return toArrayBuffer(blobBytes.get(this).slice()); }
     async bytes() { return blobBytes.get(this).slice(); }
-    async text() { return fromUtf8(blobBytes.get(this)); }
+    async text() {
+      let u8 = blobBytes.get(this);
+      if (u8.length >= 3 && u8[0] === 0xef && u8[1] === 0xbb && u8[2] === 0xbf) u8 = u8.slice(3);
+      return fromUtf8(u8);
+    }
     stream() { return bytesStream(blobBytes.get(this)); }
     get [Symbol.toStringTag]() { return "Blob"; }
   }

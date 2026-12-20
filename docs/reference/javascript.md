@@ -33,6 +33,10 @@ of JSON). Named toolkit exports receive arguments by parameter name.
 
 Bodies: `Response.body` and `Request.body` are `ReadableStream`s. A body is single-use, `clone()` tees it, and a `ReadableStream` request body is read to the end in the worker under the body cap. A body crosses the parent/worker channel whole, so a streamed response (such as server-sent events) arrives all at once.
 
+`Blob.text()` and inherited `File.text()` decode UTF-8 and remove one leading
+UTF-8 byte-order mark, independently of the MIME type. Reading text preserves
+the stored bytes and permits repeated reads.
+
 ## Host calls, bytes and streams
 
 `sugarbun.hostCall(name, payload)` sends a JSON payload to the embedder's
