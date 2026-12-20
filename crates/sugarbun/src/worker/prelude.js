@@ -1083,13 +1083,24 @@
         if (!(init.signal instanceof AbortSignal)) throw new TypeError("signal must be an AbortSignal");
         this.#signal = init.signal;
       }
-      if (init.body != null) {
-        this.#b = makeBody(init.body);
+      const body = init.body;
+      if (body != null) {
+        this.#b = makeBody(body);
         if (this.#b.type && !this.#headers.has("content-type")) this.#headers.set("content-type", this.#b.type);
       }
       const hasBody = this.#b.bytes !== null || this.#b.source !== null;
       if (hasBody && (this.#method === "GET" || this.#method === "HEAD")) {
         throw new TypeError("Request with GET/HEAD method cannot have a body");
+      }
+      if (input instanceof Request && body == null && hasBody) {
+        if (this.#b.used || (this.#b.stream && this.#b.stream.locked) ||
+            (this.#b.source && this.#b.source.locked)) {
+          throw new TypeError("body already used");
+        }
+        const stream = bodyStream(this.#b);
+        const proxy = stream.pipeThrough(new (webStreams().TransformStream)());
+        this.#b.used = true;
+        this.#b = makeBody(proxy);
       }
     }
     static _body(r) { return r.#b; }
@@ -1099,7 +1110,9 @@
     get signal() { return this.#signal || new AbortSignal(SIGNAL_TOKEN); }
     _signal() { return this.#signal; }
     clone() {
-      const r = new Request(this, { body: null });
+      const r = new Request(this.#url, {
+        method: this.#method, headers: this.#headers, signal: this.#signal,
+      });
       r.#b = teeBody(this.#b);
       return r;
     }
