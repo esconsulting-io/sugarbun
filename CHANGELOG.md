@@ -5,11 +5,21 @@ at build time; use its printed version with `sugarbun --version` and `info` when
 reporting problems. Main may have unreleased behavior even while its manifest
 still contains the previous prerelease version.
 
-## 0.1.0-rc.4 — unreleased candidate
+## 0.2.0 — unreleased
 
-This candidate adds bytes and streams for host calls to the 0.1.0-rc.3 tag
-(14 December 2026). It has not been tagged or published by this change;
-consult the release inventory for available artifacts.
+This is the stable release of the v0.1.0-rc.4 tag (15 December 2026, 6f1b222).
+It has not been tagged or published by this change. Behavior matches that
+candidate, including host-call bytes and streams, `--allow-write` and C ABI 6.
+Consult the release inventory for available artifacts.
+
+- Cargo, the Git tag, Python metadata and Python filenames all use `0.2.0`.
+  Deploy the CLI and binding from the same release.
+
+## 0.1.0-rc.4 — tagged 15 December 2026
+
+This version adds bytes and streams for host calls to the 0.1.0-rc.3 tag
+(14 December 2026). Its tag is 6f1b222; consult the release inventory for
+available artifacts.
 
 - Host calls carry bytes. `sugarbun.hostCall(name, payload, bytes)` attaches
   a `Uint8Array`, `ArrayBuffer` or typed array, and the new
