@@ -58,6 +58,11 @@ also bound database/network time, result size and concurrency, redact errors,
 and make retry behavior explicit. Host network clients need their own outbound
 policy; guest fetch grants do not constrain callback code.
 
+Callback results must be JSON values with finite numbers. Python rejects
+`NaN` and positive or negative infinity, including nested values, as a
+catchable host-call error; the worker remains available for subsequent calls.
+This also applies to the JSON value in a `HostAnswer`.
+
 ## Bytes and streams
 
 A host call may carry binary data next to its JSON payload, in both

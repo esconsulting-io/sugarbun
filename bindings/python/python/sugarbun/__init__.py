@@ -775,7 +775,7 @@ def _host_result(id_, value=None, error: Optional[BaseException] = None, max_byt
     # JSON-plus-bytes cap.
     line_budget = max_bytes + (max_bytes + 2) // 3 + 4096 if "bytes" in msg else max_bytes
     chunks, size = [], 0
-    for chunk in json.JSONEncoder().iterencode(msg):
+    for chunk in json.JSONEncoder(allow_nan=False).iterencode(msg):
         encoded = chunk.encode()
         size += len(encoded)
         if size > line_budget:
