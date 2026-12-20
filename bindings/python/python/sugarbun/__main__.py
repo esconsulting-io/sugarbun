@@ -11,7 +11,10 @@ def main():
     executable = Path(__file__).with_name('_bin') / 'sugarbun'
     if not executable.is_file():
         raise SystemExit('sugarbun: bundled CLI missing; reinstall using the supported build backend')
-    os.execv(str(executable), [str(executable), *sys.argv[1:]])
+    try:
+        os.execv(str(executable), [str(executable), *sys.argv[1:]])
+    except OSError as error:
+        raise SystemExit(f'sugarbun: could not start the bundled CLI: {error.strerror or error}') from None
 
 
 if __name__ == '__main__':

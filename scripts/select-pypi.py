@@ -17,7 +17,7 @@ def select(assets, version, include_sdist):
             raise ValueError(f'Unexpected distribution: {path.name}')
         if all(t.platform.startswith('linux_') for t in tags):
             continue
-        if not all(t.platform.startswith('macosx_') for t in tags):
+        if not all(t.platform.startswith('macosx_') and t.platform.endswith('_arm64') for t in tags):
             raise ValueError(f'Unvalidated wheel platform: {path.name}')
         wheels.append(path)
     if not wheels:
