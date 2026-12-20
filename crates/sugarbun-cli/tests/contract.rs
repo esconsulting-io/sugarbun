@@ -6,6 +6,17 @@ mod common;
 use common::*;
 
 #[test]
+fn end_of_options_preserves_literal_inputs() {
+    let t = Tool::new();
+    assert_eq!(t.run(&["eval", "--timeout-s=5", "--", "-1"]).ok(), "-1");
+    t.file("-tool.ts", "export default () => 42;");
+    assert_eq!(t.run(&["run", "--", "-tool.ts"]).ok(), "42");
+    t.run(&["eval", "--unknown", "1"])
+        .fails_with(2, "unknown flag");
+    assert_eq!(t.run(&["eval", "1", "--timeout-s=5"]).ok(), "1");
+}
+
+#[test]
 fn hello_world_is_the_only_stdout() {
     let t = Tool::new();
     t.file(
