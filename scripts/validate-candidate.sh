@@ -29,7 +29,11 @@ run_checks cargo test --locked --workspace --exclude sugarbun-python
 # Exercise native OS boundaries on both Linux and macOS, not only JS API grants.
 SUGARBUN_CONFINEMENT=strict cargo run --locked -p sugarbun --example native_confinement
 
-VENV="${VENV:-$(mktemp -d)/venv}"
+if [[ -z "${VENV:-}" ]]; then
+  scratch=$(mktemp -d)
+  trap 'rm -rf -- "$scratch"' EXIT
+  VENV="$scratch/venv"
+fi
 python3 -m venv "$VENV"
 "$VENV/bin/pip" install -q 'maturin==1.15.0' pytest
 (cd bindings/python && VIRTUAL_ENV="$VENV" PATH="$VENV/bin:$PATH" maturin develop --locked -q)

@@ -12,6 +12,14 @@ import tempfile
 
 import sugarbun
 
+
+def run_cli(command, directory, *, text=False):
+    try:
+        return subprocess.run(command, cwd=directory, capture_output=True, text=text, timeout=30)
+    except subprocess.TimeoutExpired as error:
+        raise AssertionError(f'Installed CLI did not exit within {error.timeout} seconds: {command}') from None
+
+
 # A source checkout cannot satisfy this check via SUGARBUN_CLI/PATH overrides.
 os.environ.pop('SUGARBUN_CLI', None)
 package = Path(sugarbun.__file__).parent
@@ -30,17 +38,17 @@ with tempfile.TemporaryDirectory() as directory:
     console = Path(sys.executable).parent / 'sugarbun'
     if not (console.is_file()):
         raise AssertionError('installed console script missing')
-    console_result = subprocess.run([str(console), 'eval', '21 * 2'], cwd=directory, capture_output=True, text=True)
+    console_result = run_cli([str(console), 'eval', '21 * 2'], directory, text=True)
     if not (console_result.returncode == 0):
         raise AssertionError(console_result.stderr)
     if not (json.loads(console_result.stdout) == 42):
         raise AssertionError('Release validation failed: json.loads(console_result.stdout) == 42')
-    result = subprocess.run(command + ['eval', '21 * 2'], cwd=directory, capture_output=True, text=True)
+    result = run_cli(command + ['eval', '21 * 2'], directory, text=True)
     if not (result.returncode == 0):
         raise AssertionError(result.stderr)
     if not (json.loads(result.stdout) == 42):
         raise AssertionError('Release validation failed: json.loads(result.stdout) == 42')
-    result = subprocess.run(command + ['not-a-command'], cwd=directory, capture_output=True)
+    result = run_cli(command + ['not-a-command'], directory)
     if not (result.returncode == 2):
         raise AssertionError(result)
     # exec makes the Python wrapper disappear: SIGTERM reaches the native CLI.
