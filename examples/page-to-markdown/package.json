@@ -6,5 +6,10 @@
     "@mozilla/readability": "0.6.0",
     "linkedom": "0.18.14",
     "turndown": "7.2.4"
+  },
+  "overrides": {
+    "linkedom@0.18.14": {
+      "htmlparser2": "11.0.0"
+    }
   }
 }
